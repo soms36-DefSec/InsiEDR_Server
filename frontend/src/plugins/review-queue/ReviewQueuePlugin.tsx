@@ -36,7 +36,7 @@ const base = '/api/v1/detection/ml';
 const evidenceLabel = (item: Candidate['evidence_dates'][number]) => typeof item === 'string' ? item : item.date;
 const percentScore = (value: number | null | undefined) => value == null ? '—' : `${(value * 100).toFixed(1)}/100`;
 
-export function ReviewQueuePlugin(_props: PluginProps) {
+export function ReviewQueuePlugin({ context }: PluginProps) {
   const [queue, setQueue] = useState<Candidate[]>([]);
   const [asOf, setAsOf] = useState<string | null>(null);
   const [selectedAgent, setSelectedAgent] = useState('');
@@ -119,11 +119,18 @@ export function ReviewQueuePlugin(_props: PluginProps) {
     if (!candidate) return;
     setBusy(true); setError('');
     try {
-      await fetchApi(`${base}/review-queue/${encodeURIComponent(candidate.as_of_date)}/${encodeURIComponent(candidate.agent_id)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ analyst_status: status, analyst_note: note.trim() || null }),
-      });
+      if (status === 'acknowledged_suppressed' && context.sendDashboardCommand) {
+        await context.sendDashboardCommand({
+          type: 'acknowledge_review', as_of: candidate.as_of_date,
+          agent_id: candidate.agent_id, note: note.trim() || undefined,
+        });
+      } else {
+        await fetchApi(`${base}/review-queue/${encodeURIComponent(candidate.as_of_date)}/${encodeURIComponent(candidate.agent_id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ analyst_status: status, analyst_note: note.trim() || null }),
+        });
+      }
       await loadQueue();
     } catch (reason) { setError(String(reason)); }
     finally { setBusy(false); }

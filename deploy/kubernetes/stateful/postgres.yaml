@@ -1,0 +1,75 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  selector: {app: insiedr-postgres}
+  ports: [{name: data, port: 5432, targetPort: data}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-headless
+spec:
+  clusterIP: None
+  selector: {app: insiedr-postgres}
+  ports: [{name: data, port: 5432, targetPort: data}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: insiedr-postgres
+spec:
+  serviceName: postgres-headless
+  replicas: 1
+  persistentVolumeClaimRetentionPolicy: {whenDeleted: Retain, whenScaled: Retain}
+  selector:
+    matchLabels: {app: insiedr-postgres}
+  template:
+    metadata:
+      labels: {app: insiedr-postgres}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_USER
+              value: insiedr
+            - name: POSTGRES_DB
+              value: insiedr
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: insiedr-postgres, key: password}}
+          ports: [{name: data, containerPort: 5432}]
+          resources: {requests: {cpu: 250m, memory: 512Mi}, limits: {cpu: "2", memory: 2Gi}}
+          readinessProbe:
+            exec: {command: [pg_isready, -U, insiedr, -d, insiedr]}
+            periodSeconds: 5
+          startupProbe:
+            exec: {command: [pg_isready, -U, insiedr, -d, insiedr]}
+            periodSeconds: 5
+            failureThreshold: 48
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 20Gi}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-ingress
+spec:
+  podSelector: {matchLabels: {app: insiedr-postgres}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {app: insiedr-backend}}
+      ports: [{protocol: TCP, port: 5432}]

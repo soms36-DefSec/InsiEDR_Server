@@ -1,0 +1,89 @@
+# syntax=docker/dockerfile:1
+# =============================================================================
+# InsiEDR Backend - Hardened Multi-Stage Production Dockerfile
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Stage 1: Build & Wheel Compilation Stage
+# -----------------------------------------------------------------------------
+FROM python:3.11-slim AS builder
+
+WORKDIR /build
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+# Install build dependencies for C-extensions (psycopg2, cryptography, etc.)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    libpq-dev \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy dependency specifications
+COPY requirements.txt requirements-postgres.txt ./
+
+# Pre-compile binary wheels to avoid runtime compiler dependencies
+RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
+    pip wheel --no-cache-dir --wheel-dir=/wheels \
+    -r requirements.txt \
+    -r requirements-postgres.txt
+
+# -----------------------------------------------------------------------------
+# Stage 2: Hardened Minimal Runtime Stage
+# -----------------------------------------------------------------------------
+FROM python:3.11-slim AS runtime
+
+WORKDIR /app
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH="/app"
+
+# Install only essential runtime C libraries
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libpq5 \
+    curl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy pre-compiled wheels from builder and install
+COPY requirements.txt requirements-postgres.txt ./
+COPY --from=builder /wheels /wheels
+RUN pip install --no-cache-dir --no-index --find-links=/wheels \
+    -r requirements.txt \
+    -r requirements-postgres.txt \
+    && rm -rf /wheels
+
+# Copy application source code
+COPY server/ ./server/
+COPY shared/ ./shared/
+COPY scripts/ ./scripts/
+COPY heuristics/ ./heuristics/
+COPY model/run/schema.json ./model/run/schema.json
+
+# Security Hardening: Non-root user (Principle of Least Privilege)
+RUN groupadd --gid 10001 insiedr && \
+    useradd --uid 10001 --gid insiedr --shell /usr/sbin/nologin --no-create-home insiedr && \
+    mkdir -p /app/data/dlq /app/data/ingest-journal /app/data/spool && \
+    chown -R insiedr:insiedr /app/data
+
+# Switch to unprivileged user
+USER 10001:10001
+
+# Expose FastAPI ASGI port
+EXPOSE 5000
+
+# Container Healthcheck (Grace period for DB migrations and pool initialization)
+HEALTHCHECK --interval=20s --timeout=5s --start-period=60s --retries=3 \
+    CMD curl -f -s http://127.0.0.1:5000/api/health/ready || exit 1
+
+# Production ASGI server with graceful shutdown and websocket support
+CMD ["uvicorn", "server.app:app", \
+     "--host", "0.0.0.0", \
+     "--port", "5000", \
+     "--workers", "2", \
+     "--ws", "websockets", \
+     "--ws-max-size", "4096", \
+     "--ws-max-queue", "16", \
+     "--timeout-graceful-shutdown", "60"]

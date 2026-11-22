@@ -12,6 +12,7 @@
 
 import React, { useState } from 'react';
 import type { EDRPlugin, PluginContextData } from '../../plugins/registry';
+import type { DashboardConnectionState } from '../../hooks/useDashboardWebSocket';
 import { Button } from '../ui/Button';
 import {
   RefreshCw,
@@ -33,7 +34,10 @@ export interface TopNavbarProps {
   activePluginId: string;
   onSelectPlugin: (id: string) => void;
   context: PluginContextData;
-  connectionMode: 'sse' | 'polling' | 'disconnected';
+  connectionMode: NonNullable<PluginContextData['connectionMode']>;
+  websocketState: DashboardConnectionState;
+  onRetryWebSocket: () => void;
+  onSignOut?: () => Promise<void>;
   autoRefresh: boolean;
   onToggleAutoRefresh: () => void;
   onRefresh: () => Promise<void>;
@@ -46,6 +50,9 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
   onSelectPlugin,
   context,
   connectionMode,
+  websocketState,
+  onRetryWebSocket,
+  onSignOut,
   autoRefresh,
   onToggleAutoRefresh,
   onRefresh,
@@ -53,6 +60,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [showCollectorModal, setShowCollectorModal] = useState(false);
+  const [signOutFailed, setSignOutFailed] = useState(false);
 
   const summary = context.summary;
 
@@ -176,11 +184,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
                 ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
                 : 'bg-slate-100 border-slate-200 text-slate-600'
             }`}
-            title={
-              autoRefresh
-                ? (connectionMode === 'sse' ? 'Pipeline actively receiving telemetry via live stream. Click Pause to stop.' : 'Pipeline actively polling telemetry. Click Pause to stop.')
-                : 'Pipeline stopped. Click Resume to start receiving telemetry.'
-            }
+            title={autoRefresh ? `WebSocket ${websocketState} · Transport: ${connectionMode}` : 'Live updates paused'}
           >
             <span className="relative flex h-2 w-2 shrink-0">
               {autoRefresh && (
@@ -192,9 +196,11 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
                 }`}
               />
             </span>
-            <span className="text-[11px] font-medium hidden sm:inline">
-              {autoRefresh ? (connectionMode === 'sse' ? 'Pipeline: Receiving' : 'Polling: Receiving') : 'Pipeline: Stopped'}
+            <span role="status" className="text-[11px] font-medium hidden sm:inline">
+              {autoRefresh ? `WebSocket ${websocketState}${connectionMode === 'websocket' ? '' : ` · ${connectionMode === 'sse' ? 'SSE' : 'Polling'}`}` : 'Live updates paused'}
             </span>
+            {autoRefresh && websocketState === 'failed' &&
+              <button type="button" className="rounded border px-2 py-0.5" onClick={onRetryWebSocket}>Retry WebSocket</button>}
             <button
               type="button"
               role="button"
@@ -208,6 +214,11 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
               {autoRefresh ? 'Pause' : 'Resume'}
             </button>
           </div>
+          {onSignOut && <button type="button" className="rounded border px-2 py-1 text-xs"
+            onClick={() => { setSignOutFailed(false); void onSignOut().catch(() => setSignOutFailed(true)); }}>
+            Sign out
+          </button>}
+          {signOutFailed && <span role="alert" className="text-xs text-red-700">Sign-out failed</span>}
 
           {/* Refresh Button */}
           <button

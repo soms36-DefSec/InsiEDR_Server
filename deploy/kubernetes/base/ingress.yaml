@@ -1,0 +1,70 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: insiedr-soc
+  annotations:
+    nginx.org/ssl-redirect: "true"
+    nginx.org/websocket-services: insiedr-backend
+    nginx.org/proxy-http-version: "1.1"
+    nginx.org/proxy-read-timeout: "120s"
+    nginx.org/proxy-send-timeout: "120s"
+    nginx.org/proxy-buffering: "false"
+    nginx.org/client-max-body-size: "10m"
+spec:
+  ingressClassName: nginx
+  tls: [{hosts: [soc.example.invalid], secretName: insiedr-soc-tls}]
+  rules:
+    - host: soc.example.invalid
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend: {service: {name: insiedr-backend, port: {name: http}}}
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: insiedr-frontend, port: {name: http}}}
+---
+apiVersion: k8s.nginx.org/v1
+kind: Policy
+metadata:
+  name: insiedr-agent-client-cert
+spec:
+  ingressMTLS:
+    clientCertSecret: insiedr-agent-client-ca
+    verifyClient: "on"
+    verifyDepth: 2
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: insiedr-agent
+  annotations:
+    nginx.org/ssl-redirect: "true"
+    nginx.org/policies: insiedr-agent-client-cert
+    nginx.org/client-max-body-size: "10m"
+    nginx.org/proxy-read-timeout: "75s"
+spec:
+  ingressClassName: nginx
+  tls: [{hosts: [agent.example.invalid], secretName: insiedr-agent-tls}]
+  rules:
+    - host: agent.example.invalid
+      http:
+        paths:
+          - path: /api/logs
+            pathType: Exact
+            backend: {service: {name: insiedr-backend, port: {name: http}}}
+          - path: /api/v1/logs
+            pathType: Exact
+            backend: {service: {name: insiedr-backend, port: {name: http}}}
+          - path: /api/agent
+            pathType: Prefix
+            backend: {service: {name: insiedr-backend, port: {name: http}}}
+          - path: /api/v1/agent
+            pathType: Prefix
+            backend: {service: {name: insiedr-backend, port: {name: http}}}
+          - path: /api/crypto/public-keys
+            pathType: Exact
+            backend: {service: {name: insiedr-backend, port: {name: http}}}
+          - path: /api/v1/crypto/public-keys
+            pathType: Exact
+            backend: {service: {name: insiedr-backend, port: {name: http}}}

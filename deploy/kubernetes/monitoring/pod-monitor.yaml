@@ -1,0 +1,15 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: insiedr-backend
+  namespace: monitoring
+spec:
+  namespaceSelector:
+    matchNames: [insiedr-production]
+  selector:
+    matchLabels: {app: insiedr-backend}
+  podMetricsEndpoints:
+    - port: http
+      path: /internal/metrics
+      interval: 15s
+      scrapeTimeout: 5s

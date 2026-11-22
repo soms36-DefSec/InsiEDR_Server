@@ -1,0 +1,47 @@
+# syntax=docker/dockerfile:1
+# =============================================================================
+# InsiEDR Frontend - Hardened Multi-Stage Production Dockerfile
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Stage 1: Build React 19 + TypeScript + Vite Application
+# -----------------------------------------------------------------------------
+FROM node:24-alpine AS builder
+
+WORKDIR /build/frontend
+
+# Install dependencies with lockfile caching
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --prefer-offline
+
+# Copy frontend source files
+COPY frontend/ ./
+
+# Compile production bundle (generates assets into /build/server/dashboard/dist)
+RUN npm run build
+
+# -----------------------------------------------------------------------------
+# Stage 2: Hardened Nginx Runtime Stage
+# -----------------------------------------------------------------------------
+FROM nginx:alpine AS runtime
+
+# Remove default nginx configurations
+RUN rm -rf /usr/share/nginx/html/* /etc/nginx/conf.d/*
+
+# Copy custom hardened frontend server configuration
+COPY nginx/frontend.conf /etc/nginx/nginx.conf
+
+# Copy compiled static assets from builder stage
+COPY --from=builder /build/server/dashboard/dist/ /usr/share/nginx/html/
+
+# Expose HTTP port
+EXPOSE 8080
+
+# Container Healthcheck
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD wget -q --spider http://127.0.0.1:8080/healthz || exit 1
+
+# Start Nginx
+USER 101:101
+ENTRYPOINT []
+CMD ["nginx", "-g", "daemon off;"]

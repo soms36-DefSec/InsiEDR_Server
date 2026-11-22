@@ -6,7 +6,7 @@ import { useRealTimeStream } from '../../hooks/useRealTimeStream';
 import { FleetStatusCards } from './FleetStatusCards';
 import { ErrorBoundary } from '../ui/ErrorBoundary';
 
-export const AppLayout: React.FC = () => {
+export const AppLayout: React.FC<{ onSignOut?: () => Promise<void> }> = ({ onSignOut }) => {
   const [plugins, setPlugins] = useState<EDRPlugin[]>(() => pluginRegistry.getAll());
   const [activePluginId, setActivePluginId] = useState('soc-matrix');
 
@@ -15,6 +15,8 @@ export const AppLayout: React.FC = () => {
     health,
     logs,
     connectionMode,
+    isConnected,
+    websocket,
     autoRefresh,
     toggleAutoRefresh,
     refreshAll,
@@ -37,9 +39,10 @@ export const AppLayout: React.FC = () => {
     summary,
     health,
     logs,
-    isConnected: connectionMode === 'sse',
+    isConnected,
     autoRefresh,
     connectionMode,
+    sendDashboardCommand: websocket.state === 'connected' ? websocket.sendCommand : undefined,
     onSelectCollector: handleSelectCollector,
     onNavigatePlugin: (id) => setActivePluginId(id),
     onRefresh: refreshAll,
@@ -59,6 +62,9 @@ export const AppLayout: React.FC = () => {
         onSelectPlugin={setActivePluginId}
         context={contextData}
         connectionMode={connectionMode}
+        websocketState={websocket.state}
+        onRetryWebSocket={websocket.retry}
+        onSignOut={onSignOut}
         autoRefresh={autoRefresh}
         onToggleAutoRefresh={toggleAutoRefresh}
         onRefresh={refreshAll}
@@ -83,7 +89,7 @@ export const AppLayout: React.FC = () => {
               </p>
             </div>
 
-            <FleetStatusCards summary={summary} />
+            <FleetStatusCards summary={summary} stale={Boolean(error && summary)} />
           </div>
 
           {/* Active Plugin View Content */}

@@ -1,0 +1,21 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: insiedr
+  namespace: argocd
+spec:
+  sourceRepos: ['https://github.com/soms36-DefSec/InsiEDR_Server.git']
+  destinations:
+    - {server: "https://kubernetes.default.svc", namespace: insiedr-staging}
+    - {server: "https://kubernetes.default.svc", namespace: insiedr-production}
+  clusterResourceWhitelist:
+    - {group: "", kind: Namespace}
+  namespaceResourceWhitelist:
+    - {group: "", kind: ConfigMap}
+    - {group: "", kind: Service}
+    - {group: apps, kind: Deployment}
+    - {group: autoscaling, kind: HorizontalPodAutoscaler}
+    - {group: policy, kind: PodDisruptionBudget}
+    - {group: networking.k8s.io, kind: Ingress}
+    - {group: networking.k8s.io, kind: NetworkPolicy}
+    - {group: k8s.nginx.org, kind: Policy}

@@ -1,0 +1,174 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: insiedr-backend
+spec:
+  selector:
+    matchLabels: {app: insiedr-backend}
+  strategy:
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  minReadySeconds: 10
+  progressDeadlineSeconds: 600
+  revisionHistoryLimit: 5
+  template:
+    metadata:
+      labels: {app: insiedr-backend}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 100
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: {matchLabels: {app: insiedr-backend}}
+      containers:
+        - name: backend
+          image: insiedr-backend:dev
+          command: [uvicorn]
+          args: ["server.app:app", --host, "0.0.0.0", --port, "5000", --workers, "1", --ws, websockets, --ws-max-size, "4096", --ws-max-queue, "16", --timeout-graceful-shutdown, "60"]
+          ports: [{name: http, containerPort: 5000}]
+          envFrom:
+            - configMapRef: {name: insiedr-config}
+            - secretRef: {name: insiedr-runtime}
+          resources:
+            requests: {cpu: 500m, memory: 1Gi}
+            limits: {cpu: "2", memory: 3Gi}
+          lifecycle:
+            preStop:
+              exec: {command: [sleep, "10"]}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          startupProbe:
+            httpGet: {path: /api/health/live, port: http}
+            periodSeconds: 5
+            failureThreshold: 48
+          livenessProbe:
+            httpGet: {path: /api/health/live, port: http}
+            periodSeconds: 15
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet: {path: /api/health/ready, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 4
+          volumeMounts:
+            - {name: aes, mountPath: /run/insiedr/aes, readOnly: true}
+            - {name: hpke, mountPath: /run/insiedr/hpke, readOnly: true}
+            - {name: scratch, mountPath: /tmp}
+            - {name: app-data, mountPath: /app/data}
+      volumes:
+        - name: aes
+          secret: {secretName: insiedr-aes, defaultMode: 288}
+        - name: hpke
+          secret: {secretName: insiedr-hpke, defaultMode: 288}
+        - name: scratch
+          emptyDir: {sizeLimit: 512Mi}
+        - name: app-data
+          emptyDir: {sizeLimit: 1Gi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: insiedr-backend
+  labels: {app: insiedr-backend}
+spec:
+  selector: {app: insiedr-backend}
+  ports: [{name: http, port: 5000, targetPort: http}]
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: insiedr-backend
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: insiedr-backend}
+  minReplicas: 2
+  maxReplicas: 4
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: {type: Utilization, averageUtilization: 65}
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies: [{type: Pods, value: 1, periodSeconds: 60}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: insiedr-backend
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: insiedr-backend}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: insiedr-frontend
+spec:
+  replicas: 2
+  minReadySeconds: 5
+  strategy:
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  selector:
+    matchLabels: {app: insiedr-frontend}
+  template:
+    metadata:
+      labels: {app: insiedr-frontend}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: {matchLabels: {app: insiedr-frontend}}
+      containers:
+        - name: frontend
+          image: insiedr-frontend:dev
+          ports: [{name: http, containerPort: 8080}]
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 250m, memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 15
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          volumeMounts: [{name: scratch, mountPath: /tmp}]
+      volumes:
+        - name: scratch
+          emptyDir: {sizeLimit: 64Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: insiedr-frontend
+spec:
+  selector: {app: insiedr-frontend}
+  ports: [{name: http, port: 8080, targetPort: http}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: insiedr-frontend
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: insiedr-frontend}}

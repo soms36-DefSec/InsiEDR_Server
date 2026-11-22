@@ -47,6 +47,52 @@ test('operator session gates the dashboard and clears on sign out', async () => 
   } finally { await page.close(); }
 });
 
+test('dashboard WebSocket answers heartbeat, falls back to SSE and reconnects', async () => {
+  const page = await browser.newPage();
+  let socket, connections = 0;
+  const frames = [];
+  await page.routeWebSocket('**/api/v1/ws/dashboard', route => {
+    socket = route;
+    connections += 1;
+    route.onMessage(message => frames.push(JSON.parse(message)));
+    route.send(JSON.stringify({ type: 'ready' }));
+  });
+  await page.addInitScript(() => {
+    window.sseClients = [];
+    window.EventSource = class {
+      constructor() {
+        this.closed = false;
+        window.sseClients.push(this);
+        setTimeout(() => { if (!this.closed) this.onopen?.(); }, 0);
+      }
+      addEventListener() {}
+      close() { this.closed = true; }
+    };
+  });
+  await page.route('**/api/**', route => route.fulfill({
+    json: { authenticated: true, auth_required: false, ok: true, pc_status: {},
+      agents: [], risk_counts: {}, risk_events: [], stats: {} },
+  }));
+  try {
+    await page.goto(base);
+    const connected = page.getByRole('status').filter({ hasText: 'WebSocket connected' });
+    await connected.waitFor();
+    socket.send(JSON.stringify({ type: 'ping', nonce: 'test-heartbeat' }));
+    await new Promise(resolve => {
+      const timer = setInterval(() => {
+        if (frames.length) { clearInterval(timer); resolve(); }
+      }, 10);
+      setTimeout(() => { clearInterval(timer); resolve(); }, 1000).unref();
+    });
+    assert.deepEqual(frames, [{ type: 'pong', nonce: 'test-heartbeat' }]);
+    await socket.close({ code: 1012 });
+    await page.waitForFunction(() => window.sseClients.length > 0);
+    await connected.waitFor();
+    assert.equal(connections, 2);
+    await page.waitForFunction(() => window.sseClients.every(client => client.closed));
+  } finally { await page.close(); }
+});
+
 test('50,000 rows: empty-to-loaded scroll, bounded DOM, shrink, keyboard and error boundary', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   try {
@@ -99,6 +145,7 @@ test('dashboard: one SSE stream, coalesced updates, filters, stale responses, pa
   let version = 0, fail = false;
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
+  await page.routeWebSocket('**/api/v1/ws/dashboard', route => route.close({ code: 1008 }));
   await page.addInitScript(() => {
     window.streams = [];
     window.EventSource = class extends EventTarget {
@@ -137,9 +184,7 @@ test('dashboard: one SSE stream, coalesced updates, filters, stale responses, pa
   try {
     await page.goto(base);
     const tab = page.getByRole('tab', { name: /Telemetry Explorer/i });
-    if (await tab.count() > 0) {
-      await tab.click();
-    }
+    await tab.click();
     await page.getByText('LIVE-0', { exact: true }).waitFor();
     assert.equal(requests.at(-1).get('include_total'), 'false');
     assert.equal(requests.at(-1).get('search_scope'), 'metadata');
@@ -201,6 +246,7 @@ test('dashboard: one SSE stream, coalesced updates, filters, stale responses, pa
 
 test('fleet status cards: valid counts, empty fleet zero, unavailable fallback, and scoped stale indication on failure', async () => {
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+  await page.routeWebSocket('**/api/v1/ws/dashboard', route => route.close({ code: 1008 }));
   let summaryResponse = {
     ok: true,
     pc_status: { total_pcs: 3, online_pcs: 1, offline_pcs: 2, endpoints: [
@@ -246,7 +292,7 @@ test('fleet status cards: valid counts, empty fleet zero, unavailable fallback, 
     await page.goto(base);
     // 1. Initial valid nonzero counts
     const totalBtn = page.getByRole('button', { name: /^Total PCs/ }).last();
-    await totalBtn.waitFor();
+    await page.getByRole('button', { name: /^Total PCs: 3/ }).last().waitFor();
     assert.ok((await totalBtn.textContent()).includes('3'));
     assert.ok(!(await totalBtn.textContent()).includes('stale'));
 
@@ -323,9 +369,7 @@ test('collector dataset export modal: preview schema, clears stale data on filte
   try {
     await page.goto(base);
     const tab = page.getByRole('tab', { name: /Telemetry Explorer/i });
-    if (await tab.count() > 0) {
-      await tab.click();
-    }
+    await tab.click();
     // 1. Open the Collector Dataset modal
     const collectorBtn = page.getByRole('button', { name: 'Collector Dataset' });
     await collectorBtn.waitFor();

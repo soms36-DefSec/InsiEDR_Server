@@ -1,0 +1,44 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: insiedr-production
+resources:
+  - ../../base
+  - namespace.yaml
+configMapGenerator:
+  - name: insiedr-config
+    behavior: merge
+    literals:
+      - INSIEDR_CORS_ORIGINS=https://soc.example.invalid
+      - INSIEDR_DASHBOARD_WS_ORIGINS=https://soc.example.invalid
+      - INSIEDR_SERVER_IP=agent.example.invalid
+      - INSIEDR_AGENT_INGRESS_HOST=agent.example.invalid
+images:
+  - name: insiedr-backend
+    newName: ghcr.io/soms36-defsec/insiedr-backend
+    newTag: bootstrap-required
+  - name: insiedr-frontend
+    newName: ghcr.io/soms36-defsec/insiedr-frontend
+    newTag: bootstrap-required
+patches:
+  - target: {kind: Ingress, name: insiedr-soc}
+    patch: |-
+      - {op: replace, path: /spec/rules/0/host, value: soc.example.invalid}
+      - {op: replace, path: /spec/tls/0/hosts/0, value: soc.example.invalid}
+  - target: {kind: Ingress, name: insiedr-agent}
+    patch: |-
+      - {op: replace, path: /spec/rules/0/host, value: agent.example.invalid}
+      - {op: replace, path: /spec/tls/0/hosts/0, value: agent.example.invalid}
+  - target: {kind: HorizontalPodAutoscaler, name: insiedr-backend}
+    patch: |-
+      - {op: replace, path: /spec/minReplicas, value: 3}
+      - {op: replace, path: /spec/maxReplicas, value: 8}
+      - op: add
+        path: /spec/metrics/-
+        value:
+          type: Pods
+          pods:
+            metric: {name: insiedr_ingest_in_flight}
+            target: {type: AverageValue, averageValue: "8"}
+  - target: {kind: PodDisruptionBudget, name: insiedr-backend}
+    patch: |-
+      - {op: replace, path: /spec/minAvailable, value: 2}

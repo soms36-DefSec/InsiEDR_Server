@@ -26,7 +26,7 @@ def _valid_operator_key(token: str) -> bool:
 
 @router.get("/session")
 def get_operator_session(request: Request):
-    if not config.auth_enforced:
+    if not config.operator_auth_enforced:
         return {"authenticated": True, "auth_required": False}
     session = resolve_session(request.cookies.get(COOKIE_NAME))
     if not session:
@@ -48,7 +48,7 @@ def create_operator_session(body: OperatorLoginRequest, response: Response):
         samesite="strict",
         path="/",
     )
-    return {"authenticated": True, "auth_required": config.auth_enforced}
+    return {"authenticated": True, "auth_required": config.operator_auth_enforced}
 
 
 @router.delete("/session")
@@ -60,4 +60,4 @@ def delete_operator_session(response: Response):
         samesite="strict",
         path="/",
     )
-    return {"authenticated": not config.auth_enforced, "auth_required": config.auth_enforced}
+    return {"authenticated": not config.operator_auth_enforced, "auth_required": config.operator_auth_enforced}

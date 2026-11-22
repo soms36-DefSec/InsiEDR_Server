@@ -1,0 +1,12 @@
+controller:
+  replicaCount: 2
+  enableCustomResources: true
+  enableSnippets: false
+  ingressClass:
+    name: nginx
+    create: true
+    setAsDefaultIngress: false
+  service:
+    type: LoadBalancer
+    externalTrafficPolicy: Local
+    # Add provider-specific annotations or a loadBalancerClass for TCP passthrough.

@@ -51,7 +51,7 @@ from server.config import config
 from server.api.agents import router as agents_bp
 from server.api.analysis import router as analysis_bp
 from server.api.health import router as health_bp
-from server.api.logs import router as logs_bp
+from server.api.logs import metrics_router, router as logs_bp
 from server.api.stats import router as stats_bp
 from server.api.events import router as events_bp
 from server.api.export import router as export_bp
@@ -270,11 +270,17 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
     app.include_router(agents_bp)
     app.include_router(analysis_bp)
     app.include_router(logs_bp)
+    app.include_router(metrics_router)
     app.include_router(health_bp)
     app.include_router(stats_bp)
     app.include_router(events_bp)
     from server.api.live_telemetry import router as live_telemetry_router
     app.include_router(live_telemetry_router)
+    from server.api.auth import router as operator_auth_router
+    from server.api.dashboard_websocket import ConnectionManager, router as dashboard_websocket_router
+    app.state.dashboard_connections = ConnectionManager()
+    app.include_router(operator_auth_router)
+    app.include_router(dashboard_websocket_router)
     app.include_router(export_bp)
     app.include_router(docs_bp)
     app.include_router(keys_bp)

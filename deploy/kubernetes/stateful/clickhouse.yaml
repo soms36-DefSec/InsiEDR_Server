@@ -1,0 +1,73 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: clickhouse
+spec:
+  selector: {app: insiedr-clickhouse}
+  ports: [{name: data, port: 8123, targetPort: data}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: clickhouse-headless
+spec:
+  clusterIP: None
+  selector: {app: insiedr-clickhouse}
+  ports: [{name: data, port: 8123, targetPort: data}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: insiedr-clickhouse
+spec:
+  serviceName: clickhouse-headless
+  replicas: 1
+  persistentVolumeClaimRetentionPolicy: {whenDeleted: Retain, whenScaled: Retain}
+  selector:
+    matchLabels: {app: insiedr-clickhouse}
+  template:
+    metadata:
+      labels: {app: insiedr-clickhouse}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: clickhouse
+          image: clickhouse/clickhouse-server:24.3-alpine
+          env:
+            - name: CLICKHOUSE_DB
+              value: insiedr_analytics
+            - name: CLICKHOUSE_USER
+              value: insiedr
+            - name: CLICKHOUSE_PASSWORD
+              valueFrom: {secretKeyRef: {name: insiedr-clickhouse, key: password}}
+          ports: [{name: data, containerPort: 8123}]
+          resources: {requests: {cpu: 500m, memory: 1Gi}, limits: {cpu: "3", memory: 4Gi}}
+          readinessProbe:
+            httpGet: {path: /ping, port: data}
+            periodSeconds: 5
+          startupProbe:
+            httpGet: {path: /ping, port: data}
+            periodSeconds: 5
+            failureThreshold: 48
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/clickhouse}
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 40Gi}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: clickhouse-ingress
+spec:
+  podSelector: {matchLabels: {app: insiedr-clickhouse}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {app: insiedr-backend}}
+      ports: [{protocol: TCP, port: 8123}]

@@ -48,7 +48,7 @@ function parseCount(val: unknown): number | null {
   return null;
 }
 
-export function FleetStatusCards({ summary, compact = false, stale: _stale = false }: {
+export function FleetStatusCards({ summary, compact = false, stale = false }: {
   summary: DashboardSummary | null;
   compact?: boolean;
   stale?: boolean;
@@ -193,6 +193,7 @@ export function FleetStatusCards({ summary, compact = false, stale: _stale = fal
                   online ? 'text-emerald-700' : isLogs ? 'text-blue-900 font-mono' : 'text-slate-900'
                 }`}>
                   {counts[key] ?? '—'}
+                  {stale && counts[key] != null && <span className="ml-1 text-xs text-amber-700">stale</span>}
                 </span>
               </span>
               <ChevronDown aria-hidden="true" className={`w-3 h-3 text-slate-400 shrink-0 transition-transform ${open === key ? 'rotate-180' : ''}`} />

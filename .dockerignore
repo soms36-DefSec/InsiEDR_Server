@@ -9,6 +9,7 @@ __pycache__
 .env.*
 nginx/certs/
 .github
+.ci
 docs
 dataset
 scratch

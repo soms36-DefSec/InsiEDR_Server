@@ -1,2 +1,8 @@
 pytest>=7,<10
 fakeredis[lua]>=2.23,<3
+pytest-asyncio>=0.23,<2
+python-dotenv>=1,<2
+PyYAML>=6,<7
+ruff>=0.12,<1
+mypy>=1.16,<3
+pip-audit>=2.9,<3

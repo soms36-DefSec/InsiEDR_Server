@@ -1,0 +1,14 @@
+[tool.ruff]
+include = ["server/**/*.py", "shared/**/*.py", "tests/**/*.py"]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["server/api/contracts.py", "server/storage/telemetry_cursor.py", "shared/protocol.py"]
+follow_imports = "silent"
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = true

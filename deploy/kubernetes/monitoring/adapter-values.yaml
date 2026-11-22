@@ -1,0 +1,12 @@
+# Merge the custom rule with the cluster's existing prometheus-adapter Helm values.
+rules:
+  custom:
+    - seriesQuery: 'insiedr_ingest_in_flight{namespace!="",pod!=""}'
+      resources:
+        overrides:
+          namespace: {resource: namespace}
+          pod: {resource: pod}
+      name:
+        matches: '^insiedr_ingest_in_flight$'
+        as: insiedr_ingest_in_flight
+      metricsQuery: 'max(<<.Series>>{<<.LabelMatchers>>}) by (<<.GroupBy>>)'

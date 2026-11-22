@@ -5,7 +5,7 @@ import inspect
 from typing import Literal
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from server.config import config
 from server.api.ingest import process_encrypted_request, IngestError
@@ -13,6 +13,18 @@ from server.api.deps import get_storage, require_operator, OperatorPrincipal
 
 router = APIRouter(prefix="/api", tags=["Telemetry & Ingestion"])
 bp = router  # Backward compatibility alias
+metrics_router = APIRouter()
+
+
+@metrics_router.get("/internal/metrics", include_in_schema=False, response_class=PlainTextResponse)
+async def ingest_metrics(request: Request) -> PlainTextResponse:
+    in_flight = getattr(request.app.state, "ingest_in_flight", 0)
+    return PlainTextResponse(
+        "# HELP insiedr_ingest_in_flight Telemetry POST requests executing in this process.\n"
+        "# TYPE insiedr_ingest_in_flight gauge\n"
+        f"insiedr_ingest_in_flight {in_flight}\n",
+        media_type="text/plain; version=0.0.4",
+    )
 
 
 @router.get("/collector-states/{agent_id}")
@@ -53,12 +65,16 @@ async def get_collector_states(
 @router.post("/logs")
 @router.post("/v1/logs")
 async def post_logs(request: Request):
+    state = request.app.state
+    state.ingest_in_flight = getattr(state, "ingest_in_flight", 0) + 1
     try:
         status_code, body = await process_encrypted_request(request)
         return JSONResponse(content=body, status_code=status_code)
     except IngestError as exc:
         return JSONResponse(content={"ok": False, "error": str(exc)}, status_code=exc.status_code,
                             headers={"Retry-After": "5"} if exc.status_code == 503 else None)
+    finally:
+        state.ingest_in_flight -= 1
 
 
 @router.get("/logs")

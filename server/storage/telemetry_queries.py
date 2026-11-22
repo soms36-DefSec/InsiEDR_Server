@@ -66,20 +66,21 @@ def telemetry_page(storage, limit=100, offset=0, collector=None, username=None,
         if search_scope == 'payload':
             search_columns.append('CAST(cr.payload_json AS TEXT)')
         clauses.append("(" + " OR ".join(contains(column, search) for column in search_columns) + ")")
-    join_rp = bool(username or search)
+    join_rp = bool(username or search or start_time or end_time)
     for bound, operator in ((start_time, ">="), (end_time, "<=")):
         if bound:
-            clauses.append(f"cr.collector_collected_at {operator} %s")
-            params.append(bound)
+            clauses.append(f"(cr.collector_collected_at {operator} %s OR "
+                           f"(cr.collector_collected_at IS NULL AND rp.received_at {operator} %s))")
+            params.extend([bound, bound])
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     count_where, count_params = where, list(params)
     if cursor:
         timestamp, row_id = decode_cursor(cursor, 'postgres', key)
         if timestamp is None:
-            clauses.append('cr.id < %s')
+            clauses.append('(cr.collector_collected_at IS NULL AND cr.id < %s)')
             params.append(row_id)
         else:
-            clauses.append('(cr.collector_collected_at, cr.id) < (%s, %s)')
+            clauses.append('((cr.collector_collected_at, cr.id) < (%s, %s) OR cr.collector_collected_at IS NULL)')
             params.extend([timestamp, row_id])
         where = ' WHERE ' + ' AND '.join(clauses)
     source = "FROM collector_results cr LEFT JOIN raw_payloads rp ON cr.payload_id = rp.payload_id" if join_rp else "FROM collector_results cr"
@@ -202,19 +203,20 @@ def telemetry_explorer(storage, limit=50, cursor=None, collector=None, username=
         search_cols = ['cr.hostname', 'rp.username', 'cr.collector']
         clauses.append("(" + " OR ".join(contains(col, search) for col in search_cols) + ")")
 
-    join_rp = bool(username or search)
+    join_rp = bool(username or search or start_time or end_time)
     for bound, operator in ((start_time, ">="), (end_time, "<=")):
         if bound:
-            clauses.append(f"cr.collector_collected_at {operator} %s")
-            params.append(bound)
+            clauses.append(f"(cr.collector_collected_at {operator} %s OR "
+                           f"(cr.collector_collected_at IS NULL AND rp.received_at {operator} %s))")
+            params.extend([bound, bound])
 
     if cursor:
         timestamp, row_id = decode_cursor(cursor, 'postgres', key)
         if timestamp is None:
-            clauses.append('cr.id < %s')
+            clauses.append('(cr.collector_collected_at IS NULL AND cr.id < %s)')
             params.append(row_id)
         else:
-            clauses.append('(cr.collector_collected_at, cr.id) < (%s, %s)')
+            clauses.append('((cr.collector_collected_at, cr.id) < (%s, %s) OR cr.collector_collected_at IS NULL)')
             params.extend([timestamp, row_id])
 
     where = " WHERE " + " AND ".join(clauses) if clauses else ""

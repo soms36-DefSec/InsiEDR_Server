@@ -1,0 +1,22 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: insiedr-staging
+  namespace: argocd
+spec:
+  project: insiedr
+  source:
+    repoURL: https://github.com/soms36-DefSec/InsiEDR_Server.git
+    targetRevision: main
+    path: deploy/kubernetes/overlays/staging
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: insiedr-staging
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions: [PruneLast=true]
+    retry:
+      limit: 3
+      backoff: {duration: 10s, factor: 2, maxDuration: 2m}

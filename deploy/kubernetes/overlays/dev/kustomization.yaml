@@ -1,0 +1,43 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: insiedr-dev
+resources:
+  - ../../base
+  - namespace.yaml
+  - ../../stateful
+configMapGenerator:
+  - name: insiedr-config
+    behavior: merge
+    literals:
+      - INSIEDR_CORS_ORIGINS=https://soc.dev.example.invalid
+      - INSIEDR_DASHBOARD_WS_ORIGINS=https://soc.dev.example.invalid
+      - INSIEDR_SERVER_IP=soc.dev.example.invalid
+      - INSIEDR_CLICKHOUSE_HOST=clickhouse
+      - INSIEDR_CLICKHOUSE_USER=insiedr
+      - INSIEDR_CLICKHOUSE_DB=insiedr_analytics
+images:
+  - name: insiedr-backend
+    newName: insiedr-backend
+    newTag: dev
+  - name: insiedr-frontend
+    newName: insiedr-frontend
+    newTag: dev
+patches:
+  - target: {kind: Ingress, name: insiedr-soc}
+    patch: |-
+      - {op: replace, path: /spec/rules/0/host, value: soc.dev.example.invalid}
+      - {op: replace, path: /spec/tls/0/hosts/0, value: soc.dev.example.invalid}
+  - target: {kind: Ingress, name: insiedr-agent}
+    patch: |-
+      - {op: replace, path: /spec/rules/0/host, value: agent.dev.example.invalid}
+      - {op: replace, path: /spec/tls/0/hosts/0, value: agent.dev.example.invalid}
+  - target: {kind: HorizontalPodAutoscaler, name: insiedr-backend}
+    patch: |-
+      - {op: replace, path: /spec/minReplicas, value: 1}
+      - {op: replace, path: /spec/maxReplicas, value: 2}
+  - target: {kind: Deployment, name: insiedr-frontend}
+    patch: |-
+      - {op: replace, path: /spec/replicas, value: 1}
+  - target: {kind: PodDisruptionBudget, name: insiedr-.*}
+    patch: |-
+      - {op: replace, path: /spec/minAvailable, value: 0}

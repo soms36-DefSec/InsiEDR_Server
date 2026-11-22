@@ -39,7 +39,7 @@ def issue_session(token: str, *, now: int | None = None) -> tuple[str, int]:
 
 
 def resolve_session(value: str | None, *, now: int | None = None) -> tuple[str, int] | None:
-    if not value or "." not in value:
+    if not value or not value.isascii() or "." not in value:
         return None
     payload, supplied_signature = value.rsplit(".", 1)
     expected_signature = _b64(hmac.new(_signing_key(), payload.encode("ascii"), hashlib.sha256).digest())

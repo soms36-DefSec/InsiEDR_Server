@@ -67,6 +67,11 @@ class EventSubscription:
         except RuntimeError:
             pass
 
+    def take_dropped(self) -> int:
+        with self.lock:
+            dropped, self.dropped = self.dropped, 0
+            return dropped
+
 
 class EventBroadcaster:
     """
@@ -187,7 +192,8 @@ class EventBroadcaster:
                         pass
 
     def publish(self, topic: str, event: str, data: dict[str, Any]) -> None:
-        message = {"event": event, "data": data, "timestamp": time.time(), "origin": self._origin}
+        message = {"event": event, "data": data, "timestamp": time.time(), "origin": self._origin,
+                   "id": uuid.uuid4().hex}
         # Local delivery never waits for Redis I/O or its pubsub listener.
         self._dispatch_local(topic, message)
         if self._redis_client:
@@ -247,8 +253,7 @@ async def _sse_generator(topic: str) -> AsyncGenerator[str, None]:
         while True:
             try:
                 message = await asyncio.wait_for(subscriber.get(), timeout=15)
-                if subscriber.dropped:
-                    subscriber.dropped = 0
+                if subscriber.take_dropped():
                     yield 'event: resync\ndata: {"reason":"slow_consumer"}\n\n'
                 yield f"event: {message['event']}\ndata: {json.dumps(message['data'], default=str)}\n\n"
             except asyncio.TimeoutError:

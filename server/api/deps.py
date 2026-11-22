@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Set
 from fastapi import Header, Request
+from starlette.requests import HTTPConnection
 
 from server.config import config
 from server.api.errors import AuthenticationError, ForbiddenError
@@ -33,7 +35,7 @@ class AgentPrincipal:
     is_authenticated: bool = True
 
 
-def get_storage(request: Request) -> Any:
+def get_storage(request: HTTPConnection) -> Any:
     """Extract storage instance from FastAPI app.state or legacy extensions."""
     if hasattr(request.app.state, "storage"):
         return request.app.state.storage
@@ -64,7 +66,7 @@ def extract_client_ip(request: Request) -> str | None:
     return request.client.host if request.client else None
 
 
-def _extract_token(request: Request, specific_header: str | None = None) -> str | None:
+def _extract_token(request: HTTPConnection, specific_header: str | None = None) -> str | None:
     """Extract credential from custom header or standard Authorization Bearer header."""
     if specific_header:
         val = request.headers.get(specific_header)
@@ -82,14 +84,20 @@ def _extract_token(request: Request, specific_header: str | None = None) -> str 
     return None
 
 
-def require_operator(required_permission: str | None = None) -> Callable[[Request], OperatorPrincipal]:
-    """
-    FastAPI dependency for dashboard routes.
+def resolve_operator_token(token: str | None) -> OperatorPrincipal | None:
+    if not token:
+        return None
+    roles = config.operator_roles.get(token)
+    if roles is None:
+        return None
+    return OperatorPrincipal(
+        actor=f"operator:{hashlib.sha256(token.encode()).hexdigest()[:12]}",
+        roles=roles,
+    )
 
-    The dashboard operator sign-in feature has been removed. Operator routes are
-    therefore available without an operator key; endpoint-agent authentication
-    remains independently enforced by ``require_agent``.
-    """
+
+def require_operator(required_permission: str | None = None) -> Callable[[Request], OperatorPrincipal]:
+    """Apply operator RBAC when configured, including on the dashboard fallback."""
     def _dependency(request: Request) -> OperatorPrincipal:
         token = _extract_token(request, specific_header="X-Operator-Key")
         if not token:
@@ -97,24 +105,13 @@ def require_operator(required_permission: str | None = None) -> Callable[[Reques
             if session:
                 token = session[0]
 
-        if token:
-            roles_map = config.operator_roles
-            roles: Set[str] = set()
-
-            if token in roles_map:
-                roles = set(roles_map[token])
-            elif config.operator_api_key and hmac.compare_digest(token.encode("utf-8"), config.operator_api_key.encode("utf-8")):
-                roles = {"admin"}
-            else:
-                roles = {"admin"}
-
-            principal = OperatorPrincipal(
-                actor=f"operator:{hashlib.sha256(token.encode()).hexdigest()[:12]}",
-                roles=roles,
-            )
+        principal = resolve_operator_token(token)
+        if principal:
             if required_permission and not principal.has_permission(required_permission):
                 raise ForbiddenError(f"Insufficient permissions: required '{required_permission}'", status_code=403)
             return principal
+        if config.operator_auth_enforced:
+            raise AuthenticationError("Missing or invalid operator credentials", status_code=401)
 
         return OperatorPrincipal(
             actor="operator:dashboard",
@@ -133,6 +130,10 @@ def authenticate_agent_request(request: Request) -> AgentPrincipal:
     - Unbound or invalid token -> 401
     - Identity mismatch (claimed vs bound) -> 403
     """
+    ingress_host = os.environ.get("INSIEDR_AGENT_INGRESS_HOST")
+    if ingress_host and request.url.hostname != ingress_host.lower():
+        raise ForbiddenError("Use the designated agent ingress", status_code=403)
+
     token = _extract_token(request, specific_header="X-Agent-Token")
     header_agent_id = (
         request.headers.get("X-Agent-ID")

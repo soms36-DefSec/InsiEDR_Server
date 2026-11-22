@@ -2,15 +2,15 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import type { DashboardSummary, SystemHealth, RiskEvent, TelemetryLog } from '../types/telemetry';
 import { fetchApi, fetchDashboardSummary, fetchHealth, fetchTelemetry } from '../services/api';
 import { notifyTelemetry } from '../services/telemetryStream';
+import { useDashboardWebSocket, type DashboardEvent } from './useDashboardWebSocket';
 
-// One multiplexed SSE connection; views subscribe without re-rendering the shell
-// for every telemetry event. REST is the authoritative recovery path.
+// Multiplex dashboard events and recover durable state from REST snapshots.
 export function useRealTimeStream() {
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [logs, setLogs] = useState<TelemetryLog[]>([]);
   const [liveThreats, setLiveThreats] = useState<RiskEvent[]>([]);
-  const [connectionMode, setConnectionMode] = useState<'sse' | 'polling' | 'disconnected'>('polling');
+  const [fallbackMode, setFallbackMode] = useState<'sse' | 'polling'>('polling');
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -19,6 +19,7 @@ export function useRealTimeStream() {
   const controller = useRef<AbortController | null>(null);
   const requestSeq = useRef(0);
   const latestAppliedSeq = useRef(0);
+  const eventRefresh = useRef<number | undefined>(undefined);
 
   const refreshAll = useCallback((): Promise<void> => {
     if (inFlight.current) return inFlight.current;
@@ -85,74 +86,83 @@ export function useRealTimeStream() {
     if (response.ok) setLogs(response.logs);
   }, []);
 
+  const handleEvent = useCallback((event: DashboardEvent) => {
+    if (event.type === 'resync' || event.type === 'telemetry_changed') notifyTelemetry();
+    if (event.type === 'threat_alert') {
+      const { data } = event;
+      if (typeof data.username === 'string' &&
+          (typeof data.risk_score === 'number' || typeof data.risk_score === 'string')) {
+        const threat: RiskEvent = {
+          ...data, username: data.username, risk_score: data.risk_score,
+          id: typeof data.id === 'string' || typeof data.id === 'number' ? data.id : event.id,
+          created_at: typeof data.created_at === 'string' ? data.created_at : new Date().toISOString(),
+        };
+        setLiveThreats(previous => [threat, ...previous.filter(item => threat.id === undefined || item.id !== threat.id)].slice(0, 50));
+      }
+    }
+    if (eventRefresh.current === undefined) {
+      eventRefresh.current = window.setTimeout(() => {
+        eventRefresh.current = undefined;
+        // A change during a REST snapshot requires a follow-up snapshot.
+        const pendingRefresh = inFlight.current;
+        const signal = controller.current?.signal;
+        if (pendingRefresh) void pendingRefresh.then(() => { if (!signal?.aborted) void refreshAll(); });
+        else void refreshAll();
+      }, 80);
+    }
+  }, [refreshAll]);
+  const websocket = useDashboardWebSocket(autoRefresh, handleEvent);
+  const websocketConnected = websocket.state === 'connected';
+  const useSseFallback = websocket.state === 'reconnecting' || websocket.state === 'failed';
+
   useEffect(() => {
     void refreshAll();
-    return () => { controller.current?.abort(); inFlight.current = null; };
+    return () => {
+      controller.current?.abort();
+      inFlight.current = null;
+      window.clearTimeout(eventRefresh.current);
+      eventRefresh.current = undefined;
+    };
   }, [refreshAll]);
 
   useEffect(() => {
-    if (!autoRefresh) return;
+    if (!autoRefresh || !useSseFallback) return;
+    setFallbackMode('polling');
     let source: EventSource | undefined;
-    let summaryTimer: number | undefined;
-    let alertTimer: number | undefined;
-    let pendingAlerts: RiskEvent[] = [];
-    const scheduleSummary = () => {
-      if (summaryTimer !== undefined) return;
-      // Fast 80ms debounce so dynamic events trigger near-instantly without flooding the network
-      summaryTimer = window.setTimeout(() => {
-        summaryTimer = undefined;
-        void refreshAll();
-      }, 80);
-    };
     try {
       source = new EventSource('/api/v1/stream/dashboard');
       source.onopen = () => {
-        setConnectionMode('sse');
-        scheduleSummary();
-        notifyTelemetry(); // Reconnect also recovers events missed while offline.
+        setFallbackMode('sse');
+        handleEvent({ type: 'resync' });
       };
-      source.onerror = () => setConnectionMode('polling');
-      source.addEventListener('telemetry_changed', () => {
-        notifyTelemetry();
-        scheduleSummary(); // Dynamically update dashboard summary when new telemetry logs arrive!
-      });
-      source.addEventListener('agent_status', scheduleSummary);
-      source.addEventListener('resync', () => { notifyTelemetry(); scheduleSummary(); });
-      source.addEventListener('threat_alert', (event) => {
-        try {
-          const payload = JSON.parse((event as MessageEvent).data);
-          pendingAlerts.unshift({ ...payload, created_at: payload.created_at || new Date().toISOString() });
-          pendingAlerts = pendingAlerts.slice(0, 50);
-          if (alertTimer === undefined) alertTimer = window.setTimeout(() => {
-            const batch = pendingAlerts;
-            pendingAlerts = [];
-            alertTimer = undefined;
-            setLiveThreats((previous) => [...batch, ...previous].slice(0, 50));
-          }, 30);
-          scheduleSummary();
-        } catch { /* A malformed event must not stop reconnect/recovery. */ }
-      });
+      source.onerror = () => setFallbackMode('polling');
+      source.addEventListener('resync', () => handleEvent({ type: 'resync' }));
+      for (const type of ['telemetry_changed', 'agent_status', 'threat_alert', 'review_changed'] as const) {
+        source.addEventListener(type, (event) => {
+          try {
+            const data = JSON.parse((event as MessageEvent).data);
+            if (data && typeof data === 'object' && !Array.isArray(data)) handleEvent({ type, data });
+          } catch { /* Ignore malformed legacy frames. */ }
+        });
+      }
     } catch {
-      setConnectionMode('polling');
+      setFallbackMode('polling');
     }
-    return () => {
-      source?.close();
-      window.clearTimeout(summaryTimer);
-      window.clearTimeout(alertTimer);
-    };
-  }, [autoRefresh, refreshAll]);
+    return () => source?.close();
+  }, [autoRefresh, useSseFallback, handleEvent]);
 
   useEffect(() => {
     if (!autoRefresh) return;
     // Bounded fast polling in both modes (5s for quick responsiveness)
     const timer = window.setInterval(() => { void refreshAll(); }, 5000);
     return () => window.clearInterval(timer);
-  }, [autoRefresh, connectionMode, refreshAll]);
+  }, [autoRefresh, refreshAll]);
 
   return {
     summary, health, logs, liveThreats, lastUpdated, isLoading, error, autoRefresh,
-    isConnected: autoRefresh && connectionMode === 'sse',
-    connectionMode: autoRefresh ? connectionMode : 'disconnected' as const,
+    isConnected: autoRefresh && (websocketConnected || (useSseFallback && fallbackMode === 'sse')),
+    connectionMode: !autoRefresh ? 'disconnected' as const : websocketConnected ? 'websocket' as const : useSseFallback ? fallbackMode : 'polling' as const,
+    websocket,
     toggleAutoRefresh: useCallback(() => setAutoRefresh((previous) => !previous), []),
     refreshAll, refreshLogs,
   };

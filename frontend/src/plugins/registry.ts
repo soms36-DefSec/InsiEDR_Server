@@ -20,6 +20,7 @@
 
 import React from 'react';
 import type { DashboardSummary, SystemHealth, TelemetryLog } from '../types/telemetry';
+import type { DashboardCommand } from '../hooks/useDashboardWebSocket';
 
 /**
  * Shared runtime context delivered to all active plugins.
@@ -32,10 +33,11 @@ export interface PluginContextData {
   health: SystemHealth | null;
   /** Recent raw telemetry log events */
   logs: TelemetryLog[];
-  /** True when real-time SSE stream is actively connected */
+  /** True when either real-time transport is connected */
   isConnected: boolean;
   autoRefresh?: boolean;
-  connectionMode?: 'sse' | 'polling' | 'disconnected';
+  connectionMode?: 'websocket' | 'sse' | 'polling' | 'disconnected';
+  sendDashboardCommand?: (command: DashboardCommand) => Promise<void>;
   /** Triggers deep-dive behavioral drilldown drawer for a specific identity */
   onOpenDrillDown?: (username: string, hostname?: string) => void;
   /** Filters the Telemetry Explorer to a specific collector domain */
