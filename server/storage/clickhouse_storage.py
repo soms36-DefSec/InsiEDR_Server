@@ -281,6 +281,9 @@ class ClickHouseStorage:
             if "connection" in err_msg or "refused" in err_msg or "closed" in err_msg or "broken pipe" in err_msg:
                 self._is_connected = False
                 self._last_ping_status = False
+            if "s3_error" in err_msg or "aws_error" in err_msg:
+                from server.storage.archive_objects import ArchiveUnavailable
+                raise ArchiveUnavailable("ClickHouse SDS tier unavailable") from exc
             raise
 
     def ensure_schema(self) -> None:

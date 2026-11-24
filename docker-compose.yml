@@ -11,6 +11,40 @@ x-service-defaults: &service-defaults
       max-file: "3"
 
 services:
+  minio:
+    <<: *service-defaults
+    profiles: [sds]
+    image: ${SDS_MINIO_IMAGE:-quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z}
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        : "$${MINIO_ROOT_USER:?Set SDS_MINIO_ROOT_USER}"
+        : "$${MINIO_ROOT_PASSWORD:?Set SDS_MINIO_ROOT_PASSWORD}"
+        exec minio server /data --console-address :9001
+    environment:
+      MINIO_ROOT_USER: ${SDS_MINIO_ROOT_USER:-}
+      MINIO_ROOT_PASSWORD: ${SDS_MINIO_ROOT_PASSWORD:-}
+    volumes:
+      - sds_objects:/data
+    networks: [data]
+
+  minio-init:
+    profiles: [sds]
+    image: ${SDS_MC_IMAGE:-quay.io/minio/mc:RELEASE.2025-08-13T08-35-41Z}
+    depends_on:
+      - minio
+    entrypoint: [/bin/sh, /bootstrap/init.sh]
+    environment:
+      SDS_ROOT_USER: ${SDS_MINIO_ROOT_USER:-}
+      SDS_ROOT_PASSWORD: ${SDS_MINIO_ROOT_PASSWORD:-}
+      SDS_ARCHIVE_ACCESS_KEY: ${SDS_ARCHIVE_ACCESS_KEY:-}
+      SDS_ARCHIVE_SECRET_KEY: ${SDS_ARCHIVE_SECRET_KEY:-}
+      SDS_CLICKHOUSE_ACCESS_KEY: ${SDS_CLICKHOUSE_ACCESS_KEY:-}
+      SDS_CLICKHOUSE_SECRET_KEY: ${SDS_CLICKHOUSE_SECRET_KEY:-}
+    volumes:
+      - ./deploy/sds:/bootstrap:ro
+    networks: [data]
+
   db:
     <<: *service-defaults
     image: postgres:16-alpine
@@ -274,6 +308,7 @@ networks:
   edge:
 
 volumes:
+  sds_objects:
   postgres_data:
   redis_data:
   clickhouse_data:

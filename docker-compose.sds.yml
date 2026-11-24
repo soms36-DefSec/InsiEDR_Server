@@ -1,0 +1,31 @@
+# Optional SDS overlay. Provision a local MinIO pair or point at external S3/RGW first.
+services:
+  clickhouse:
+    environment:
+      INSIEDR_CH_SDS_ENDPOINT: ${SDS_CLICKHOUSE_ENDPOINT:-http://minio:9000/insiedr-clickhouse/telemetry/}
+      INSIEDR_CH_SDS_ACCESS_KEY: ${SDS_CLICKHOUSE_ACCESS_KEY:?Provision the ClickHouse SDS access key}
+      INSIEDR_CH_SDS_SECRET_KEY: ${SDS_CLICKHOUSE_SECRET_KEY:?Provision the ClickHouse SDS secret key}
+    volumes:
+      - ./deploy/clickhouse/sds-storage.xml:/etc/clickhouse-server/config.d/sds-storage.xml:ro
+    networks: [data, sds_egress]
+  backend:
+    # The v3 acceptance journal has exactly one owner.
+    command: [uvicorn, "server.app:app", --host, "0.0.0.0", --port, "5000", --workers, "1", --ws, websockets, --ws-max-size, "4096", --ws-max-queue, "16", --timeout-graceful-shutdown, "60"]
+    environment:
+      INSIEDR_ARCHIVE_BACKEND: s3
+      INSIEDR_SDS_ENDPOINT: ${SDS_ARCHIVE_ENDPOINT:-http://minio:9000}
+      INSIEDR_SDS_ARCHIVE_BUCKET: ${SDS_ARCHIVE_BUCKET:-insiedr-archive}
+      INSIEDR_SDS_QUEUE_PATH: /app/data/sds/queue.sqlite3
+      INSIEDR_SDS_QUEUE_KEY: ${INSIEDR_SDS_QUEUE_KEY:?Provision a persistent base64 SDS queue key}
+      AWS_ACCESS_KEY_ID: ${SDS_ARCHIVE_ACCESS_KEY:?Provision the archive SDS access key}
+      AWS_SECRET_ACCESS_KEY: ${SDS_ARCHIVE_SECRET_KEY:?Provision the archive SDS secret key}
+    volumes:
+      - sds_upload_queue:/app/data/sds
+      - ${SDS_JOURNAL_VOLUME:-sds_ingest_journal}:/app/data/ingest-journal
+
+volumes:
+  sds_upload_queue:
+  sds_ingest_journal:
+
+networks:
+  sds_egress:

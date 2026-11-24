@@ -97,8 +97,9 @@ class ClickHouseEvents:
             if not result.result_rows:
                 raise RuntimeError('v3 table metadata could not be verified')
             engine,partition,sorting,definition=result.result_rows[0]
+            from server.storage.clickhouse_tiering import has_safe_ttl
             if (engine!='ReplacingMergeTree' or partition!='toDate(received_at)'
-                    or sorting.replace(' ','').strip('()')!='collected_at,id' or ' TTL ' in definition.upper()):
+                    or sorting.replace(' ','').strip('()')!='collected_at,id' or not has_safe_ttl(definition)):
                 raise RuntimeError('incompatible v3 table schema; migrate explicitly before startup')
             columns=self.storage._client.query(f'''SELECT name FROM system.columns
                 WHERE database=currentDatabase() AND table='{TABLE}' ''').result_rows
@@ -479,6 +480,7 @@ class RAMTelemetryStorage:
         self._live_thread=None
         self._admission_lock = threading.Lock()
         self.last_error = None
+        self.last_archive_error = None
         self._metrics = {}
         self._accepted_bytes = self._drained_bytes = 0
         self._last_sample = time.monotonic()-2
@@ -715,6 +717,8 @@ class RAMTelemetryStorage:
 
     def _run(self):
         last_archive = last_compact = last_warm = 0
+        retry_archive_at = 0
+        from server.storage.archive_objects import ArchiveUnavailable
         while not self._stop.is_set():
             try:
                 limits,stats=self.sample_pressure()
@@ -728,10 +732,16 @@ class RAMTelemetryStorage:
                     floor=(min(days) if days else (datetime.now(timezone.utc)+timedelta(days=1)).date().isoformat())+'T00:00:00.000+00:00'
                     self.journal.compact(max(self.replay_hours,self.retention_days*24)+1,floor)
                     last_compact = time.monotonic()
-                if limits.archive and time.monotonic()-last_archive > 3600:
+                if limits.archive and time.monotonic() >= max(last_archive + 3600, retry_archive_at):
                     if self.archive_once():
                         last_archive = time.monotonic()
+                        self.last_archive_error = None
                 self.last_error = None
+            except ArchiveUnavailable as exc:
+                retry_archive_at = time.monotonic() + 30
+                self.last_error = str(exc)
+                self.last_archive_error = str(exc)
+                log.warning('SDS unavailable; telemetry archive source and retry work retained: %s', exc)
             except Exception as exc:
                 self.last_error = str(exc)
                 log.warning('telemetry worker retained durable backlog: %s', exc)
@@ -1143,6 +1153,7 @@ def build_ram_storage(legacy):
     """Fail startup closed rather than silently enable a partially migrated path."""
     from server.config import config
     from server.storage.telemetry_archive import PostgresArchive
+    from server.storage.archive_objects import objects_from_environment
     if legacy is None or not getattr(legacy, 'ch', None) or not legacy.ch.is_connected():
         raise RuntimeError('RAM telemetry requires a connected ClickHouse instance')
     if getattr(legacy.pg, '_is_sqlite', False):
@@ -1158,7 +1169,7 @@ def build_ram_storage(legacy):
         raise ValueError('retention must be greater than positive active-storage days')
     events = ClickHouseEvents(legacy.ch)
     events.ensure_schema()
-    archive = PostgresArchive(legacy.pg)
+    archive = PostgresArchive(legacy.pg, objects=objects_from_environment())
     archive.ensure_schema()
     client = None
     async_client=None

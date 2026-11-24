@@ -65,7 +65,7 @@ COPY model/run/schema.json ./model/run/schema.json
 # Security Hardening: Non-root user (Principle of Least Privilege)
 RUN groupadd --gid 10001 insiedr && \
     useradd --uid 10001 --gid insiedr --shell /usr/sbin/nologin --no-create-home insiedr && \
-    mkdir -p /app/data/dlq /app/data/ingest-journal /app/data/spool && \
+    mkdir -p /app/data/dlq /app/data/ingest-journal /app/data/spool /app/data/sds && \
     chown -R insiedr:insiedr /app/data
 
 # Switch to unprivileged user

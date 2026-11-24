@@ -49,6 +49,8 @@ deploy/*
 deploy/clickhouse/*
 !deploy/clickhouse/low-memory.xml
 !deploy/clickhouse/query-limits.xml
+!deploy/clickhouse/sds-storage.xml
+!deploy/sds/
 !deploy/kubernetes/
 
 # Logs

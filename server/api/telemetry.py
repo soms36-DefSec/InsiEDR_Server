@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from server.api.errors import AnalyticsUnavailableError
 from server.api.deps import get_storage, require_operator, OperatorPrincipal
 from server.api.contracts import TelemetryExplorerResponse
+from server.storage.archive_objects import ArchiveUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,8 @@ async def get_telemetry_explorer(
                 }
                 api_cache.set(cache_key, res, ttl=5.0)
                 return res
+            except ArchiveUnavailable:
+                raise
             except Exception as exc:
                 logger.warning("get_telemetry_explorer query error: %s; falling back to get_telemetry_page", exc)
 
@@ -94,6 +97,8 @@ async def get_telemetry_explorer(
                     status=status, search=search, start_time=start_time, end_time=end_time,
                     cursor=cursor, include_total=False, include_enrichment=False,
                 ))
+            except ArchiveUnavailable:
+                raise
             except Exception as pg_exc:
                 logger.error("PostgreSQL get_telemetry_page fallback also failed: %s", pg_exc)
                 return {"ok": True, "events": [], "logs": [], "limit": limit, "source": "postgres", "has_more": False}

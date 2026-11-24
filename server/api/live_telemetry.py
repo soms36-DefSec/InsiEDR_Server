@@ -21,9 +21,12 @@ async def storage_health(storage=Depends(get_storage),
     if getattr(type(storage),'cache_revision',None) is None:
         return {'mode':'legacy','enabled':False}
     status=await anyio.to_thread.run_sync(storage.journal.stats)
+    objects = getattr(getattr(storage, 'archive', None), 'objects', None)
+    spool = await anyio.to_thread.run_sync(objects.spool.stats) if objects is not None else None
     return dict(mode='server-v3',enabled=True,journal=status,
                 pressure=storage.controller.level.name,metrics=storage._metrics,
-                last_worker_error=storage.last_error)
+                last_worker_error=storage.last_error, last_archive_error=getattr(storage, 'last_archive_error', None),
+                archive_spool=spool)
 
 
 def text(value):

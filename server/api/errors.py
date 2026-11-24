@@ -74,6 +74,13 @@ class AnalyticsUnavailableError(APIException, PoolError):
 
 def register_error_handlers(app: Any) -> None:
     """Register uniform JSON error handlers on the FastAPI application."""
+    from server.storage.archive_objects import ArchiveUnavailable
+
+    @app.exception_handler(ArchiveUnavailable)
+    async def handle_archive_unavailable(request: Request, exc: ArchiveUnavailable):
+        response = api_error(code="ARCHIVE_UNAVAILABLE", message=str(exc), status_code=503)
+        response.headers["Retry-After"] = "30"
+        return response
 
     @app.exception_handler(PoolError)
     @app.exception_handler(QueryCanceled)

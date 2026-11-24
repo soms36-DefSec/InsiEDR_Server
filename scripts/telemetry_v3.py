@@ -21,6 +21,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from server.storage.ingest_journal import canonical, IngestJournal
 from server.storage.ram_telemetry import COLUMNS, TABLE, ClickHouseEvents, normalize, feature_rows, utc
 from server.storage.telemetry_archive import PostgresArchive
+from server.storage.archive_objects import objects_from_environment
 
 
 def legacy_row(row):
@@ -303,15 +304,7 @@ def all_events(events,archive):
                 break
             yield from rows
             after=(rows[-1]['collected_at'],rows[-1]['id'])
-    # One BYTEA at a time, never all archive bodies in a client cursor result.
-    with archive.pg.connection() as conn,closing(conn.cursor()) as cur:
-        cur.execute('SELECT day,ordinal FROM telemetry_archive_chunks ORDER BY day,ordinal')
-        keys=cur.fetchall()
-    for day,ordinal in keys:
-        with archive.pg.connection() as conn,closing(conn.cursor()) as cur:
-            cur.execute('''SELECT checksum,record_count,plain_bytes,data FROM telemetry_archive_chunks
-                           WHERE day=%s AND ordinal=%s''',(day,ordinal))
-            yield from archive._decode(*cur.fetchone())
+    yield from archive.iter_rows()
 
 
 def rollback_export(pg,events,archive,journal):
@@ -440,7 +433,7 @@ def main():
     try:
         events=ClickHouseEvents(ch)
         events.ensure_schema()
-        archive=PostgresArchive(pg)
+        archive=PostgresArchive(pg, objects=objects_from_environment())
         archive.ensure_schema()
         if args.operation=='backfill':
             import base64
