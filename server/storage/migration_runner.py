@@ -94,6 +94,12 @@ def run_sql_script(connection, sql_text: str, commit: bool = True) -> int:
                 statement = statement.replace("ADD COLUMN IF NOT EXISTS", "ADD COLUMN")
                 statement = statement.replace("BIGSERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT")
                 statement = statement.replace("SERIAL PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT")
+                statement = statement.replace("UUID", "TEXT")
+                statement = statement.replace("JSONB", "TEXT")
+                statement = statement.replace("BOOLEAN", "INTEGER")
+                statement = statement.replace("DEFAULT FALSE", "DEFAULT 0")
+                statement = statement.replace("DEFAULT TRUE", "DEFAULT 1")
+                statement = statement.replace("DEFAULT gen_random_uuid()", "DEFAULT ''")
                 statement = statement.replace("NOW()", "CURRENT_TIMESTAMP")
                 statement = statement.replace("TIMESTAMPTZ", "TIMESTAMP")
                 import re

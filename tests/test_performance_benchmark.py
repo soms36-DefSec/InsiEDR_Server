@@ -61,11 +61,12 @@ def test_concurrent_agent_heartbeat_benchmark():
     print(f"Latency: p50={p50:.2f}ms, p95={p95:.2f}ms, max={max_lat:.2f}ms")
 
 
-def test_concurrent_operator_command_benchmark():
+def test_concurrent_operator_command_benchmark(monkeypatch):
     """Benchmark concurrent operator command dispatch and atomic audit logging."""
+    monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "perf-test-op-key")
     storage = HardenedMockStorage()
     app = create_app(storage=storage, apply_migrations=False)
-    client = TestClient(app)
+    client = TestClient(app, headers={"Authorization": "Bearer perf-test-op-key"})
 
     num_commands = 50
     concurrency = 5

@@ -162,10 +162,15 @@ def mock_storage():
 
 
 @pytest.fixture
-def client(mock_storage):
+def client(mock_storage, monkeypatch):
+    monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "fastapi-test-op-key")
     app = create_app(storage=mock_storage, apply_migrations=False)
     api_cache.clear()
-    with TestClient(app, raise_server_exceptions=False) as c:
+    with TestClient(
+        app,
+        headers={"Authorization": "Bearer fastapi-test-op-key"},
+        raise_server_exceptions=False,
+    ) as c:
         yield c
 
 
@@ -184,7 +189,7 @@ def test_swagger_ui_renders(client):
     assert spec["openapi"].startswith("3.")
     assert "paths" in spec
     assert "/api/logs" in spec["paths"]
-    assert "/api/v1/stream/threats" in spec["paths"]
+    assert "/api/v1/events/search" in spec["paths"]
     assert "/api/v1/export/logs" in spec["paths"]
 
 
@@ -216,34 +221,78 @@ def test_dual_route_agents(client):
 
 
 def test_dashboard_summary_and_stats(client):
-    """Verify /api/dashboard-summary and /api/stats work for fleet telemetry."""
-    r_summary = client.get("/api/dashboard-summary")
-    r_v1 = client.get("/api/v1/dashboard-summary")
-    assert r_summary.status_code == 200
-    assert r_v1.status_code == 200
-    data = r_summary.json()
-    assert data["ok"] is True
-    assert len(data["agents"]) == 2
-    assert "risk_counts" in data
+    """Verify /api/v1/endpoints, /api/v1/alerts, and /api/v1/system/health return SOC posture."""
+    r_ep = client.get("/api/v1/endpoints")
+    r_alerts = client.get("/api/v1/alerts")
+    r_sys = client.get("/api/v1/system/health")
+    assert r_ep.status_code == 200
+    assert r_alerts.status_code == 200
+    assert r_sys.status_code == 200
+    assert len(r_ep.json()["items"]) == 2
+    assert "counts" in r_alerts.json()
+    assert "telemetry_backend" in r_sys.json()
 
 
 # ------------------------------------------------------------------------------
 # 4. In-Memory TTL Cache Tests
 # ------------------------------------------------------------------------------
-def test_stats_ttl_caching(client, mock_storage):
-    """Verify /api/stats serves cached results on consecutive calls."""
-    assert mock_storage.stats_calls == 0
+def test_stats_ttl_caching(monkeypatch):
+    """Verify /api/v1/events/histogram serves cached results when watermark is unchanged."""
+    import sqlite3
+    from contextlib import contextmanager
+    from datetime import datetime, timedelta, timezone
+    from server.storage.postgres_storage import PostgresStorage, _SQLiteParamAdapter
 
-    # First call: cache miss, hits storage
-    r1 = client.get("/api/v1/stats")
-    assert r1.status_code == 200
-    assert mock_storage.stats_calls == 1
+    api_cache.clear()
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.executescript(
+        """
+        CREATE TABLE raw_payloads (payload_id TEXT PRIMARY KEY, username TEXT, received_at TEXT);
+        CREATE TABLE collector_results (id INTEGER PRIMARY KEY, payload_id TEXT, agent_id TEXT,
+            collector TEXT, collector_collected_at TEXT, hostname TEXT, status TEXT, payload_json TEXT);
+        """
+    )
+    now = datetime.now(timezone.utc)
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute("INSERT INTO raw_payloads VALUES ('p-1', 'alice', ?)", (now_str,))
+    conn.execute(
+        "INSERT INTO collector_results VALUES (1, 'p-1', 'agent-01', 'process', ?, 'DESKTOP-01', 'success', '{}')",
+        (now_str,),
+    )
+    conn.commit()
 
-    # Second call: cache hit, does not hit storage
-    r2 = client.get("/api/stats")
-    assert r2.status_code == 200
-    assert mock_storage.stats_calls == 1  # call count did not increment!
-    assert r1.json() == r2.json()
+    calls = []
+    conn.set_trace_callback(calls.append)
+
+    @contextmanager
+    def checkout():
+        yield _SQLiteParamAdapter(conn)
+
+    storage = PostgresStorage.__new__(PostgresStorage)
+    storage.connection = checkout
+    storage._is_sqlite = True
+    storage.telemetry_read_backend = "postgres"
+    storage.ch = None
+
+    monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "fastapi-cache-op-key")
+    app = create_app(storage=storage, apply_migrations=False)
+    with TestClient(app, headers={"Authorization": "Bearer fastapi-cache-op-key"}) as c:
+        payload = {
+            "time_range": {
+                "start": (now - timedelta(hours=1)).isoformat(),
+                "end": (now + timedelta(minutes=1)).isoformat(),
+            },
+            "interval": "1m",
+        }
+        r1 = c.post("/api/v1/events/histogram", json=payload)
+        assert r1.status_code == 200
+        queries_after_r1 = len(calls)
+
+        r2 = c.post("/api/v1/events/histogram", json=payload)
+        assert r2.status_code == 200
+        assert r1.json() == r2.json()
+        assert not any("GROUP BY" in sql for sql in calls[queries_after_r1:])
+    conn.close()
 
 
 # ------------------------------------------------------------------------------

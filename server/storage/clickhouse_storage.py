@@ -250,15 +250,26 @@ class ClickHouseStorage:
         finally:
             self._client_lock.release()
 
-    def _query(self, query: str, parameters: Optional[Dict[str, Any]] = None) -> Any:
+    def _query(
+        self,
+        query: str,
+        parameters: Optional[Dict[str, Any]] = None,
+        settings: Optional[Dict[str, Any]] = None,
+        *,
+        query_id: str | None = None,
+    ) -> Any:
         """Execute a parameterized query with server-side memory & execution time quotas."""
-        settings = {
+        effective_settings = {
             "max_execution_time": self.query_timeout,
             "timeout_before_checking_execution_speed": 0,
             "max_memory_usage": self.max_memory_usage,
             "max_bytes_before_external_group_by": 0,
             "max_bytes_before_external_sort": 0,
         }
+        if settings:
+            effective_settings.update(settings)
+        if query_id:
+            effective_settings["query_id"] = query_id
         if self.collector_schema_version == 2:
             # Route older count/export APIs through the same deduplicated source.
             # This only rewrites a fixed internal table token, never parameters.
@@ -269,7 +280,7 @@ class ClickHouseStorage:
                 from server.api.errors import AnalyticsUnavailableError
                 raise AnalyticsUnavailableError('Analytics connection is busy')
             try:
-                res = self._client.query(query, parameters=parameters, settings=settings)
+                res = self._client.query(query, parameters=parameters, settings=effective_settings)
             finally:
                 self._client_lock.release()
             self._last_ping_time = time.monotonic()
@@ -285,6 +296,18 @@ class ClickHouseStorage:
                 from server.storage.archive_objects import ArchiveUnavailable
                 raise ArchiveUnavailable("ClickHouse SDS tier unavailable") from exc
             raise
+
+    def kill_query(self, query_id: str) -> None:
+        """Propagate request cancellation to an in-flight ClickHouse query."""
+        if not query_id or not self.is_connected():
+            return
+        try:
+            self._client.command(
+                "KILL QUERY WHERE query_id = %(qid)s ASYNC",
+                parameters={"qid": str(query_id)},
+            )
+        except Exception as exc:
+            logger.debug("ClickHouse KILL QUERY notice for %s: %s", query_id, exc)
 
     def ensure_schema(self) -> None:
         """Create ClickHouse database and telemetry tables if not already present."""
@@ -315,6 +338,26 @@ class ClickHouseStorage:
                         f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS agent_quality_json String DEFAULT ''")
                     self._client.command(
                         f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS feature_quality_json String DEFAULT ''")
+                    self._client.command(
+                        f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS ingest_seq UInt64 DEFAULT 0")
+                    self._client.command(
+                        f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS tenant_id LowCardinality(String) DEFAULT '6b92290b-4bb1-5b8d-835b-606fb4e55a40'")
+                for col_ddl in (
+                    "ingest_time DateTime64(3, 'UTC') DEFAULT now64(3)",
+                    "ingest_seq UInt64 DEFAULT 0",
+                    "event_action LowCardinality(String) DEFAULT ''",
+                    "severity UInt8 DEFAULT 10",
+                    "process_name String DEFAULT ''",
+                    "file_path String DEFAULT ''",
+                    "dest_ip String DEFAULT ''",
+                    "file_hash String DEFAULT ''",
+                    "process_guid String DEFAULT ''",
+                    "usb_device_id String DEFAULT ''",
+                    "correlation_id String DEFAULT ''",
+                ):
+                    self._client.command(f"ALTER TABLE telemetry_events ADD COLUMN IF NOT EXISTS {col_ddl}")
+                for tbl in ('process_events', 'network_events'):
+                    self._client.command(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS ingest_seq UInt64 DEFAULT 0")
                 # CREATE IF NOT EXISTS does not update settings on existing tables.
                 # Bounded block dedup complements, but does not replace, read dedup.
                 for table in ('raw_payloads', 'collector_results', 'collector_events_v2', 'normalized_features',
@@ -322,6 +365,9 @@ class ClickHouseStorage:
                               'telemetry_events', 'process_events', 'network_events'):
                     self._client.command(
                         f'ALTER TABLE {table} MODIFY SETTING non_replicated_deduplication_window = 10000')
+                if os.environ.get("INSIEDR_CH_ENDPOINT_EVENTS_ENABLED", "false").lower() in ("1", "true", "yes"):
+                    from server.storage.clickhouse_migrations import apply_clickhouse_migrations
+                    apply_clickhouse_migrations(self._client, database=self.database)
                 logger.info("ClickHouse schema verified and up to date in '%s'.", self.database)
 
                 # Automatic backfill of historical collector_results into telemetry_events
@@ -419,7 +465,7 @@ class ClickHouseStorage:
         allowed = {
             'collector_results', 'collector_events_v2', 'normalized_features',
             'risk_events', 'model_outputs', 'anomalies',
-            'telemetry_events', 'process_events', 'network_events',
+            'telemetry_events', 'process_events', 'network_events', 'endpoint_events',
         }
         for record in records:
             before_insert()
@@ -445,8 +491,11 @@ class ClickHouseStorage:
                                 ('protocol_version','scheme','payload_id','key_id','created_at')}
                 if not payload.get('payload_id'):
                     raise ValueError('Outbox payload has no stable identity')
+                ingest_seq = int(record.get('ingest_seq') or value.get('_ingest_seq') or 0)
+                tenant_id = record.get('tenant_id') or value.get('_tenant_id')
                 self.store_raw_payload(envelope, payload,
-                                       _sink=sink, received_at=record['created_at'])
+                                       _sink=sink, received_at=record['created_at'],
+                                       ingest_seq=ingest_seq, tenant_id=tenant_id)
             elif record['target_table'] in allowed:
                 sink.add(record['target_table'], value)
             else:
@@ -500,17 +549,44 @@ class ClickHouseStorage:
     # --------------------------------------------------------------------------
 
     def store_raw_payload(self, envelope: Dict[str, Any], decrypted_payload: Dict[str, Any],
-                          *, _sink=None, received_at=None) -> None:
+                          *, _sink=None, received_at=None, ingest_seq: int = 0,
+                          tenant_id: str | None = None) -> None:
         """Queue raw payload, collector results, and normalized features for ClickHouse batching."""
         payload_id = decrypted_payload.get("payload_id")
         agent_id = decrypted_payload.get("agent_id")
         if not payload_id or not self.is_connected():
             raise RuntimeError('ClickHouse unavailable or payload identity missing')
 
+        from server.security.tenant_scope import normalize_tenant_id
+        from server.services.event_normalization import extract_soc_fields
+
+        effective_tenant = normalize_tenant_id(
+            tenant_id
+            or decrypted_payload.get("tenant_id")
+            or config.agent_tenants.get(str(agent_id or ""), config.default_tenant_id)
+        )
+        effective_seq = int(ingest_seq or decrypted_payload.get("ingest_seq") or 0)
+
         sink = _sink if _sink is not None else self.batcher
         now_dt = _format_dt(received_at) or datetime.now(timezone.utc)
         collected_dt = _format_dt(decrypted_payload.get("collected_at")) or now_dt
         envelope_created_dt = _format_dt(envelope.get("created_at")) or now_dt
+
+        ee_mode = os.environ.get("INSIEDR_CH_ENDPOINT_EVENTS_MODE", "off").strip().lower()
+        if ee_mode in ("only", "dual"):
+            from server.storage.endpoint_events import ENDPOINT_EVENTS_TABLE, normalize_collector_events
+            ee_payload = dict(decrypted_payload)
+            ee_payload.setdefault("tenant_id", effective_tenant)
+            ee_rows = normalize_collector_events(
+                envelope,
+                ee_payload,
+                received_at=now_dt,
+                store_plaintext=config.store_plaintext_payloads,
+            )
+            if ee_rows:
+                sink.add_many(ENDPOINT_EVENTS_TABLE, ee_rows)
+            if ee_mode == "only":
+                return
 
         # 1. Raw Payloads Row
         raw_row = {
@@ -571,6 +647,7 @@ class ClickHouseStorage:
             else:
                 col_id = str(uuid.uuid5(uuid.NAMESPACE_OID, col_suffix))
             preview = extract_summary_preview(collector_name, payload_data)
+            soc_fields = extract_soc_fields(collector_name, status, payload_data, payload_id=str(payload_id))
 
             col_row = {
                 "id": col_id,
@@ -586,6 +663,8 @@ class ClickHouseStorage:
                 "source_quality": source_quality,
                 "agent_quality_json": json.dumps(cr["quality"], separators=(",", ":")) if "quality" in cr else "",
                 "feature_quality_json": json.dumps(cr["feature_quality"], separators=(",", ":")) if "feature_quality" in cr else "",
+                "ingest_seq": effective_seq,
+                "tenant_id": effective_tenant,
             }
             if getattr(self, "collector_schema_version", 1) == 2:
                 col_row.update(username=username_val,
@@ -599,12 +678,23 @@ class ClickHouseStorage:
                 "agent_id": str(agent_id or ""),
                 "collector_name": collector_name,
                 "timestamp": col_collected_dt,
+                "ingest_time": now_dt,
+                "ingest_seq": effective_seq,
                 "hostname": hostname_val,
                 "username": username_val,
                 "status": status,
+                "event_action": soc_fields["event_action"],
+                "severity": soc_fields["severity"],
+                "process_name": soc_fields["process_name"],
+                "file_path": soc_fields["file_path"],
+                "dest_ip": soc_fields["dest_ip"],
+                "file_hash": soc_fields["file_hash"],
+                "process_guid": soc_fields["process_guid"],
+                "usb_device_id": soc_fields["usb_device_id"],
+                "correlation_id": soc_fields["correlation_id"],
                 "summary_preview": preview,
                 "raw_payload_json": _json_str(payload_data),
-                "tenant_id": "default",
+                "tenant_id": effective_tenant,
             }
             telemetry_event_rows.append(tel_row)
 
@@ -624,7 +714,8 @@ class ClickHouseStorage:
                     "parent_pid": int(payload_data.get("parent_pid") or payload_data.get("ppid") or 0),
                     "command_line": str(payload_data.get("command_line") or payload_data.get("cmdline") or ""),
                     "raw_payload_json": _json_str(payload_data),
-                    "tenant_id": "default",
+                    "ingest_seq": effective_seq,
+                    "tenant_id": effective_tenant,
                 })
             elif ("network" in collector_name.lower() or "http" in collector_name.lower()) and isinstance(payload_data, dict):
                 network_event_rows.append({
@@ -642,7 +733,8 @@ class ClickHouseStorage:
                     "proto": str(payload_data.get("proto") or "TCP"),
                     "domain": str(payload_data.get("domain") or ""),
                     "raw_payload_json": _json_str(payload_data),
-                    "tenant_id": "default",
+                    "ingest_seq": effective_seq,
+                    "tenant_id": effective_tenant,
                 })
 
             # Check for tamper alert

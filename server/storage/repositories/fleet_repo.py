@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import threading
+import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -46,11 +49,15 @@ def resolve_effective_agent_id(agent_id: str | None, hostname: str | None) -> st
     return aid
 
 
+def _is_sqlite_cursor(cur: Any) -> bool:
+    """Detect SQLite cursors across both PostgresStorage adapters and test PG helpers."""
+    raw_cursor = getattr(cur, "_cursor", getattr(cur, "cursor", cur))
+    return type(raw_cursor).__module__.startswith("sqlite3") or hasattr(cur, "_is_sqlite")
+
+
 def _has_table(cur: Any, table_name: str) -> bool:
     """Safe table existence check for both SQLite and PostgreSQL."""
-    raw_cursor = getattr(cur, "_cursor", cur)
-    module_name = type(raw_cursor).__module__
-    if module_name.startswith("sqlite3") or hasattr(cur, "_is_sqlite"):
+    if _is_sqlite_cursor(cur):
         try:
             cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name = %s", (table_name,))
             return bool(cur.fetchone())
@@ -66,9 +73,7 @@ def _has_table(cur: Any, table_name: str) -> bool:
 
 def _has_column(cur: Any, table_name: str, column_name: str) -> bool:
     """Safe column existence check for both SQLite and PostgreSQL."""
-    raw_cursor = getattr(cur, "_cursor", cur)
-    module_name = type(raw_cursor).__module__
-    if module_name.startswith("sqlite3") or hasattr(cur, "_is_sqlite"):
+    if _is_sqlite_cursor(cur):
         try:
             cur.execute(f"PRAGMA table_info({table_name})")
             cols = [row[1].lower() for row in cur.fetchall()]
@@ -94,6 +99,9 @@ class FleetRepository:
     def __init__(self, postgres_storage: Any, clickhouse_storage: Optional[Any] = None) -> None:
         self.pg = postgres_storage
         self.ch = clickhouse_storage
+        self._hb_lock = threading.Lock()
+        self._hb_last_history: Dict[str, float] = {}
+        self._cred_cache: Dict[str, str] = {}
 
     def upsert_agent(self, decrypted_payload: Dict[str, Any]) -> None:
         """Register or update an agent's heartbeat and host hardware profile."""
@@ -229,8 +237,7 @@ class FleetRepository:
         if not _has_table(cur, "agents"):
             return 0
 
-        raw_cursor = getattr(cur, "_cursor", cur)
-        _is_sqlite = type(raw_cursor).__module__.startswith("sqlite3") or hasattr(cur, "_is_sqlite")
+        _is_sqlite = _is_sqlite_cursor(cur)
 
         # 1. Clean up any synthetic loadtest rows
         try:
@@ -642,26 +649,39 @@ class FleetRepository:
                     """,
                     (effective_agent_id, hostname, status),
                 )
-                try:
-                    cur.execute(
-                        """
-                        INSERT INTO agent_heartbeats (
-                            agent_id, hostname, ip_address, agent_version, status, metrics_json, config_version, received_at
+                # Coalesce immutable heartbeat history writes to protect HDD WAL bandwidth.
+                interval = float(os.environ.get("INSIEDR_HEARTBEAT_HISTORY_INTERVAL_SECONDS", "60"))
+                now_mono = time.monotonic()
+                write_history = interval <= 0
+                if not write_history:
+                    with self._hb_lock:
+                        last = self._hb_last_history.get(agent_id)
+                        if last is None or (now_mono - last) >= interval:
+                            self._hb_last_history[agent_id] = now_mono
+                            if len(self._hb_last_history) > 10000:
+                                self._hb_last_history.clear()
+                            write_history = True
+                if write_history:
+                    try:
+                        cur.execute(
+                            """
+                            INSERT INTO agent_heartbeats (
+                                agent_id, hostname, ip_address, agent_version, status, metrics_json, config_version, received_at
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                            """,
+                            (
+                                agent_id,
+                                hostname,
+                                ip_address,
+                                agent_version,
+                                status,
+                                Json(metrics),
+                                config_version,
+                            ),
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
-                        """,
-                        (
-                            agent_id,
-                            hostname,
-                            ip_address,
-                            agent_version,
-                            status,
-                            Json(metrics),
-                            config_version,
-                        ),
-                    )
-                except Exception as hb_err:
-                    logger.debug("Non-fatal: could not log to agent_heartbeats: %s", hb_err)
+                    except Exception as hb_err:
+                        logger.debug("Non-fatal: could not log to agent_heartbeats: %s", hb_err)
                 conn.commit()
 
     VALID_TASK_STATUSES = {
@@ -692,42 +712,155 @@ class FleetRepository:
         role = actor_role or "operator"
         with self.pg.connection() as conn:
             with closing(conn.cursor()) as cur:
-                cur.execute(
-                    """
-                    INSERT INTO agents (agent_id, status, first_seen_at, last_seen_at)
-                    VALUES (%s, 'active', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-                    ON CONFLICT (agent_id) DO NOTHING
-                    """,
-                    (agent_id,),
+                self._insert_task_and_audit_cursor(
+                    cur=cur,
+                    agent_id=agent_id,
+                    command=command,
+                    params=params,
+                    signature=signature,
+                    task_id=task_id,
+                    actor=actor,
+                    role=role,
+                    ip_address=ip_address,
+                    ensure_agent_exists=True,
                 )
-                cur.execute(
-                    """
-                    INSERT INTO agent_tasks (
-                        task_id, agent_id, command, params_json, signature, status, created_at
-                    )
-                    VALUES (%s, %s, %s, %s, %s, 'pending', CURRENT_TIMESTAMP)
-                    """,
-                    (task_id, agent_id, command, Json(params), signature),
-                )
-                # Atomically record operator command audit log
-                try:
-                    cur.execute(
-                        """
-                        INSERT INTO command_audit_log (
-                            task_id, agent_id, command, params_json, actor_id, actor_role, ip_address, status, created_at
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, 'queued', CURRENT_TIMESTAMP)
-                        """,
-                        (task_id, agent_id, command, Json(params), actor, role, ip_address),
-                    )
-                except Exception as audit_err:
-                    err_msg = str(audit_err).lower()
-                    if "command_audit_log" in err_msg and ("does not exist" in err_msg or "no such table" in err_msg):
-                        pass
-                    else:
-                        raise
                 conn.commit()
         return task_id
+
+    @staticmethod
+    def _ensure_case_audit_table_cursor(cur: Any) -> None:
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS case_evidence_audit (
+                audit_id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                endpoint_id TEXT NOT NULL,
+                case_id TEXT NOT NULL,
+                operator_id TEXT NOT NULL,
+                evidence_type TEXT NOT NULL,
+                target_path TEXT,
+                task_id TEXT NOT NULL,
+                requested_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                status TEXT NOT NULL
+            )
+            """
+        )
+
+    @staticmethod
+    def _insert_task_and_audit_cursor(
+        *,
+        cur: Any,
+        agent_id: str,
+        command: str,
+        params: Dict[str, Any],
+        signature: str | None,
+        task_id: str,
+        actor: str,
+        role: str,
+        ip_address: str | None,
+        ensure_agent_exists: bool,
+    ) -> None:
+        if ensure_agent_exists:
+            cur.execute(
+                """
+                INSERT INTO agents (agent_id, status, first_seen_at, last_seen_at)
+                VALUES (%s, 'active', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                ON CONFLICT (agent_id) DO NOTHING
+                """,
+                (agent_id,),
+            )
+        cur.execute(
+            """
+            INSERT INTO agent_tasks (
+                task_id, agent_id, command, params_json, signature, status, created_at
+            )
+            VALUES (%s, %s, %s, %s, %s, 'pending', CURRENT_TIMESTAMP)
+            """,
+            (task_id, agent_id, command, Json(params), signature),
+        )
+        try:
+            cur.execute(
+                """
+                INSERT INTO command_audit_log (
+                    task_id, agent_id, command, params_json, actor_id, actor_role, ip_address, status, created_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'queued', CURRENT_TIMESTAMP)
+                """,
+                (task_id, agent_id, command, Json(params), actor, role, ip_address),
+            )
+        except Exception as audit_err:
+            err_msg = str(audit_err).lower()
+            if "command_audit_log" in err_msg and ("does not exist" in err_msg or "no such table" in err_msg):
+                pass
+            else:
+                raise
+
+    def create_case_evidence_request(
+        self,
+        *,
+        audit_id: str,
+        task_id: str,
+        tenant_id: str,
+        endpoint_id: str,
+        case_id: str,
+        operator_id: str,
+        actor_role: str,
+        evidence_type: str,
+        target_path: str | None,
+        params: Dict[str, Any],
+        signature: str | None,
+        requested_at: str,
+        expires_at: str,
+    ) -> None:
+        """Atomically persist dispatch task, command audit log, and case_evidence_audit in ONE transaction."""
+        with self.pg.connection() as conn:
+            try:
+                with closing(conn.cursor()) as cur:
+                    self._ensure_case_audit_table_cursor(cur)
+                    cur.execute("SELECT agent_id FROM agents WHERE agent_id = %s", (endpoint_id,))
+                    if cur.fetchone() is None:
+                        raise LookupError(f"Endpoint '{endpoint_id}' not found")
+                    self._insert_task_and_audit_cursor(
+                        cur=cur,
+                        agent_id=endpoint_id,
+                        command="retrieve_case_evidence",
+                        params=params,
+                        signature=signature,
+                        task_id=task_id,
+                        actor=operator_id,
+                        role=actor_role,
+                        ip_address=None,
+                        ensure_agent_exists=False,
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO case_evidence_audit (
+                            audit_id, tenant_id, endpoint_id, case_id, operator_id,
+                            evidence_type, target_path, task_id, requested_at, expires_at, status
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            audit_id,
+                            tenant_id,
+                            endpoint_id,
+                            case_id,
+                            operator_id,
+                            evidence_type,
+                            target_path,
+                            task_id,
+                            requested_at,
+                            expires_at,
+                            "queued",
+                        ),
+                    )
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
 
     def get_pending_tasks(self, agent_id: str) -> List[Dict[str, Any]]:
         """Fetch pending tasks or expired unacknowledged leases for the given agent."""
@@ -916,19 +1049,29 @@ class FleetRepository:
                 return results
 
     def get_agent(self, agent_id: str) -> Dict[str, Any] | None:
-        """Get agent details by ID."""
+        """Get agent details by ID across both PostgreSQL and lightweight SQLite test schemas."""
         with self.pg.connection() as conn:
             with closing(conn.cursor()) as cur:
-                cur.execute(
-                    """
-                    SELECT agent_id, hostname, username_last_seen, os_system, os_release, os_version, os_machine,
-                           first_seen_at, last_seen_at, last_payload_id,
-                           CASE WHEN last_seen_at > CURRENT_TIMESTAMP - INTERVAL '5 minutes' THEN 'active' ELSE 'offline' END as status
-                    FROM agents
-                    WHERE agent_id = %s
-                    """,
-                    (agent_id,),
-                )
+                has_os_system = _has_column(cur, "agents", "os_system")
+                has_tenant = _has_column(cur, "agents", "tenant_id")
+                is_sqlite = _is_sqlite_cursor(cur)
+                if has_os_system and not is_sqlite:
+                    tenant_col = ", tenant_id" if has_tenant else ""
+                    cur.execute(
+                        f"""
+                        SELECT agent_id{tenant_col}, hostname, username_last_seen, os_system, os_release, os_version, os_machine,
+                               first_seen_at, last_seen_at, last_payload_id,
+                               CASE WHEN last_seen_at > CURRENT_TIMESTAMP - INTERVAL '5 minutes' THEN 'active' ELSE 'offline' END as status
+                        FROM agents
+                        WHERE agent_id = %s
+                        """,
+                        (agent_id,),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT * FROM agents WHERE agent_id = %s",
+                        (agent_id,),
+                    )
                 cols = [col[0] for col in cur.description or []]
                 row = cur.fetchone()
                 if row:
@@ -939,4 +1082,146 @@ class FleetRepository:
                         item["last_seen_at"] = item["last_seen_at"].isoformat()
                     return item
                 return None
+
+    def register_agent_credential(
+        self,
+        agent_id: str,
+        token_hash: str,
+        *,
+        hostname: str | None = None,
+        agent_epoch: str | None = None,
+        policy_group: str = "default",
+        grace_hours: int = 24,
+    ) -> None:
+        """Persist or rotate a per-agent credential hash while retaining previous token across resend horizon."""
+        grace_expiry = datetime.now(timezone.utc) + timedelta(hours=max(1, grace_hours))
+        with self.pg.connection() as conn:
+            with closing(conn.cursor()) as cur:
+                if not _has_table(cur, "agent_credentials"):
+                    cur.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS agent_credentials (
+                            agent_id TEXT PRIMARY KEY,
+                            token_hash TEXT UNIQUE NOT NULL,
+                            previous_token_hash TEXT,
+                            previous_token_expires_at TIMESTAMP,
+                            hostname TEXT,
+                            agent_epoch TEXT,
+                            policy_group TEXT NOT NULL DEFAULT 'default',
+                            revoked BOOLEAN NOT NULL DEFAULT FALSE,
+                            enrolled_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                            rotated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                        )
+                        """
+                    )
+                else:
+                    for col_name, col_type in (
+                        ("previous_token_hash", "TEXT"),
+                        ("previous_token_expires_at", "TIMESTAMP"),
+                    ):
+                        if not _has_column(cur, "agent_credentials", col_name):
+                            try:
+                                cur.execute(f"ALTER TABLE agent_credentials ADD COLUMN {col_name} {col_type}")
+                            except Exception:
+                                pass
+                cur.execute(
+                    """
+                    INSERT INTO agents (agent_id, hostname, first_seen_at, last_seen_at, status)
+                    VALUES (%s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 'active')
+                    ON CONFLICT (agent_id) DO UPDATE SET
+                        hostname = COALESCE(NULLIF(EXCLUDED.hostname, ''), agents.hostname),
+                        last_seen_at = CURRENT_TIMESTAMP,
+                        status = 'active'
+                    """,
+                    (agent_id, hostname),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO agent_credentials (
+                        agent_id, token_hash, previous_token_hash, previous_token_expires_at,
+                        hostname, agent_epoch, policy_group, revoked, enrolled_at, rotated_at
+                    )
+                    VALUES (%s, %s, NULL, NULL, %s, %s, %s, FALSE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                    ON CONFLICT (agent_id) DO UPDATE SET
+                        previous_token_hash = CASE
+                            WHEN agent_credentials.token_hash != EXCLUDED.token_hash THEN agent_credentials.token_hash
+                            ELSE agent_credentials.previous_token_hash
+                        END,
+                        previous_token_expires_at = CASE
+                            WHEN agent_credentials.token_hash != EXCLUDED.token_hash THEN %s
+                            ELSE agent_credentials.previous_token_expires_at
+                        END,
+                        token_hash = EXCLUDED.token_hash,
+                        hostname = COALESCE(NULLIF(EXCLUDED.hostname, ''), agent_credentials.hostname),
+                        agent_epoch = COALESCE(EXCLUDED.agent_epoch, agent_credentials.agent_epoch),
+                        policy_group = EXCLUDED.policy_group,
+                        revoked = FALSE,
+                        rotated_at = CURRENT_TIMESTAMP
+                    """,
+                    (agent_id, token_hash, hostname, agent_epoch, policy_group, grace_expiry.isoformat()),
+                )
+                conn.commit()
+        with self._hb_lock:
+            self._cred_cache = {k: v for k, v in self._cred_cache.items() if v != agent_id}
+            if len(self._cred_cache) >= 10000:
+                self._cred_cache.clear()
+            self._cred_cache[token_hash] = agent_id
+
+    def resolve_agent_credential(self, token_hash: str) -> str | None:
+        """Resolve an active or in-grace rotated per-agent credential hash to its bound agent_id."""
+        with self._hb_lock:
+            cached = self._cred_cache.get(token_hash)
+            if cached is not None:
+                return cached
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self.pg.connection() as conn:
+            with closing(conn.cursor()) as cur:
+                if not _has_table(cur, "agent_credentials"):
+                    return None
+                has_prev = _has_column(cur, "agent_credentials", "previous_token_hash")
+                is_sqlite = _is_sqlite_cursor(cur)
+                if has_prev:
+                    if is_sqlite:
+                        cur.execute(
+                            """
+                            SELECT agent_id, (token_hash = ?) AS is_primary
+                            FROM agent_credentials
+                            WHERE revoked = 0
+                              AND (token_hash = ? OR (previous_token_hash = ? AND previous_token_expires_at > ?))
+                            """,
+                            (token_hash, token_hash, token_hash, now_iso),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            SELECT agent_id, (token_hash = %s) AS is_primary
+                            FROM agent_credentials
+                            WHERE revoked = FALSE
+                              AND (token_hash = %s OR (previous_token_hash = %s AND previous_token_expires_at > %s))
+                            """,
+                            (token_hash, token_hash, token_hash, now_iso),
+                        )
+                    row = cur.fetchone()
+                    agent_id = row[0] if row else None
+                    is_primary = bool(row[1]) if row else False
+                else:
+                    if is_sqlite:
+                        cur.execute(
+                            "SELECT agent_id FROM agent_credentials WHERE token_hash = ? AND revoked = 0",
+                            (token_hash,),
+                        )
+                    else:
+                        cur.execute(
+                            "SELECT agent_id FROM agent_credentials WHERE token_hash = %s AND revoked = FALSE",
+                            (token_hash,),
+                        )
+                    row = cur.fetchone()
+                    agent_id = row[0] if row else None
+                    is_primary = bool(agent_id)
+        if agent_id and is_primary:
+            with self._hb_lock:
+                if len(self._cred_cache) >= 10000:
+                    self._cred_cache.clear()
+                self._cred_cache[token_hash] = agent_id
+        return agent_id
 

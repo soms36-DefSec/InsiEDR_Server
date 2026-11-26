@@ -23,10 +23,11 @@ class PluginRegistry:
                 self._plugins[HPKEPlugin.scheme] = HPKEPlugin(hpke_keys, default_key_id=config.hpke_key_id)
         except Exception:
             pass
-        # Initialize AES-GCM plugin if key is available
+        # Initialize AES-GCM plugin if key is available (plus historical keys across rotation horizon)
         try:
             key = config.load_aes_key()
-            self._plugins[AESGCMPlugin.scheme] = AESGCMPlugin(key)
+            prev_keys = config.load_previous_aes_keys() if hasattr(config, "load_previous_aes_keys") else {}
+            self._plugins[AESGCMPlugin.scheme] = AESGCMPlugin(key, previous_keys=prev_keys)
         except Exception:
             # If no key configured, do not fail import but leave plugin out
             pass

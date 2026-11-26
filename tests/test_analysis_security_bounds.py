@@ -38,9 +38,17 @@ def test_collection_routes_have_explicit_maximum_sizes():
     assert _route_limit(routes["/api/risk-events"]) == 500
 
     from server.api.agents import router as agents_router
-    from server.api.logs import router as logs_router
+    from server.api.v1.alerts import router as alerts_v1_router
+    from server.api.v1.endpoints import router as endpoints_v1_router
+    from server.services.filter_compiler import EventSearchRequest
+
     agent_routes = {route.path: route for route in agents_router.routes if isinstance(route, APIRoute)}
-    log_routes = {route.path: route for route in logs_router.routes if isinstance(route, APIRoute)}
-    assert _route_limit(log_routes["/api/logs"]) == 1000
+    alert_routes = {route.path: route for route in alerts_v1_router.routes if isinstance(route, APIRoute)}
+    endpoint_routes = {route.path: route for route in endpoints_v1_router.routes if isinstance(route, APIRoute)}
+
+    limit_meta = EventSearchRequest.model_fields["limit"].metadata
+    assert next(item.le for item in limit_meta if hasattr(item, "le")) == 250
+    assert _route_limit(alert_routes["/api/v1/alerts"]) == 500
+    assert _route_limit(endpoint_routes["/api/v1/endpoints/{endpoint_id}/timeline"]) == 250
     assert _route_limit(agent_routes["/api/agents"]) == 500
     assert _route_limit(agent_routes["/api/agents/{agent_id}/tasks"]) == 500

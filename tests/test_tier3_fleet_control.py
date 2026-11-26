@@ -159,9 +159,10 @@ def mock_storage():
 
 
 @pytest.fixture
-def client(mock_storage):
+def client(mock_storage, monkeypatch):
+    monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "fleet-test-op-key")
     app = create_app(storage=mock_storage, apply_migrations=False)
-    return TestClient(app)
+    return TestClient(app, headers={"Authorization": "Bearer fleet-test-op-key"})
 
 
 # --------------------------------------------------------------------------

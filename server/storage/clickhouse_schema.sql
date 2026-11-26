@@ -24,7 +24,9 @@ CREATE TABLE IF NOT EXISTS collector_events_v2 (
     feature_quality_json String DEFAULT '',
     username LowCardinality(String),
     received_at DateTime64(3, 'UTC'),
-    version UInt64
+    version UInt64,
+    ingest_seq UInt64 DEFAULT 0,
+    tenant_id LowCardinality(String) DEFAULT '6b92290b-4bb1-5b8d-835b-606fb4e55a40'
 ) ENGINE = ReplacingMergeTree(version)
 PARTITION BY toYYYYMM(collector_collected_at)
 ORDER BY (collector_collected_at, id)
@@ -67,7 +69,9 @@ CREATE TABLE IF NOT EXISTS collector_results (
     error_message           Nullable(String),
     source_quality          LowCardinality(String),
     agent_quality_json      String DEFAULT '',
-    feature_quality_json    String DEFAULT ''
+    feature_quality_json    String DEFAULT '',
+    ingest_seq              UInt64 DEFAULT 0,
+    tenant_id               LowCardinality(String) DEFAULT '6b92290b-4bb1-5b8d-835b-606fb4e55a40'
 ) ENGINE = MergeTree()
 PARTITION BY toYYYYMM(collector_collected_at)
 ORDER BY (collector, collector_collected_at, hostname, payload_id)
@@ -156,12 +160,23 @@ CREATE TABLE IF NOT EXISTS telemetry_events (
     agent_id                String,
     collector_name          LowCardinality(String),
     timestamp               DateTime64(3, 'UTC'),
+    ingest_time             DateTime64(3, 'UTC') DEFAULT now64(3),
+    ingest_seq              UInt64 DEFAULT 0,
     hostname                LowCardinality(String),
     username                LowCardinality(String),
     status                  LowCardinality(String),
+    event_action            LowCardinality(String) DEFAULT '',
+    severity                UInt8 DEFAULT 10,
+    process_name            String DEFAULT '',
+    file_path               String DEFAULT '',
+    dest_ip                 String DEFAULT '',
+    file_hash               String DEFAULT '',
+    process_guid            String DEFAULT '',
+    usb_device_id           String DEFAULT '',
+    correlation_id          String DEFAULT '',
     summary_preview         String,
     raw_payload_json        String CODEC(ZSTD(1)),
-    tenant_id               LowCardinality(String) DEFAULT 'default'
+    tenant_id               LowCardinality(String) DEFAULT '6b92290b-4bb1-5b8d-835b-606fb4e55a40'
 ) ENGINE = ReplacingMergeTree()
 PARTITION BY toYYYYMM(timestamp)
 ORDER BY (agent_id, collector_name, toUnixTimestamp64Milli(timestamp), event_id)
@@ -243,7 +258,8 @@ CREATE TABLE IF NOT EXISTS process_events (
     parent_pid              UInt32 DEFAULT 0,
     command_line            String,
     raw_payload_json        String CODEC(ZSTD(1)),
-    tenant_id               LowCardinality(String) DEFAULT 'default'
+    ingest_seq              UInt64 DEFAULT 0,
+    tenant_id               LowCardinality(String) DEFAULT '6b92290b-4bb1-5b8d-835b-606fb4e55a40'
 ) ENGINE = ReplacingMergeTree()
 PARTITION BY toYYYYMM(timestamp)
 ORDER BY (agent_id, collector_name, toUnixTimestamp64Milli(timestamp), event_id)
@@ -265,7 +281,8 @@ CREATE TABLE IF NOT EXISTS network_events (
     proto                   LowCardinality(String) DEFAULT 'TCP',
     domain                  String,
     raw_payload_json        String CODEC(ZSTD(1)),
-    tenant_id               LowCardinality(String) DEFAULT 'default'
+    ingest_seq              UInt64 DEFAULT 0,
+    tenant_id               LowCardinality(String) DEFAULT '6b92290b-4bb1-5b8d-835b-606fb4e55a40'
 ) ENGINE = ReplacingMergeTree()
 PARTITION BY toYYYYMM(timestamp)
 ORDER BY (agent_id, collector_name, toUnixTimestamp64Milli(timestamp), event_id)

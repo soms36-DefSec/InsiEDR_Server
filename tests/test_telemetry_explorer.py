@@ -8,9 +8,10 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from server.api import logs, telemetry
+from server.api import logs
 from server.api.deps import get_storage
 from server.api.errors import register_error_handlers
+from server.api.v1 import events as events_v1
 from server.storage.clickhouse_telemetry_queries import (
     telemetry_explorer,
     telemetry_event_detail,
@@ -19,17 +20,15 @@ from server.storage.clickhouse_telemetry_queries import (
 )
 
 
-def api_client(storage):
+def api_client(storage, monkeypatch=None):
+    if monkeypatch is not None:
+        monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "explorer-test-key")
     app = FastAPI()
-    app.include_router(telemetry.router)
+    app.include_router(events_v1.router)
     app.include_router(logs.router)
     register_error_handlers(app)
     app.dependency_overrides[get_storage] = lambda: storage
-    for route in app.routes:
-        for dependency in getattr(getattr(route, 'dependant', None), 'dependencies', []):
-            if dependency.name == 'operator':
-                app.dependency_overrides[dependency.call] = lambda: None
-    return TestClient(app)
+    return TestClient(app, headers={"Authorization": "Bearer explorer-test-key"})
 
 
 def test_extract_summary_preview_various_collectors():
@@ -171,63 +170,69 @@ def test_clickhouse_histogram_buckets():
 
 
 
-def test_api_endpoints_explorer_detail_histogram():
-    storage = Mock()
-    storage.get_telemetry_explorer.return_value = {
-        'events': [{
-            'event_id': 'evt-1', 'id': 'evt-1', 'timestamp': '2026-10-10T12:00:00Z',
-            'agent_id': 'agent-1', 'collector_name': 'network', 'hostname': 'HOST-1',
-            'username': 'bob', 'status': 'success', 'summary_preview': 'Conn: 10.0.0.1:80',
-        }],
-        'next_cursor': 'cur-next',
-        'has_more': False,
-        'source': 'clickhouse',
-    }
-    storage.get_telemetry_event_detail.return_value = {
-        'event_id': 'evt-1', 'id': 'evt-1', 'timestamp': '2026-10-10T12:00:00Z',
-        'payload': {'dest_ip': '10.0.0.1', 'dest_port': 80},
-        'summary_preview': 'Conn: 10.0.0.1:80',
-    }
-    storage.get_telemetry_histogram.return_value = {
-        'time_range': '1h',
-        'interval': '1m',
-        'total_events': 150,
-        'histogram': [{'timestamp': '2026-10-10T12:00:00Z', 'count': 150}],
-    }
+def test_api_endpoints_explorer_detail_histogram(monkeypatch):
+    import sqlite3
+    from contextlib import contextmanager
+    from server.api.cache import api_cache
+    from server.storage.postgres_storage import PostgresStorage, _SQLiteParamAdapter
 
-    client = api_client(storage)
+    api_cache.clear()
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.executescript(
+        """
+        CREATE TABLE raw_payloads (payload_id TEXT PRIMARY KEY, username TEXT, received_at TEXT);
+        CREATE TABLE collector_results (id INTEGER PRIMARY KEY, payload_id TEXT, agent_id TEXT,
+            collector TEXT, collector_collected_at TEXT, hostname TEXT, status TEXT, payload_json TEXT);
+        CREATE TABLE risk_events (id INTEGER PRIMARY KEY, payload_id TEXT, risk_level TEXT,
+            summary TEXT, correlated_signals_json TEXT, risk_score REAL, created_at TEXT);
+        CREATE TABLE normalized_features (id INTEGER PRIMARY KEY, payload_id TEXT, agent_id TEXT,
+            username TEXT, feature_name TEXT, feature_value_text TEXT, feature_value_numeric REAL);
+        """
+    )
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute("INSERT INTO raw_payloads VALUES ('p-1', 'bob', ?)", (now_str,))
+    conn.execute(
+        "INSERT INTO collector_results VALUES (1, 'p-1', 'agent-1', 'network', ?, 'HOST-1', 'success', ?)",
+        (now_str, json.dumps({"dest_ip": "10.0.0.1", "dest_port": 80})),
+    )
+    conn.commit()
 
-    # 1. Explorer list
-    for route in ('/api/telemetry/explorer', '/api/v1/telemetry/explorer'):
-        resp = client.get(route, params={'limit': 50, 'collector': 'network'})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data['ok'] is True
-        assert len(data['events']) == 1
-        assert data['events'][0]['summary_preview'] == 'Conn: 10.0.0.1:80'
-        assert 'payload' not in data['events'][0]  # Split View Rule 1
+    @contextmanager
+    def checkout():
+        yield _SQLiteParamAdapter(conn)
+
+    storage = PostgresStorage.__new__(PostgresStorage)
+    storage.connection = checkout
+    storage.telemetry_read_backend = "postgres"
+    storage.ch = None
+
+    client = api_client(storage, monkeypatch)
+
+    # 1. Search v1
+    resp = client.post("/api/v1/events/search", json={"filters": {"event_types": ["network"]}, "limit": 50})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data["items"]) == 1
+    assert "payload" not in data["items"][0]
+    event_id = data["items"][0]["event_id"]
 
     # 2. Detail drawer
-    for route in ('/api/telemetry/events/evt-1', '/api/v1/telemetry/events/evt-1'):
-        resp = client.get(route)
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data['ok'] is True
-        assert data['event']['payload']['dest_ip'] == '10.0.0.1'
+    resp_det = client.get(f"/api/v1/events/{event_id}")
+    assert resp_det.status_code == 200
+    assert resp_det.json()["payload"]["dest_ip"] == "10.0.0.1"
 
     # 3. Detail drawer 404
-    storage.get_telemetry_event_detail.return_value = None
-    resp = client.get('/api/v1/telemetry/events/unknown-id')
-    assert resp.status_code == 404
+    assert client.get("/api/v1/events/999999").status_code == 404
 
-    # 4. Histogram aggregation
-    for route in ('/api/telemetry/histogram', '/api/v1/telemetry/histogram'):
-        resp = client.get(route, params={'time_range': '1h'})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data['ok'] is True
-        assert data['total_events'] == 150
-        assert len(data['histogram']) == 1
+    # 4. Histogram & Facets
+    resp_hist = client.post("/api/v1/events/histogram", json={})
+    assert resp_hist.status_code == 200
+    assert resp_hist.json()["total_events"] == 1
+
+    resp_facets = client.post("/api/v1/events/facets", json={})
+    assert resp_facets.status_code == 200
+    assert resp_facets.json()["hostnames"][0]["value"] == "HOST-1"
+    conn.close()
 
 
 def test_clickhouse_explorer_search_fallback_replaces_summary_preview():

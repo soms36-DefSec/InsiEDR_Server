@@ -238,10 +238,15 @@ class MockCollectorStorage:
 
 
 @pytest.fixture
-def mock_collector_client():
+def mock_collector_client(monkeypatch):
+    monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "collector-test-op-key")
     storage = MockCollectorStorage()
     app = create_app(storage=storage, apply_migrations=False)
-    with TestClient(app, raise_server_exceptions=False) as c:
+    with TestClient(
+        app,
+        headers={"Authorization": "Bearer collector-test-op-key"},
+        raise_server_exceptions=False,
+    ) as c:
         yield c
 
 

@@ -11,20 +11,28 @@ from starlette.requests import HTTPConnection
 from server.config import config
 from server.api.errors import AuthenticationError, ForbiddenError
 from server.api.operator_sessions import COOKIE_NAME, resolve_session
+from server.security.rbac import expand_permissions, has_permission as rbac_has_permission
+from server.security.tenant_scope import DEFAULT_TENANT_ID, deterministic_analyst_id
 
 
 @dataclass(frozen=True)
 class OperatorPrincipal:
-    """Authenticated operator or SOC analyst identity with assigned RBAC roles."""
+    """Authenticated operator or SOC analyst identity with assigned RBAC roles and tenant scope."""
     actor: str
     roles: Set[str]
+    tenant_id: str = DEFAULT_TENANT_ID
+    analyst_id: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.analyst_id:
+            object.__setattr__(self, "analyst_id", deterministic_analyst_id(self.actor))
+
+    @property
+    def permissions(self) -> list[str]:
+        return sorted(expand_permissions(self.roles))
 
     def has_permission(self, permission: str | None) -> bool:
-        if not permission:
-            return True
-        if "admin" in self.roles:
-            return True
-        return permission in self.roles
+        return rbac_has_permission(self.roles, permission)
 
 
 @dataclass(frozen=True)
@@ -33,14 +41,21 @@ class AgentPrincipal:
     agent_id: str
     token_fingerprint: str
     is_authenticated: bool = True
+    tenant_id: str = DEFAULT_TENANT_ID
 
 
 def get_storage(request: HTTPConnection) -> Any:
     """Extract storage instance from FastAPI app.state or legacy extensions."""
-    if hasattr(request.app.state, "storage"):
-        return request.app.state.storage
-    if hasattr(request.app, "extensions"):
-        return request.app.extensions.get("insiedr_storage")
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict) and "app" not in scope:
+        return None
+    app = getattr(request, "app", None)
+    if app is None:
+        return None
+    if hasattr(app, "state") and hasattr(app.state, "storage"):
+        return app.state.storage
+    if hasattr(app, "extensions"):
+        return app.extensions.get("insiedr_storage")
     return None
 
 
@@ -90,14 +105,18 @@ def resolve_operator_token(token: str | None) -> OperatorPrincipal | None:
     roles = config.operator_roles.get(token)
     if roles is None:
         return None
+    actor = f"operator:{hashlib.sha256(token.encode()).hexdigest()[:12]}"
+    tenant_id = config.operator_tenants.get(token, config.default_tenant_id)
     return OperatorPrincipal(
-        actor=f"operator:{hashlib.sha256(token.encode()).hexdigest()[:12]}",
+        actor=actor,
         roles=roles,
+        tenant_id=tenant_id,
+        analyst_id=deterministic_analyst_id(actor),
     )
 
 
 def require_operator(required_permission: str | None = None) -> Callable[[Request], OperatorPrincipal]:
-    """Apply operator RBAC when configured, including on the dashboard fallback."""
+    """Apply strict multi-tenant operator RBAC across SOC dashboard and API endpoints."""
     def _dependency(request: Request) -> OperatorPrincipal:
         token = _extract_token(request, specific_header="X-Operator-Key")
         if not token:
@@ -115,7 +134,9 @@ def require_operator(required_permission: str | None = None) -> Callable[[Reques
 
         return OperatorPrincipal(
             actor="operator:dashboard",
-            roles={"admin", "operator:containment", "operator:remediation", "operator:read", "analyst"},
+            roles={"admin"},
+            tenant_id=config.default_tenant_id,
+            analyst_id=deterministic_analyst_id("operator:dashboard"),
         )
 
     return _dependency
@@ -145,7 +166,11 @@ def authenticate_agent_request(request: Request) -> AgentPrincipal:
         if not token:
             raise AuthenticationError("Missing agent authentication credentials", status_code=401)
 
-        if not config.agent_tokens_configured and not config.agent_bearer_token:
+        storage = get_storage(request)
+        cred_resolver = getattr(storage, "resolve_agent_credential", None)
+        has_db_creds = callable(cred_resolver)
+
+        if not config.agent_tokens_configured and not config.agent_bearer_token and not has_db_creds:
             raise AuthenticationError("Agent authentication is not configured on server", status_code=401)
 
         agent_tokens = config.agent_tokens
@@ -154,6 +179,13 @@ def authenticate_agent_request(request: Request) -> AgentPrincipal:
         if not bound_agent_id and not config.agent_tokens_configured and config.agent_bearer_token:
             if hmac.compare_digest(token.encode("utf-8"), config.agent_bearer_token.encode("utf-8")):
                 bound_agent_id = header_agent_id
+
+        if not bound_agent_id and has_db_creds:
+            token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+            try:
+                bound_agent_id = cred_resolver(token_hash)
+            except Exception:
+                bound_agent_id = None
 
         if not bound_agent_id:
             raise AuthenticationError("Invalid agent authentication credentials", status_code=401)
@@ -165,19 +197,24 @@ def authenticate_agent_request(request: Request) -> AgentPrincipal:
             )
 
         token_fp = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+        tenant_id = config.agent_tenants.get(bound_agent_id, config.default_tenant_id)
         return AgentPrincipal(
             agent_id=bound_agent_id,
             token_fingerprint=token_fp,
             is_authenticated=True,
+            tenant_id=tenant_id,
         )
 
     # Permissive dev / test fallback when auth is unconfigured
     bound_agent_id = config.agent_tokens.get(token) if token else None
+    effective_agent = bound_agent_id or header_agent_id or ""
     token_fp = hashlib.sha256((token or "dev").encode("utf-8")).hexdigest()[:16]
+    tenant_id = config.agent_tenants.get(effective_agent, config.default_tenant_id)
     return AgentPrincipal(
-        agent_id=bound_agent_id or header_agent_id or "",
+        agent_id=effective_agent,
         token_fingerprint=token_fp,
         is_authenticated=bool(token),
+        tenant_id=tenant_id,
     )
 
 

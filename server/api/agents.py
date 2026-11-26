@@ -94,15 +94,21 @@ async def get_agents(
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    operator: OperatorPrincipal = Depends(require_operator("endpoints:read")),
 ):
-    """List registered fleet endpoints."""
+    """List registered fleet endpoints scoped to the caller's tenant."""
     if storage is None:
         return JSONResponse({"ok": False, "error": "storage is not configured", "agents": []}, status_code=503)
+    from server.security.tenant_scope import DEFAULT_TENANT_ID, normalize_tenant_id
+
     agents = await anyio.to_thread.run_sync(
         lambda: storage.list_agents(limit=limit, offset=offset)
     )
-    return {"ok": True, "agents": agents}
+    scoped = [
+        a for a in (agents or [])
+        if normalize_tenant_id(a.get("tenant_id") or config.agent_tenants.get(str(a.get("agent_id") or ""), DEFAULT_TENANT_ID)) == operator.tenant_id
+    ]
+    return {"ok": True, "agents": scoped}
 
 
 @router.get("/agents/{agent_id}")
@@ -110,7 +116,7 @@ async def get_agents(
 async def get_agent_by_id(
     agent_id: str,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    operator: OperatorPrincipal = Depends(require_operator("endpoints:read")),
 ):
     """Retrieve detailed metadata and health for a single endpoint."""
     if storage is None:
@@ -126,6 +132,10 @@ async def get_agent_by_id(
     agent = await anyio.to_thread.run_sync(_lookup_agent)
     if not agent:
         return JSONResponse({"ok": False, "error": f"Agent '{agent_id}' not found"}, status_code=404)
+    from server.security.tenant_scope import DEFAULT_TENANT_ID, assert_tenant_access
+
+    owner_tid = agent.get("tenant_id") or config.agent_tenants.get(str(agent.get("agent_id") or agent_id), DEFAULT_TENANT_ID)
+    assert_tenant_access(operator.tenant_id, owner_tid)
     return {"ok": True, "agent": agent}
 
 
@@ -162,37 +172,43 @@ async def agent_heartbeat(
     metrics = body.get("metrics") or {}
     config_version = body.get("config_version", "v1.0")
 
-    # 1. Upsert agent health & presence in DB
-    try:
-        if hasattr(storage, "upsert_agent_heartbeat"):
-            await anyio.to_thread.run_sync(
-                lambda: storage.upsert_agent_heartbeat(
-                    agent_id=agent_id,
-                    hostname=hostname,
-                    ip_address=ip_address,
-                    agent_version=agent_version,
-                    status=status,
-                    metrics=metrics,
-                    config_version=config_version,
-                )
-            )
-    except Exception as exc:
-        logger.warning("Failed upserting agent heartbeat: %s", exc)
-
-    # 2. Fetch pending tasks queued for this agent
+    # 1 & 2. Upsert agent health and fetch/dispatch pending tasks in a single threadpool hop
     pending_tasks: list[dict[str, Any]] = []
-    if hasattr(storage, "get_pending_agent_tasks"):
-        try:
-            def _get_and_dispatch():
+
+    def _persist_hb_and_fetch_tasks() -> list[dict[str, Any]]:
+        if hasattr(storage, "upsert_agent_heartbeat"):
+            try:
+                import inspect
+                hb_kwargs: dict[str, Any] = {
+                    "agent_id": agent_id,
+                    "hostname": hostname,
+                    "ip_address": ip_address,
+                    "agent_version": agent_version,
+                    "status": status,
+                    "metrics": metrics,
+                    "config_version": config_version,
+                }
+                sig = inspect.signature(storage.upsert_agent_heartbeat)
+                if "tenant_id" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    hb_kwargs["tenant_id"] = agent_principal.tenant_id
+                storage.upsert_agent_heartbeat(**hb_kwargs)
+            except Exception as exc:
+                logger.warning("Failed upserting agent heartbeat: %s", exc)
+
+        tasks: list[dict[str, Any]] = []
+        if hasattr(storage, "get_pending_agent_tasks"):
+            try:
                 tasks = storage.get_pending_agent_tasks(agent_id)
                 if tasks and hasattr(storage, "mark_tasks_dispatched"):
-                    task_ids = [t["task_id"] for t in tasks]
-                    storage.mark_tasks_dispatched(task_ids)
-                return tasks
+                    storage.mark_tasks_dispatched([t["task_id"] for t in tasks])
+            except Exception as exc:
+                logger.warning("Failed querying pending tasks: %s", exc)
+        return tasks
 
-            pending_tasks = await anyio.to_thread.run_sync(_get_and_dispatch)
-        except Exception as exc:
-            logger.warning("Failed querying pending tasks: %s", exc)
+    if hasattr(storage, "upsert_agent_heartbeat") or hasattr(storage, "get_pending_agent_tasks"):
+        pending_tasks = await anyio.to_thread.run_sync(_persist_hb_and_fetch_tasks)
 
     # 3. Broadcast real-time agent presence update to SOC dashboard via SSE
     try:
@@ -204,27 +220,82 @@ async def agent_heartbeat(
             "status": status,
             "metrics": metrics,
         })
-        from server.api.cache import api_cache
-        api_cache.clear_pattern("dashboard_summary:*")
     except Exception:
         pass
 
-    # 4. Return HeartbeatResponse conforming to native Rust agent contract
-    formatted_tasks = [
-        {
-            "task_id": t["task_id"],
-            "command": t["command"],
-            "params": t.get("params") or {},
-            "signature": t.get("signature"),
-        }
-        for t in pending_tasks
-    ]
+    # 4. Build control policy snapshot directly (avoiding extra threadpool hop under load)
+    from server.api.ingestion import build_control_directive
+
+    control_directive = build_control_directive(request, pending_tasks=pending_tasks)
+
+    # 5. Return HeartbeatResponse conforming to native Rust agent contract
+    formatted_tasks = control_directive.get("pending_tasks", [])
 
     return {
         "status": "acknowledged",
         "pending_tasks": formatted_tasks,
-        "config_update": None,
+        "config_update": control_directive.get("config_update"),
+        "control": control_directive,
     }
+
+
+def record_agent_task_result_sync(
+    storage: Any,
+    agent_id: str,
+    tenant_id: str,
+    task_id: str,
+    status: str,
+    exit_code: int,
+    message: str,
+    completed_at: str | None = None,
+) -> bool:
+    """Persist task completion and synchronize any linked case_evidence_audit row."""
+    updated = False
+    if hasattr(storage, "update_agent_task_result"):
+        try:
+            updated = bool(
+                storage.update_agent_task_result(
+                    agent_id=agent_id,
+                    task_id=task_id,
+                    status=status,
+                    exit_code=exit_code,
+                    message=message,
+                    completed_at=completed_at,
+                )
+            )
+        except Exception as exc:
+            logger.warning("Failed updating task result: %s", exc)
+
+    if hasattr(storage, "connection"):
+        from contextlib import closing
+
+        new_case_status = (
+            "completed"
+            if exit_code == 0 and str(status).lower() in ("success", "completed")
+            else ("expired" if "expired" in str(message).lower() else "failed")
+        )
+        try:
+            with storage.connection() as conn, closing(conn.cursor()) as cur:
+                cur.execute(
+                    "UPDATE case_evidence_audit SET status = %s WHERE task_id = %s AND (endpoint_id = %s OR tenant_id = %s)",
+                    (new_case_status, task_id, agent_id, tenant_id),
+                )
+                conn.commit()
+        except Exception:
+            pass
+
+    try:
+        dispatch_agent_event({
+            "event_type": "task_result",
+            "agent_id": agent_id,
+            "task_id": task_id,
+            "status": status,
+            "exit_code": exit_code,
+            "message": message,
+        })
+    except Exception:
+        pass
+    return updated
 
 
 @router.post("/agent/task-result")
@@ -260,35 +331,17 @@ async def agent_task_result(
 
     verify_agent_identity(agent_id or "", agent_principal)
 
-    # 1. Update task result in DB
-    updated = False
-    if hasattr(storage, "update_agent_task_result"):
-        try:
-            updated = await anyio.to_thread.run_sync(
-                lambda: storage.update_agent_task_result(
-                    agent_id=agent_id or "",
-                    task_id=task_id,
-                    status=status,
-                    exit_code=exit_code,
-                    message=message,
-                    completed_at=timestamp,
-                )
-            )
-        except Exception as exc:
-            logger.warning("Failed updating task result: %s", exc)
-
-    # 2. Broadcast result via SSE
-    try:
-        dispatch_agent_event({
-            "event_type": "task_result",
-            "agent_id": agent_id,
-            "task_id": task_id,
-            "status": status,
-            "exit_code": exit_code,
-            "message": message,
-        })
-    except Exception:
-        pass
+    updated = await anyio.to_thread.run_sync(
+        record_agent_task_result_sync,
+        storage,
+        agent_id or "",
+        agent_principal.tenant_id,
+        task_id,
+        status,
+        exit_code,
+        message,
+        timestamp,
+    )
 
     return {
         "ok": True,

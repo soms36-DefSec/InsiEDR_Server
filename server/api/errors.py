@@ -10,6 +10,7 @@ import logging
 import uuid
 from typing import Any
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -72,9 +73,31 @@ class AnalyticsUnavailableError(APIException, PoolError):
     code = "ANALYTICS_UNAVAILABLE"
 
 
+class QueryTimeoutError(APIException):
+    status_code = 504
+    code = "QUERY_TIMEOUT"
+
+
+class QueryBusyError(APIException):
+    """Raised when analytical concurrency budget is saturated."""
+
+    status_code = 429
+    code = "QUERY_ADMISSION_THROTTLED"
+
+    def __init__(self, message: str = "Query capacity busy; retry shortly", retry_after: int = 2) -> None:
+        super().__init__(message, status_code=429, code="QUERY_ADMISSION_THROTTLED")
+        self.retry_after = retry_after
+
+
 def register_error_handlers(app: Any) -> None:
     """Register uniform JSON error handlers on the FastAPI application."""
     from server.storage.archive_objects import ArchiveUnavailable
+
+    @app.exception_handler(QueryBusyError)
+    async def handle_query_busy(request: Request, exc: QueryBusyError):
+        response = api_error(code=exc.code, message=exc.message, status_code=429)
+        response.headers["Retry-After"] = str(getattr(exc, "retry_after", 2))
+        return response
 
     @app.exception_handler(ArchiveUnavailable)
     async def handle_archive_unavailable(request: Request, exc: ArchiveUnavailable):
@@ -147,7 +170,7 @@ def register_error_handlers(app: Any) -> None:
         return api_error(
             code="VALIDATION_ERROR",
             message="Request validation failed",
-            details=exc.errors(),
+            details=jsonable_encoder(exc.errors()),
             status_code=422,
         )
 

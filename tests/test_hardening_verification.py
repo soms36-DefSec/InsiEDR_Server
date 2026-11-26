@@ -248,11 +248,12 @@ def test_operator_rbac_enforcement(monkeypatch):
     assert resp_term_ok.json()["status"] == "queued"
 
 
-def test_command_audit_logging():
+def test_command_audit_logging(monkeypatch):
     """Verify operator actions generate attributed command audit log entries."""
+    monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "hardening-op-key")
     storage = HardenedMockStorage()
     app = create_app(storage=storage, apply_migrations=False)
-    client = TestClient(app)
+    client = TestClient(app, headers={"Authorization": "Bearer hardening-op-key"})
 
     # Post an isolation action
     resp = client.post("/api/agents/agent-alpha/isolate", json={"server_ip": "10.0.0.1"})
@@ -403,11 +404,12 @@ def test_dynamic_crypto_adapter_registration():
         registry.unregister("custom-cipher-test")
 
 
-def test_isolation_server_ip_selection():
+def test_isolation_server_ip_selection(monkeypatch):
     """Verify isolation does not use request.client.host (proxy/operator IP)."""
+    monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "hardening-op-key")
     storage = HardenedMockStorage()
     app = create_app(storage=storage, apply_migrations=False)
-    client = TestClient(app)
+    client = TestClient(app, headers={"Authorization": "Bearer hardening-op-key"})
 
     # Calling isolate without params should fall back to config.server_ip
     resp = client.post("/api/agents/agent-alpha/isolate")
@@ -577,10 +579,11 @@ def test_redis_task_queue_atomic_transitions():
     assert any(c[0] == "zadd" and c[1] == _REDIS_KEY_RETRY for c in mock_client.pipe.calls)
 
 
-def test_async_fleet_route_thread_offloading():
+def test_async_fleet_route_thread_offloading(monkeypatch):
     """Verify fleet routes offload synchronous storage execution to a worker thread."""
     import threading
 
+    monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "hardening-op-key")
     captured_threads = []
 
     class ThreadTrackingStorage(HardenedMockStorage):
@@ -590,7 +593,7 @@ def test_async_fleet_route_thread_offloading():
 
     storage = ThreadTrackingStorage()
     app = create_app(storage=storage, apply_migrations=False)
-    client = TestClient(app)
+    client = TestClient(app, headers={"Authorization": "Bearer hardening-op-key"})
 
     resp = client.get("/api/agents")
     assert resp.status_code == 200
@@ -599,10 +602,11 @@ def test_async_fleet_route_thread_offloading():
     assert captured_threads[0] != threading.main_thread()
 
 
-def test_excel_export_thread_offloading():
+def test_excel_export_thread_offloading(monkeypatch):
     """Verify Excel export workbook generation offloads to a worker thread."""
     import threading
 
+    monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "hardening-op-key")
     captured_threads = []
 
     class ThreadTrackingStorage(HardenedMockStorage):
@@ -612,7 +616,7 @@ def test_excel_export_thread_offloading():
 
     storage = ThreadTrackingStorage()
     app = create_app(storage=storage, apply_migrations=False)
-    client = TestClient(app)
+    client = TestClient(app, headers={"Authorization": "Bearer hardening-op-key"})
 
     resp = client.get("/api/export/features?format=xlsx")
     assert resp.status_code == 200

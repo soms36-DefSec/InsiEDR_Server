@@ -1,0 +1,68 @@
+import { describe, expect, it, vi } from 'vitest';
+import { render, screen, fireEvent } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { EventDetailsDrawer } from './EventDetailsDrawer';
+
+vi.mock('../../services/api.client', async () => {
+  const actual = await vi.importActual<typeof import('../../services/api.client')>('../../services/api.client');
+  return {
+    ...actual,
+    fetchEventDetail: vi.fn().mockResolvedValue({
+      event_id: 'evt-xss-1',
+      payload_id: 'pid-1',
+      event_time: '2026-11-25T10:00:00.000Z',
+      ingest_time: '2026-11-25T10:00:01.500Z',
+      ingest_seq: 42,
+      endpoint_id: 'WIN-042',
+      hostname: 'WIN-042',
+      user_name: 'alice',
+      event_type: 'process',
+      event_action: 'process_created',
+      severity: 75,
+      process_name: 'powershell.exe',
+      file_path: 'C:\\Windows\\System32\\cmd.exe',
+      dest_ip: '198.51.100.25',
+      file_hash: 'deadbeef',
+      process_guid: 'guid-1',
+      usb_device_id: null,
+      correlation_id: 'corr-1',
+      status: 'warning',
+      summary_preview: 'Process creation',
+      payload: {
+        command_line: '<img src=x onerror=window.__xss=true><script>alert(1)</script>',
+        nested: { safe: true },
+      },
+      features: {},
+      risk: {},
+      related_events: [],
+    }),
+  };
+});
+
+describe('EventDetailsDrawer', () => {
+  it('renders raw JSON as untrusted text without XSS execution and supports pivots', async () => {
+    const onPivotFilter = vi.fn();
+    const onClose = vi.fn();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <EventDetailsDrawer
+          selectedEventId="evt-xss-1"
+          previewEvent={null}
+          onClose={onClose}
+          onSelectRelatedEvent={() => {}}
+          onPivotFilter={onPivotFilter}
+        />
+      </QueryClientProvider>,
+    );
+
+    const jsonPre = await screen.findByText(/command_line/);
+    expect(jsonPre.textContent).toContain('<script>alert(1)</script>');
+    expect((window as unknown as { __xss?: boolean }).__xss).toBeUndefined();
+    expect(document.querySelector('img[src="x"]')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /Filter Host/i }));
+    expect(onPivotFilter).toHaveBeenCalledWith({ hostname: 'WIN-042' });
+  });
+});

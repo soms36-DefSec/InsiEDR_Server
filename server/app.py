@@ -52,12 +52,19 @@ from server.api.agents import router as agents_bp
 from server.api.analysis import router as analysis_bp
 from server.api.health import router as health_bp
 from server.api.logs import metrics_router, router as logs_bp
-from server.api.stats import router as stats_bp
-from server.api.events import router as events_bp
 from server.api.export import router as export_bp
 from server.api.docs import router as docs_bp
 from server.api.keys import router as keys_bp
 from server.api.errors import register_error_handlers
+from server.api.v1 import (
+    alerts_router as alerts_v1_router,
+    endpoints_router as endpoints_v1_router,
+    events_router as events_v1_router,
+    exports_router as exports_v1_router,
+    saved_views_router as saved_views_v1_router,
+    system_router as system_v1_router,
+    websocket_router as soc_ws_router,
+)
 from server.plugin_registry import registry
 from server.storage.postgres_storage import PostgresStorage
 from server.storage.clickhouse_storage import ClickHouseStorage
@@ -139,6 +146,9 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
             storage = build_ram_storage(storage)
             app.state.storage = storage
             app.extensions['insiedr_storage'] = storage
+            from server.api.ingestion import admission_controller
+            admission_controller._metrics_provider = storage.pressure_snapshot
+            app.state.admission_controller = admission_controller
 
         if storage is not None:
             try:
@@ -187,7 +197,17 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
                 app.state.maintenance_worker = maintenance
 
         pg = getattr(storage, 'pg', storage)
-        if isinstance(pg, PostgresStorage) and not pg._is_sqlite:
+        if (storage is not None and os.environ.get('INSIEDR_HEARTBEAT_COALESCING_ENABLED', 'false').lower()
+                in ('true', '1', 'yes') and callable(getattr(storage, 'start_heartbeat_coalescer', None))):
+            try:
+                app.state.heartbeat_coalescer = storage.start_heartbeat_coalescer(
+                    flush_interval=float(os.environ.get('INSIEDR_HEARTBEAT_COALESCE_SECONDS', '2.0')),
+                    max_pending=int(os.environ.get('INSIEDR_HEARTBEAT_COALESCE_MAX_PENDING', '500')),
+                )
+            except Exception as exc:
+                logging.getLogger("insiedr.app").warning("Could not start HeartbeatCoalescer: %s", exc)
+
+        if isinstance(pg, PostgresStorage) and not getattr(pg, "_is_sqlite", False):
             from server.storage.operations import OperationsMonitor
             app.state.operations_monitor = OperationsMonitor(storage, app.state)
             app.state.operations_monitor.start()
@@ -266,27 +286,35 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
     # Register centralized RFC 7807 JSON error handlers
     register_error_handlers(app)
 
-    # Register API routers (REST, SSE, Export, Docs, Dashboard)
+    # Register API routers (v1 SOC APIs, WS /ws/soc, Agent Ingestion, Auth, Docs, Dashboard)
+    from server.api.ingestion import admission_controller, router as ingestion_bp
+    from server.api.auth import router as operator_auth_router
+    from server.api.v1.websocket import SOCConnectionManager
+    from server.api.model_review import router as model_review_router
+    from server.api.endpoint_events import router as endpoint_events_router
+
+    app.state.admission_controller = admission_controller
+    app.state.soc_connections = SOCConnectionManager()
     app.include_router(agents_bp)
     app.include_router(analysis_bp)
     app.include_router(logs_bp)
+    app.include_router(ingestion_bp)
     app.include_router(metrics_router)
     app.include_router(health_bp)
-    app.include_router(stats_bp)
-    app.include_router(events_bp)
-    from server.api.live_telemetry import router as live_telemetry_router
-    app.include_router(live_telemetry_router)
-    from server.api.auth import router as operator_auth_router
-    from server.api.dashboard_websocket import ConnectionManager, router as dashboard_websocket_router
-    app.state.dashboard_connections = ConnectionManager()
     app.include_router(operator_auth_router)
-    app.include_router(dashboard_websocket_router)
+    app.include_router(events_v1_router)
+    app.include_router(endpoints_v1_router)
+    app.include_router(alerts_v1_router)
+    app.include_router(saved_views_v1_router)
+    app.include_router(exports_v1_router)
+    app.include_router(system_v1_router)
+    app.include_router(soc_ws_router)
     app.include_router(export_bp)
     app.include_router(docs_bp)
     app.include_router(keys_bp)
     app.include_router(dashboard_bp)
-    from server.api.model_review import router as model_review_router
     app.include_router(model_review_router)
+    app.include_router(endpoint_events_router)
     if ((config.environment == "staging" and os.environ.get("INSIEDR_SCENARIO_REPLAY_ENABLED") == "true")
             or os.environ.get("INSIEDR_MAIN_PRESENTATION_ENABLED") == "true"):
         from server.api.scenario_replay import router as scenario_replay_router

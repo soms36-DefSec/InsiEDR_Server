@@ -56,6 +56,9 @@ async def run(args):
     if not isinstance(template.get('collectors'), list) or not template['collectors']:
         raise ValueError('Template must contain collector observations')
     counts, latency = Counter(), []
+    acknowledgements_by_agent = Counter()
+    quiet_latencies = []
+    noisy_latencies = []
     deadline = time.monotonic() + args.duration
     prefix = getattr(args, 'agent_prefix', None) or ('loadtest-' + uuid.uuid4().hex[:8])
     limits = httpx.Limits(max_connections=args.concurrency, max_keepalive_connections=args.concurrency)
@@ -63,8 +66,10 @@ async def run(args):
 
     async with httpx.AsyncClient(timeout=30, limits=limits) as client:
         async def agent(index):
+            noisy = index == 0 and args.noisy_interval is not None
+            interval = args.noisy_interval if noisy else args.interval
             if not args.burst:
-                await asyncio.sleep(random.uniform(0, min(args.interval, args.duration)))
+                await asyncio.sleep(random.uniform(0, min(interval, args.duration)))
             while time.monotonic() < deadline:
                 envelope, headers = build_envelope(f'{prefix}-{index}', template, key)
                 headers['Authorization'] = f'Bearer {token}'
@@ -80,6 +85,7 @@ async def run(args):
                             if (body.get('payload_id') == envelope['payload_id']
                                     and body.get('ok') is True and body.get('status') == 'accepted'):
                                 counts['acknowledged'] += 1
+                                acknowledgements_by_agent[index] += 1
                             else:
                                 counts['invalid_ack'] += 1
                             break
@@ -89,20 +95,23 @@ async def run(args):
                     except (httpx.HTTPError, ValueError):
                         counts['request_error'] += 1
                     finally:
-                        latency.append((time.monotonic() - started) * 1000)
+                        elapsed_ms = (time.monotonic() - started) * 1000
+                        latency.append(elapsed_ms)
+                        if args.noisy_interval is not None:
+                            (noisy_latencies if noisy else quiet_latencies).append(elapsed_ms)
                     if attempt == 5 or time.monotonic() >= deadline:
                         counts['unacknowledged'] += 1
                         break
                     await asyncio.sleep(min(10, 2 ** attempt) * random.uniform(.8, 1.2))
                 remaining = deadline - time.monotonic()
                 if remaining > 0:
-                    await asyncio.sleep(min(args.interval, remaining))
+                    await asyncio.sleep(min(interval, remaining))
         started = time.monotonic()
         await asyncio.gather(*(agent(i) for i in range(args.agents)))
     elapsed = time.monotonic() - started
+    def percentile(samples, fraction):
+        return round(samples[min(len(samples) - 1, int(len(samples) * fraction))], 2) if samples else None
     latency.sort()
-    def percentile(fraction):
-        return round(latency[min(len(latency) - 1, int(len(latency) * fraction))], 2) if latency else None
     collector_observations_per_payload = len(template['collectors'])
     report = {'agent_prefix': prefix, 'agents': args.agents, 'elapsed_seconds': round(elapsed, 2),
               'attempts': len(latency), 'counts': dict(counts),
@@ -110,12 +119,20 @@ async def run(args):
               'collector_observations_per_payload': collector_observations_per_payload,
               'estimated_collector_observations_per_second': round(
                   counts['acknowledged'] * collector_observations_per_payload / elapsed, 2),
-              'attempt_latency_ms': {'p50': percentile(.5), 'p95': percentile(.95), 'p99': percentile(.99)},
+              'attempt_latency_ms': {'p50': percentile(latency, .5), 'p95': percentile(latency, .95), 'p99': percentile(latency, .99)},
               'note': 'Synthetic client results; verify outbox drain, disk growth and database row counts separately.'}
+    report['agents_acknowledged'] = len(acknowledgements_by_agent)
+    if args.noisy_interval is not None:
+        report['noisy_agent'] = {
+            'agent_id': f'{prefix}-0', 'interval_seconds': args.noisy_interval,
+            'acknowledged': acknowledgements_by_agent[0],
+            'attempt_p95_ms': percentile(sorted(noisy_latencies), .95),
+            'other_agents_attempt_p95_ms': percentile(sorted(quiet_latencies), .95),
+        }
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     Path(args.output).write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))
-    return 1 if any(counts[k] for k in ('unacknowledged', 'invalid_ack', 'rejected')) else 0
+    return 1 if len(acknowledgements_by_agent) != args.agents or any(counts[k] for k in ('unacknowledged', 'invalid_ack', 'rejected')) else 0
 
 
 if __name__ == '__main__':
@@ -125,6 +142,7 @@ if __name__ == '__main__':
     parser.add_argument('--duration', type=float, default=300)
     parser.add_argument('--interval', type=float, default=10)
     parser.add_argument('--concurrency', type=int, default=32)
+    parser.add_argument('--noisy-interval', type=float, help='Send from agent zero at this interval while others keep their normal interval')
     parser.add_argument('--burst', action='store_true', help='Start all agents together')
     parser.add_argument('--agent-prefix', help='Explicit agent ID prefix (defaults to random loadtest-<id>)')
     parser.add_argument('--template', help='Sanitized representative telemetry JSON')
@@ -132,4 +150,6 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if min(args.agents, args.duration, args.interval, args.concurrency) <= 0:
         parser.error('Load parameters must be positive')
+    if args.noisy_interval is not None and not 0 < args.noisy_interval < args.interval:
+        parser.error('--noisy-interval must be positive and shorter than --interval')
     sys.exit(asyncio.run(run(args)))

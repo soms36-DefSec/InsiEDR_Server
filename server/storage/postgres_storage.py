@@ -402,7 +402,14 @@ class PostgresStorage(BaseStorage):
             conn.close()
         return status_report
 
-    def _upsert_agent(self, cursor, decrypted_payload: dict[str, Any]) -> None:
+    def _upsert_agent(
+        self,
+        cursor,
+        decrypted_payload: dict[str, Any],
+        *,
+        tenant_id: str | None = None,
+        has_mt: bool = False,
+    ) -> None:
         agent_id = decrypted_payload.get("agent_id")
         if not agent_id:
             return
@@ -431,42 +438,82 @@ class PostgresStorage(BaseStorage):
             except Exception:
                 seen_dt = None
 
-        cursor.execute(
-            """
-            INSERT INTO agents (
-                agent_id, hostname, username_last_seen, os_system, os_release, 
-                os_version, os_machine, first_seen_at, last_seen_at, last_payload_id, status
+        if has_mt and tenant_id:
+            cursor.execute(
+                """
+                INSERT INTO agents (
+                    agent_id, hostname, username_last_seen, os_system, os_release, 
+                    os_version, os_machine, first_seen_at, last_seen_at, last_payload_id, status, tenant_id
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, COALESCE(%s, CURRENT_TIMESTAMP), COALESCE(%s, CURRENT_TIMESTAMP), %s, %s, %s)
+                ON CONFLICT (agent_id) DO UPDATE SET
+                    hostname = COALESCE(NULLIF(EXCLUDED.hostname, ''), agents.hostname),
+                    username_last_seen = COALESCE(EXCLUDED.username_last_seen, agents.username_last_seen),
+                    os_system = COALESCE(EXCLUDED.os_system, agents.os_system),
+                    os_release = COALESCE(EXCLUDED.os_release, agents.os_release),
+                    os_version = COALESCE(EXCLUDED.os_version, agents.os_version),
+                    os_machine = COALESCE(EXCLUDED.os_machine, agents.os_machine),
+                    last_seen_at = CASE
+                        WHEN EXCLUDED.last_seen_at IS NOT NULL
+                        THEN GREATEST(agents.last_seen_at, EXCLUDED.last_seen_at)
+                        ELSE agents.last_seen_at
+                    END,
+                    last_payload_id = EXCLUDED.last_payload_id,
+                    status = EXCLUDED.status,
+                    tenant_id = EXCLUDED.tenant_id
+                """,
+                (
+                    effective_agent_id,
+                    hostname,
+                    username,
+                    os_info.get("system"),
+                    os_info.get("release"),
+                    os_info.get("version"),
+                    os_info.get("machine"),
+                    seen_dt,
+                    seen_dt,
+                    decrypted_payload.get("payload_id"),
+                    "active",
+                    tenant_id,
+                ),
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, COALESCE(%s, CURRENT_TIMESTAMP), COALESCE(%s, CURRENT_TIMESTAMP), %s, %s)
-            ON CONFLICT (agent_id) DO UPDATE SET
-                hostname = COALESCE(NULLIF(EXCLUDED.hostname, ''), agents.hostname),
-                username_last_seen = COALESCE(EXCLUDED.username_last_seen, agents.username_last_seen),
-                os_system = COALESCE(EXCLUDED.os_system, agents.os_system),
-                os_release = COALESCE(EXCLUDED.os_release, agents.os_release),
-                os_version = COALESCE(EXCLUDED.os_version, agents.os_version),
-                os_machine = COALESCE(EXCLUDED.os_machine, agents.os_machine),
-                last_seen_at = CASE
-                    WHEN EXCLUDED.last_seen_at IS NOT NULL
-                    THEN GREATEST(agents.last_seen_at, EXCLUDED.last_seen_at)
-                    ELSE agents.last_seen_at
-                END,
-                last_payload_id = EXCLUDED.last_payload_id,
-                status = EXCLUDED.status
-            """,
-            (
-                effective_agent_id,
-                hostname,
-                username,
-                os_info.get("system"),
-                os_info.get("release"),
-                os_info.get("version"),
-                os_info.get("machine"),
-                seen_dt,
-                seen_dt,
-                decrypted_payload.get("payload_id"),
-                "active",
-            ),
-        )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO agents (
+                    agent_id, hostname, username_last_seen, os_system, os_release, 
+                    os_version, os_machine, first_seen_at, last_seen_at, last_payload_id, status
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, COALESCE(%s, CURRENT_TIMESTAMP), COALESCE(%s, CURRENT_TIMESTAMP), %s, %s)
+                ON CONFLICT (agent_id) DO UPDATE SET
+                    hostname = COALESCE(NULLIF(EXCLUDED.hostname, ''), agents.hostname),
+                    username_last_seen = COALESCE(EXCLUDED.username_last_seen, agents.username_last_seen),
+                    os_system = COALESCE(EXCLUDED.os_system, agents.os_system),
+                    os_release = COALESCE(EXCLUDED.os_release, agents.os_release),
+                    os_version = COALESCE(EXCLUDED.os_version, agents.os_version),
+                    os_machine = COALESCE(EXCLUDED.os_machine, agents.os_machine),
+                    last_seen_at = CASE
+                        WHEN EXCLUDED.last_seen_at IS NOT NULL
+                        THEN GREATEST(agents.last_seen_at, EXCLUDED.last_seen_at)
+                        ELSE agents.last_seen_at
+                    END,
+                    last_payload_id = EXCLUDED.last_payload_id,
+                    status = EXCLUDED.status
+                """,
+                (
+                    effective_agent_id,
+                    hostname,
+                    username,
+                    os_info.get("system"),
+                    os_info.get("release"),
+                    os_info.get("version"),
+                    os_info.get("machine"),
+                    seen_dt,
+                    seen_dt,
+                    decrypted_payload.get("payload_id"),
+                    "active",
+                ),
+            )
         if agent_id != effective_agent_id:
             try:
                 cursor.execute(
@@ -480,20 +527,55 @@ class PostgresStorage(BaseStorage):
             except Exception:
                 pass
 
+    def _has_multitenant_columns(self, cursor, is_sqlite: bool) -> bool:
+        cached = getattr(self, "_cached_has_mt_cols", None)
+        if cached is not None:
+            return cached
+        try:
+            if is_sqlite:
+                cursor.execute("PRAGMA table_info(collector_results)")
+                cols = {row[1].lower() for row in cursor.fetchall()}
+                has_cols = "tenant_id" in cols and "ingest_seq" in cols
+            else:
+                cursor.execute(
+                    """
+                    SELECT COUNT(*) FROM information_schema.columns
+                    WHERE table_name = 'collector_results'
+                      AND column_name IN ('tenant_id', 'ingest_seq')
+                    """
+                )
+                row = cursor.fetchone()
+                has_cols = bool(row and int(row[0]) == 2)
+        except Exception:
+            has_cols = False
+        self._cached_has_mt_cols = has_cols
+        return has_cols
+
     def store_raw_payload(self, envelope: dict[str, Any], decrypted_payload: dict[str, Any]) -> bool:
         """Commit telemetry atomically; return False for an already stored payload."""
         payload_id = decrypted_payload.get("payload_id")
         if not payload_id:
             raise ValueError("payload_id is required")
-            
+
+        from server.security.tenant_scope import normalize_tenant_id
+        from server.storage.watermark import watermark_tracker
+
+        agent_id = decrypted_payload.get("agent_id") or ""
+        effective_tenant = normalize_tenant_id(
+            decrypted_payload.get("tenant_id")
+            or config.agent_tenants.get(str(agent_id), config.default_tenant_id)
+        )
+        ingest_seq: int | None = None
+
         with self.connection() as conn:
             with closing(conn.cursor()) as cursor:
+                is_sqlite = getattr(cursor, "_is_sqlite", False) or hasattr(cursor, "_adapt_sql")
+                has_mt = self._has_multitenant_columns(cursor, is_sqlite)
                 try:
-                    self._upsert_agent(cursor, decrypted_payload)
+                    self._upsert_agent(cursor, decrypted_payload, tenant_id=effective_tenant, has_mt=has_mt)
 
                     cipher_hash = self._sha256_hex(envelope.get("ciphertext"))
                     decrypted_hash = self._sha256_hex(self._stable_json(decrypted_payload))
-                    agent_id = decrypted_payload.get("agent_id") or ""
 
                     # Authoritative Identity Check via payload_registry (I03, I05)
                     try:
@@ -529,41 +611,95 @@ class PostgresStorage(BaseStorage):
                         # Table may not exist yet in lightweight test setups without migrations
                         pass
 
-                    cursor.execute(
-                        """
-                        INSERT INTO raw_payloads (
-                            payload_id, agent_id, received_at, envelope_created_at, payload_collected_at,
-                            hostname, username, crypto_scheme, key_id, nonce_hash, ciphertext_hash, decrypted_payload_hash,
-                            encrypted_envelope_json, validation_status
-                        ) VALUES (
-                            %s, %s, COALESCE(%s::timestamp, CURRENT_TIMESTAMP), %s, %s,
-                            %s, %s, %s, %s, %s, %s, %s,
-                            %s, %s
+                    raw_seq: int | None = None
+                    if not is_sqlite and has_mt:
+                        try:
+                            cursor.execute("SAVEPOINT insiedr_seq_sp")
+                            cursor.execute("SELECT nextval('insiedr_ingest_seq')")
+                            seq_row = cursor.fetchone()
+                            cursor.execute("RELEASE SAVEPOINT insiedr_seq_sp")
+                            if seq_row and seq_row[0]:
+                                raw_seq = int(seq_row[0])
+                        except Exception:
+                            try:
+                                cursor.execute("ROLLBACK TO SAVEPOINT insiedr_seq_sp")
+                                cursor.execute("RELEASE SAVEPOINT insiedr_seq_sp")
+                            except Exception:
+                                pass
+                    ingest_seq = watermark_tracker.begin_sequence(effective_tenant, raw_seq)
+
+                    if has_mt:
+                        cursor.execute(
+                            """
+                            INSERT INTO raw_payloads (
+                                payload_id, agent_id, received_at, envelope_created_at, payload_collected_at,
+                                hostname, username, crypto_scheme, key_id, nonce_hash, ciphertext_hash, decrypted_payload_hash,
+                                encrypted_envelope_json, validation_status, tenant_id, ingest_seq
+                            ) VALUES (
+                                %s, %s, COALESCE(%s::timestamp, CURRENT_TIMESTAMP), %s, %s,
+                                %s, %s, %s, %s, %s, %s, %s,
+                                %s, %s, %s, %s
+                            )
+                            ON CONFLICT (payload_id, received_at) DO NOTHING
+                            RETURNING payload_id
+                            """,
+                            (
+                                payload_id,
+                                decrypted_payload.get("agent_id"),
+                                decrypted_payload.get("collected_at"),
+                                envelope.get("created_at"),
+                                decrypted_payload.get("collected_at"),
+                                decrypted_payload.get("hostname"),
+                                decrypted_payload.get("username"),
+                                envelope.get("scheme"),
+                                envelope.get("key_id"),
+                                self._sha256_hex(envelope.get("nonce")),
+                                cipher_hash,
+                                decrypted_hash,
+                                Json(envelope),
+                                "accepted",
+                                effective_tenant,
+                                ingest_seq,
+                            ),
                         )
-                        ON CONFLICT (payload_id, received_at) DO NOTHING
-                        RETURNING payload_id
-                        """,
-                        (
-                            payload_id,
-                            decrypted_payload.get("agent_id"),
-                            decrypted_payload.get("collected_at"),
-                            envelope.get("created_at"),
-                            decrypted_payload.get("collected_at"),
-                            decrypted_payload.get("hostname"),
-                            decrypted_payload.get("username"),
-                            envelope.get("scheme"),
-                            envelope.get("key_id"),
-                            self._sha256_hex(envelope.get("nonce")),
-                            cipher_hash,
-                            decrypted_hash,
-                            Json(envelope),
-                            "accepted",
-                        ),
-                    )
-                    
+                    else:
+                        cursor.execute(
+                            """
+                            INSERT INTO raw_payloads (
+                                payload_id, agent_id, received_at, envelope_created_at, payload_collected_at,
+                                hostname, username, crypto_scheme, key_id, nonce_hash, ciphertext_hash, decrypted_payload_hash,
+                                encrypted_envelope_json, validation_status
+                            ) VALUES (
+                                %s, %s, COALESCE(%s::timestamp, CURRENT_TIMESTAMP), %s, %s,
+                                %s, %s, %s, %s, %s, %s, %s,
+                                %s, %s
+                            )
+                            ON CONFLICT (payload_id, received_at) DO NOTHING
+                            RETURNING payload_id
+                            """,
+                            (
+                                payload_id,
+                                decrypted_payload.get("agent_id"),
+                                decrypted_payload.get("collected_at"),
+                                envelope.get("created_at"),
+                                decrypted_payload.get("collected_at"),
+                                decrypted_payload.get("hostname"),
+                                decrypted_payload.get("username"),
+                                envelope.get("scheme"),
+                                envelope.get("key_id"),
+                                self._sha256_hex(envelope.get("nonce")),
+                                cipher_hash,
+                                decrypted_hash,
+                                Json(envelope),
+                                "accepted",
+                            ),
+                        )
+
                     if not cursor.fetchone():
                         # The payload was a duplicate, ignore it idempotently.
                         conn.commit()
+                        watermark_tracker.abort_sequence(effective_tenant, ingest_seq)
+                        ingest_seq = None
                         return False
 
                     collector_results_args = []
@@ -574,8 +710,8 @@ class PostgresStorage(BaseStorage):
                         payload = collector_result.get("payload") if isinstance(collector_result, dict) else None
                         error = collector_result.get("error") if isinstance(collector_result, dict) else None
                         source_quality = self._collector_source_quality(collector_result)
-                        
-                        collector_results_args.append((
+
+                        base_col_row = (
                             payload_id,
                             decrypted_payload.get("agent_id"),
                             collector_result.get("collector"),
@@ -586,10 +722,14 @@ class PostgresStorage(BaseStorage):
                             error.get("type") if isinstance(error, dict) else None,
                             error.get("message") if isinstance(error, dict) else None,
                             source_quality,
-                        ))
-                        
+                        )
+                        if has_mt:
+                            collector_results_args.append(base_col_row + (effective_tenant, ingest_seq))
+                        else:
+                            collector_results_args.append(base_col_row)
+
                         if collector_result.get("collector") == "tamper" or collector_result.get("status") == "critical":
-                            risk_events_args.append((
+                            base_risk_row = (
                                 payload_id,
                                 decrypted_payload.get("agent_id"),
                                 decrypted_payload.get("username"),
@@ -602,7 +742,11 @@ class PostgresStorage(BaseStorage):
                                 }),
                                 f"Agent Tamper Alert: Agent termination attempted on {collector_result.get('hostname')} by user {decrypted_payload.get('username')}. Msg: {collector_result.get('msg', 'Agent tried to terminate')}",
                                 collector_result.get("collected_at"),
-                            ))
+                            )
+                            if has_mt:
+                                risk_events_args.append(base_risk_row + (effective_tenant,))
+                            else:
+                                risk_events_args.append(base_risk_row)
 
                         for feature in self._feature_rows(decrypted_payload, collector_result, source_quality):
                             normalized_features_args.append((
@@ -621,28 +765,43 @@ class PostgresStorage(BaseStorage):
                                 feature["quality_notes"],
                                 decrypted_payload.get("collected_at"),
                             ))
-                    
-                    is_sqlite = getattr(cursor, "_is_sqlite", False) or hasattr(cursor, "_adapt_sql")
 
                     if collector_results_args:
-                        q = """
-                            INSERT INTO collector_results (
-                                payload_id, agent_id, collector, collector_collected_at, hostname,
-                                status, payload_json, error_type, error_message, source_quality
-                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            """
+                        if has_mt:
+                            q = """
+                                INSERT INTO collector_results (
+                                    payload_id, agent_id, collector, collector_collected_at, hostname,
+                                    status, payload_json, error_type, error_message, source_quality,
+                                    tenant_id, ingest_seq
+                                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                """
+                        else:
+                            q = """
+                                INSERT INTO collector_results (
+                                    payload_id, agent_id, collector, collector_collected_at, hostname,
+                                    status, payload_json, error_type, error_message, source_quality
+                                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                """
                         if is_sqlite:
                             cursor.executemany(q, collector_results_args)
                         else:
                             execute_batch(cursor, q, collector_results_args)
 
                     if risk_events_args:
-                        q = """
-                            INSERT INTO risk_events (
-                                payload_id, agent_id, username, risk_score, risk_level,
-                                correlated_signals_json, summary, created_at
-                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamp, CURRENT_TIMESTAMP))
-                            """
+                        if has_mt:
+                            q = """
+                                INSERT INTO risk_events (
+                                    payload_id, agent_id, username, risk_score, risk_level,
+                                    correlated_signals_json, summary, created_at, tenant_id
+                                ) VALUES (%s, %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamp, CURRENT_TIMESTAMP), %s)
+                                """
+                        else:
+                            q = """
+                                INSERT INTO risk_events (
+                                    payload_id, agent_id, username, risk_score, risk_level,
+                                    correlated_signals_json, summary, created_at
+                                ) VALUES (%s, %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamp, CURRENT_TIMESTAMP))
+                                """
                         if is_sqlite:
                             cursor.executemany(q, risk_events_args)
                         else:
@@ -662,23 +821,18 @@ class PostgresStorage(BaseStorage):
                             execute_batch(cursor, q, normalized_features_args)
 
                     # Transactional Outbox: insert into clickhouse_outbox inside same transaction.
-                    # Use a SAVEPOINT so that a missing table (partial migration) does NOT abort
-                    # the entire transaction — in PostgreSQL a SQL error aborts the whole
-                    # transaction; catching the exception alone cannot restore it.
                     try:
                         if not is_sqlite:
                             cursor.execute("SAVEPOINT insiedr_outbox_sp")
 
-                        # Respect store_plaintext_payloads: when False, strip decrypted
-                        # payload body from the outbox entry so the outbox table does not
-                        # become a plaintext data store that bypasses the privacy policy.
-                        # Keep only identifiers needed for routing and deduplication.
                         if config.store_plaintext_payloads:
-                            outbox_record = {"envelope": envelope, "payload": decrypted_payload}
+                            outbox_record = {
+                                "envelope": envelope,
+                                "payload": decrypted_payload,
+                                "_tenant_id": effective_tenant,
+                                "_ingest_seq": ingest_seq,
+                            }
                         else:
-                            # Respect store_plaintext_payloads: strip decrypted payload body,
-                            # but preserve lightweight collector metadata so ClickHouse outbox
-                            # replication populates telemetry_events and collector_results.
                             stripped_collectors = []
                             for c in decrypted_payload.get("collectors", []):
                                 if isinstance(c, dict):
@@ -701,22 +855,31 @@ class PostgresStorage(BaseStorage):
                                     "collectors": stripped_collectors,
                                     "_plaintext_stripped": True,
                                 },
+                                "_tenant_id": effective_tenant,
+                                "_ingest_seq": ingest_seq,
                             }
 
-                        cursor.execute(
-                            """
-                            INSERT INTO clickhouse_outbox (target_table, record_json, status, attempts, created_at)
-                            VALUES (%s, %s, 'pending', 0, CURRENT_TIMESTAMP)
-                            """,
-                            ("raw_payloads", Json(outbox_record)),
-                        )
+                        if has_mt:
+                            cursor.execute(
+                                """
+                                INSERT INTO clickhouse_outbox (target_table, record_json, status, attempts, created_at, tenant_id, ingest_seq)
+                                VALUES (%s, %s, 'pending', 0, CURRENT_TIMESTAMP, %s, %s)
+                                """,
+                                ("raw_payloads", Json(outbox_record), effective_tenant, ingest_seq),
+                            )
+                        else:
+                            cursor.execute(
+                                """
+                                INSERT INTO clickhouse_outbox (target_table, record_json, status, attempts, created_at)
+                                VALUES (%s, %s, 'pending', 0, CURRENT_TIMESTAMP)
+                                """,
+                                ("raw_payloads", Json(outbox_record)),
+                            )
                         if not is_sqlite:
                             cursor.execute("RELEASE SAVEPOINT insiedr_outbox_sp")
                     except Exception as ob_err:
                         err_str = str(ob_err).lower()
                         if is_sqlite and "clickhouse_outbox" in err_str and ("does not exist" in err_str or "no such table" in err_str):
-                            # Table missing (partial migration) — roll back savepoint only,
-                            # preserving the already-executed main data inserts.
                             if not is_sqlite:
                                 try:
                                     cursor.execute("ROLLBACK TO SAVEPOINT insiedr_outbox_sp")
@@ -727,9 +890,27 @@ class PostgresStorage(BaseStorage):
                         else:
                             raise
                     conn.commit()
+                    wm = watermark_tracker.commit_sequence(effective_tenant, ingest_seq)
+                    ingest_seq = None
+                    try:
+                        cursor.execute(
+                            """
+                            INSERT INTO soc_ingest_watermarks (tenant_id, committed_seq, replicated_seq, updated_at)
+                            VALUES (%s, %s, 0, CURRENT_TIMESTAMP)
+                            ON CONFLICT (tenant_id) DO UPDATE SET
+                                committed_seq = GREATEST(soc_ingest_watermarks.committed_seq, EXCLUDED.committed_seq),
+                                updated_at = CURRENT_TIMESTAMP
+                            """,
+                            (effective_tenant, wm),
+                        )
+                        conn.commit()
+                    except Exception:
+                        conn.rollback()
                     return True
                 except Exception as exc:
                     conn.rollback()
+                    if ingest_seq is not None:
+                        watermark_tracker.abort_sequence(effective_tenant, ingest_seq)
                     err_msg = str(exc).lower()
                     if ("no partition" in err_msg or "partition" in err_msg) and not self._is_sqlite and self.dsn:
                         try:
@@ -738,7 +919,6 @@ class PostgresStorage(BaseStorage):
                                     fix_cur.execute("CREATE TABLE IF NOT EXISTS raw_payloads_default PARTITION OF raw_payloads DEFAULT;")
                                     fix_cur.execute("CREATE TABLE IF NOT EXISTS collector_results_default PARTITION OF collector_results DEFAULT;")
                                 fix_conn.commit()
-                            # Retry this insert once after auto-creating the missing default partitions
                             return self.store_raw_payload(envelope, decrypted_payload)
                         except Exception:
                             pass
@@ -886,6 +1066,9 @@ class PostgresStorage(BaseStorage):
             actor_role=actor_role,
             ip_address=ip_address,
         )
+
+    def create_case_evidence_request(self, **kwargs: Any) -> None:
+        return self.fleet.create_case_evidence_request(**kwargs)
 
     def get_pending_agent_tasks(self, agent_id: str) -> list[dict[str, Any]]:
         return self.fleet.get_pending_tasks(agent_id)
@@ -1277,13 +1460,22 @@ class PostgresStorage(BaseStorage):
     def list_risk_events(self, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
         with self.connection() as conn:
             with closing(conn.cursor()) as cursor:
+                raw_cur = getattr(cursor, "_cursor", cursor)
+                is_sqlite = type(raw_cur).__module__.startswith("sqlite3") or hasattr(cursor, "_adapt_sql")
+                has_mt = self._has_multitenant_columns(cursor, is_sqlite)
+                tenant_col = ", r.tenant_id" if has_mt else ""
+                host_expr = (
+                    "COALESCE(a.hostname, r.agent_id)"
+                    if is_sqlite
+                    else "COALESCE(a.hostname, (r.correlated_signals_json->>'hostname'), r.agent_id)"
+                )
                 try:
                     cursor.execute(
-                        """
+                        f"""
                         SELECT r.id, r.payload_id, r.agent_id, r.username,
-                               COALESCE(a.hostname, (r.correlated_signals_json->>'hostname'), r.agent_id) AS hostname,
+                               {host_expr} AS hostname,
                                r.risk_score, r.risk_level,
-                               r.correlated_signals_json, r.summary, r.created_at
+                               r.correlated_signals_json, r.summary, r.created_at{tenant_col}
                         FROM risk_events r
                         LEFT JOIN agents a ON r.agent_id = a.agent_id
                         ORDER BY r.created_at DESC
@@ -1303,6 +1495,12 @@ class PostgresStorage(BaseStorage):
         events: list[dict[str, Any]] = []
         with self.connection() as conn:
             with closing(conn.cursor()) as cursor:
+                raw_cur = getattr(cursor, "_cursor", cursor)
+                is_sqlite = type(raw_cur).__module__.startswith("sqlite3") or hasattr(cursor, "_adapt_sql")
+                if is_sqlite:
+                    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='risk_events'")
+                    if cursor.fetchone() is None:
+                        return []
                 for start in range(0, len(agent_ids), 500):
                     batch = agent_ids[start:start + 500]
                     placeholders = ", ".join(["%s"] * len(batch))
@@ -2010,3 +2208,9 @@ class PostgresStorage(BaseStorage):
                 except Exception:
                     conn.rollback()
                     return None
+
+    def register_agent_credential(self, agent_id: str, token_hash: str, **kwargs) -> None:
+        self.fleet.register_agent_credential(agent_id, token_hash, **kwargs)
+
+    def resolve_agent_credential(self, token_hash: str) -> str | None:
+        return self.fleet.resolve_agent_credential(token_hash)

@@ -6,6 +6,7 @@ required with the legacy MergeTree schema.
 from __future__ import annotations
 
 import logging
+import os
 import random
 import threading
 import time
@@ -103,6 +104,7 @@ class ReplicationReconciler:
             self.total_completed += completed
             self.last_success_at = time.time()
             self.last_error = None
+            self._advance_replicated_watermarks(pending)
             if len(pending) == self._claim_size and time.monotonic() - started < self.poll_interval:
                 self._claim_size = min(self.max_batch_size, self._claim_size * 2)
             else:
@@ -122,12 +124,45 @@ class ReplicationReconciler:
             heartbeat_stop.set()
             heartbeat.join(timeout=5)
 
+    def _advance_replicated_watermarks(self, pending: list[dict]) -> None:
+        """Advance contiguous ClickHouse replicated watermarks per tenant after outbox ack."""
+        if self.pg is None or not callable(getattr(self.pg, 'connection', None)):
+            return
+        try:
+            from contextlib import closing
+            from server.storage.watermark import compute_contiguous_replicated_seq
+            from server.security.tenant_scope import DEFAULT_TENANT_ID, normalize_tenant_id
+
+            tenants = set()
+            for r in pending:
+                val = r.get('record_json') or {}
+                tid = r.get('tenant_id') or (val.get('_tenant_id') if isinstance(val, dict) else None)
+                tenants.add(normalize_tenant_id(tid) if tid else DEFAULT_TENANT_ID)
+            for tid in tenants:
+                seq = compute_contiguous_replicated_seq(self.pg, tid)
+                if seq > 0:
+                    with self.pg.connection() as conn, closing(conn.cursor()) as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO soc_ingest_watermarks (tenant_id, committed_seq, replicated_seq, updated_at)
+                            VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
+                            ON CONFLICT (tenant_id) DO UPDATE SET
+                                replicated_seq = GREATEST(soc_ingest_watermarks.replicated_seq, EXCLUDED.replicated_seq),
+                                updated_at = CURRENT_TIMESTAMP
+                            """,
+                            (tid, seq, seq),
+                        )
+                        conn.commit()
+        except Exception:
+            pass
+
     def _run_loop(self):
+        fail_open = os.environ.get('INSIEDR_REPLICATION_REDIS_REQUIRED', 'false').lower() not in ('1', 'true', 'yes')
         while not self._stop_event.is_set():
             requested = self._claim_size
             try:
                 from server.api.snapshots import workload_slot
-                with workload_slot('replication') as allowed:
+                with workload_slot('replication', fail_open=fail_open) as allowed:
                     if not allowed:
                         self._stop_event.wait(self.poll_interval)
                         continue

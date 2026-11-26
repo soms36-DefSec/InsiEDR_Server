@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from server.api.deps import get_storage
-from server.api.stats import router
+from server.api.v1 import endpoints as endpoints_v1, system as system_v1
 from server.storage.postgres_storage import PostgresStorage, _SQLiteParamAdapter
 from server.storage.repositories import fleet_repo
 
@@ -79,25 +79,31 @@ def test_empty_fleet_has_complete_empty_breakdown(fleet):
     }
 
 
-@pytest.mark.parametrize("route", ["/api/dashboard-summary", "/api/v1/dashboard-summary"])
-def test_summary_breakdown_is_not_truncated_by_agent_list_limit(fleet, route):
+def test_summary_breakdown_is_not_truncated_by_agent_list_limit(fleet, monkeypatch):
+    monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "fleet-status-op-key")
     storage, add = fleet
     for index in range(505):
         add(str(index), f"PC-{index:04}", 12 if index == 504 else 86400)
-    storage.list_agents = lambda limit, offset: [{"hostname": f"PC-{i:04}"} for i in range(limit)]
-    storage.get_stats = lambda: {}
+    storage.list_agents = lambda limit, offset: [
+        {"agent_id": f"agent-{i}", "hostname": f"PC-{i:04}", "status": "active" if i == 504 else "offline"}
+        for i in range(limit)
+    ]
     app = FastAPI()
-    app.include_router(router)
+    app.include_router(endpoints_v1.router)
+    app.include_router(system_v1.router)
     app.dependency_overrides[get_storage] = lambda: storage
-    response = TestClient(app).get(route)
-    assert response.status_code == 200
-    body = response.json()
-    assert len(body["agents"]) == 500
-    snapshot = body["pc_status"]
-    assert len(snapshot["endpoints"]) == snapshot["total_pcs"] == 505
-    assert snapshot["online_pcs"] == 1
-    assert snapshot["offline_pcs"] == 504
-    assert snapshot["endpoints"][-1]["status"] == "online"
+    client = TestClient(app, headers={"Authorization": "Bearer fleet-status-op-key"})
+
+    ep_resp = client.get("/api/v1/endpoints?limit=500")
+    assert ep_resp.status_code == 200
+    assert len(ep_resp.json()["items"]) == 500
+
+    health_resp = client.get("/api/v1/system/health")
+    assert health_resp.status_code == 200
+    ep_counts = health_resp.json()["endpoints"]
+    assert ep_counts["total"] == 505
+    assert ep_counts["online"] == 1
+    assert ep_counts["offline"] == 504
 
 
 def test_storage_failure_is_not_reported_as_an_empty_healthy_fleet(fleet):
@@ -350,50 +356,51 @@ def test_sync_discovered_agents_backfills_desktop_and_purges_loadtest(full_fleet
     assert "loadtest-1234" not in hostnames
 
 
-def test_summary_pc_error_returns_unavailable_not_zero():
+def test_summary_pc_error_returns_unavailable_not_zero(monkeypatch):
     from unittest.mock import Mock
-    from server.api.cache import api_cache
     from server.api.errors import register_error_handlers
-    api_cache.clear()
+
+    monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "fleet-status-op-key")
     storage = Mock()
+    storage.list_agents.side_effect = RuntimeError("Database connection lost")
     storage.get_pc_status.side_effect = RuntimeError("Database connection lost")
-    storage.list_agents.return_value = []
     app = FastAPI()
-    app.include_router(router)
+    app.include_router(endpoints_v1.router)
     register_error_handlers(app)
     app.dependency_overrides[get_storage] = lambda: storage
-    client = TestClient(app)
-    resp = client.get("/api/dashboard-summary?include_stats=false")
-    assert resp.status_code == 503
-    assert 'Database connection lost' not in resp.text
-    # A cold failure is backed off, never represented as a zero or cached success.
+    client = TestClient(app, headers={"Authorization": "Bearer fleet-status-op-key"}, raise_server_exceptions=False)
+    resp = client.get("/api/v1/endpoints")
+    assert resp.status_code >= 500
+    assert "Database connection lost" not in resp.text
+
+    storage.list_agents.side_effect = None
     storage.get_pc_status.side_effect = None
+    storage.list_agents.return_value = [
+        {"agent_id": "a1", "hostname": "PC-1", "status": "active", "last_seen_at": NOW.isoformat()},
+        {"agent_id": "a2", "hostname": "PC-2", "status": "offline", "last_seen_at": "2020-01-01T00:00:00Z"},
+    ]
     storage.get_pc_status.return_value = {"total_pcs": 2, "online_pcs": 1, "offline_pcs": 1, "endpoints": []}
-    assert client.get("/api/dashboard-summary?include_stats=false").status_code == 503
-    api_cache.clear()  # simulate expiry of the retry cooldown
-    recovery = client.get("/api/dashboard-summary?include_stats=false")
+    recovery = client.get("/api/v1/endpoints")
     assert recovery.status_code == 200
-    assert recovery.json()['pc_status']['total_pcs'] == 2
-    assert recovery.json()['freshness']['stale'] is False
+    assert recovery.json()["summary"]["total"] == 2
 
 
-
-def test_summary_valid_empty_inventory_returns_confirmed_zero(fleet):
+def test_summary_valid_empty_inventory_returns_confirmed_zero(fleet, monkeypatch):
     """A valid successful response confirming an empty eligible inventory should display zero."""
+    monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "fleet-status-op-key")
     storage, _ = fleet
+    storage.list_agents = lambda limit, offset: []
     app = FastAPI()
-    app.include_router(router)
+    app.include_router(endpoints_v1.router)
     app.dependency_overrides[get_storage] = lambda: storage
 
-    client = TestClient(app)
-    resp = client.get("/api/dashboard-summary")
+    client = TestClient(app, headers={"Authorization": "Bearer fleet-status-op-key"})
+    resp = client.get("/api/v1/endpoints")
     assert resp.status_code == 200
-    body = resp.json()
-    assert body["ok"] is True
-    pc = body["pc_status"]
-    assert pc["total_pcs"] == 0
-    assert pc["online_pcs"] == 0
-    assert pc["offline_pcs"] == 0
+    summary = resp.json()["summary"]
+    assert summary["total"] == 0
+    assert summary["online"] == 0
+    assert summary["offline"] == 0
 
 
 

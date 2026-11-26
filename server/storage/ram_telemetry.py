@@ -17,9 +17,11 @@ import threading
 import time
 import uuid
 
-from server.storage.ingest_journal import IngestJournal, canonical, digest
+from server.storage.ingest_journal import CorruptJournalRecordError, IngestJournal, canonical, digest
 from server.storage.interceptors import interceptor_pipeline
 from server.storage.storage_pressure import PressureController, POLICY, Level
+from server.ingestion.fair_scheduler import PriorityFairScheduler
+from server.monitoring.ingestion_metrics import ingestion_metrics
 
 log = logging.getLogger(__name__)
 TABLE = 'server_telemetry_v3'
@@ -41,12 +43,20 @@ def project(payload, received_at, store_plaintext, accepted_seq=0):
     from server.storage.clickhouse_telemetry_queries import extract_summary_preview
     from server.storage.postgres_storage import PostgresStorage
     counts, rows = {}, []
+    preserve_ids = bool(payload.get('_preserve_event_ids'))
     for collector in payload.get('collectors', []):
         name = collector['collector']
         ordinal = counts.get(name, 0)
         counts[name] = ordinal + 1
-        eid = str(uuid.uuid5(uuid.NAMESPACE_OID, f"{payload['payload_id']}:col:{name}" +
-                             (f':{ordinal}' if ordinal else '')))
+        eid = None
+        if preserve_ids and collector.get('id'):
+            try:
+                eid = str(uuid.UUID(str(collector['id'])))
+            except (ValueError, AttributeError):
+                eid = None
+        if eid is None:
+            eid = str(uuid.uuid5(uuid.NAMESPACE_OID, f"{payload['payload_id']}:col:{name}" +
+                                 (f':{ordinal}' if ordinal else '')))
         body = collector.get('payload', {}) if store_plaintext else {'_redacted': True}
         metrics = collector.get('payload')
         quality = (PostgresStorage._collector_source_quality(collector) if isinstance(metrics,dict)
@@ -467,6 +477,7 @@ class RAMTelemetryStorage:
         self.controller = PressureController()
         self._stop = threading.Event()
         self._maintenance_lock = threading.RLock()
+        self._replay_lock = threading.RLock()
         self._queries = threading.BoundedSemaphore(3)
         self._active_ingest = 0
         self._active_ingest_bytes=0
@@ -475,6 +486,9 @@ class RAMTelemetryStorage:
         self._live_revision=0
         self._live_lock=threading.Lock()
         self._live_queue=queue.Queue(maxsize=256)
+        self._detection_queue=queue.Queue(maxsize=2048)
+        self._detection_thread=None
+        self.scheduler = PriorityFairScheduler()
         self._warm_requested=threading.Event()
         self._warm_requested.set()
         self._live_thread=None
@@ -492,6 +506,8 @@ class RAMTelemetryStorage:
             if self.cache.client is not None:
                 self._live_thread=threading.Thread(target=self._live_loop,name='TelemetryLiveBridge',daemon=True)
                 self._live_thread.start()
+            self._detection_thread=threading.Thread(target=self._detection_loop,name='TelemetryDetection',daemon=True)
+            self._detection_thread.start()
             self._thread = threading.Thread(target=self._run, name='TelemetryReplay', daemon=True)
             self._thread.start()
 
@@ -537,11 +553,21 @@ class RAMTelemetryStorage:
         rows=project(context.decrypted_payload,datetime.now(timezone.utc).isoformat(),self.store_plaintext)
         if any(len(canonical(row))>POLICY[Level.NORMAL].batch_bytes for row in rows):
             raise ValueError('one telemetry event exceeds batch byte budget')
-        accepted = self.journal.append(envelope, payload,projection=rows,stored_payload=context.decrypted_payload)
+        priority = str(payload.get('priority') or 'normal')
+        accepted = self.journal.append(envelope, payload,projection=rows,stored_payload=context.decrypted_payload,priority=priority)
         if accepted:
             self._accepted_bytes += len(canonical([envelope,payload]))
-            self._queue_live(accepted)
+            ingestion_metrics.inc('ingest_accepted_events_total', len(rows))
+            ingestion_metrics.set_gauge('ingest_spool_bytes', float(self.journal.disk_bytes()))
+            if self._live_thread is not None:
+                # Live replay stream emits 'accepted'; searchability notifies after ClickHouse insert.
+                self._queue_live(accepted)
+        else:
+            ingestion_metrics.inc('ingest_duplicate_events_total', len(rows))
         return bool(accepted)
+
+    def get_batch_status(self, batch_id):
+        return self.journal.status(str(batch_id))
 
     def _queue_live(self,seq):
         if self.cache.client is None:
@@ -596,10 +622,51 @@ class RAMTelemetryStorage:
                 self._warm_requested.set()
                 log.warning('live notification deferred; authoritative journal/storage retained')
 
+    def _detection_loop(self):
+        from server.config import config
+        while not self._stop.is_set():
+            try:
+                item_payload = self._detection_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if item_payload is None:
+                return
+            if not config.enable_detection_pipeline:
+                continue
+            try:
+                from server.risk.pipeline import process_telemetry_risk
+                process_telemetry_risk(self.legacy, item_payload)
+            except Exception as exc:
+                log.warning('Async detection pipeline notice: %s', exc)
+
+    def _schedule_fair_records(self, max_records, max_bytes):
+        meta = self.journal.pending_meta(limit=4096)
+        if not meta:
+            return []
+        for entry in meta:
+            self.scheduler.add(entry['seq'], entry['agent_id'], entry['size_bytes'], entry['priority'])
+        picked = self.scheduler.next_batch(max_records=max_records, max_bytes=max_bytes)
+        seqs = [ref.seq for ref in picked]
+        if not seqs:
+            return []
+        while True:
+            try:
+                return self.journal.fetch_by_seqs(seqs)
+            except CorruptJournalRecordError as corrupt:
+                log.error('Quarantining corrupt journal record seq=%s payload=%s: %s',
+                          corrupt.seq, corrupt.payload_id, corrupt.cause)
+                self.journal.quarantine([corrupt.seq], str(corrupt.cause))
+                seqs = [s for s in seqs if s != corrupt.seq]
+                if not seqs:
+                    return []
+
     def replay_once(self):
         limits = POLICY[self.controller.level]
-        with self._maintenance_lock:
-            records = self.journal.pending(limit=min(limits.rows, 1024), max_bytes=max(limits.batch_bytes,self.journal.max_record_bytes))
+        with self._replay_lock:
+            records = self._schedule_fair_records(
+                max_records=min(limits.rows, 1024),
+                max_bytes=max(limits.batch_bytes, self.journal.max_record_bytes),
+            )
             if not records:
                 return 0
             rows = []
@@ -610,28 +677,41 @@ class RAMTelemetryStorage:
             started = time.monotonic()
             # Bounded per-insert rows/bytes, including a single payload's many collectors.
             batch, size = [], 0
+            inserted_count = 0
             for row in rows:
                 cost = len(canonical(row))
                 if cost > limits.batch_bytes:
                     raise ValueError('event exceeds ClickHouse batch byte cap')
                 if batch and (len(batch) >= limits.rows or size + cost > limits.batch_bytes):
                     self.events.insert(batch)
+                    inserted_count += len(batch)
                     batch, size = [], 0
                 batch.append(row)
                 size += cost
             if batch:
                 self.events.insert(batch)
+                inserted_count += len(batch)
+            insert_elapsed = time.monotonic() - started
             if any(not r['analytics_done'] for r in records):
                 self.journal.mark_analytics([r['seq'] for r in records])
                 self._searchable_revision+=1
+                if inserted_count:
+                    ingestion_metrics.inc('ingest_committed_events_total', inserted_count)
+                    ingestion_metrics.observe('clickhouse_insert_duration_seconds', insert_elapsed)
+                now_utc = datetime.now(timezone.utc)
                 for record in records:
+                    try:
+                        vis = max(0.0, (now_utc - utc(record['received_at'])).total_seconds())
+                        ingestion_metrics.observe('ingest_visibility_latency_seconds', vis)
+                    except Exception:
+                        pass
                     self._queue_live(record['seq'])
                 try:
                     from server.api.events import dispatch_telemetry_event
                     dispatch_telemetry_event(records[-1]['payload_id'],invalidate=False)
                 except Exception:
                     pass
-            self._metrics['insert_seconds'] = time.monotonic()-started
+            self._metrics['insert_seconds'] = insert_elapsed
             # Metadata and risk remain asynchronous to agent ACK, but retry on failure.
             # No accepted journal record is reclaimed until all required consumers succeed.
             latest = {}
@@ -664,9 +744,17 @@ class RAMTelemetryStorage:
                     self.legacy.fleet.upsert_agent(p)
             from server.config import config
             if config.enable_detection_pipeline:
-                for record in records:
-                    from server.risk.pipeline import process_telemetry_risk
-                    process_telemetry_risk(self.legacy, record['payload'])
+                if self._detection_thread is not None and self._detection_thread.is_alive():
+                    for record in records:
+                        try:
+                            self._detection_queue.put_nowait(record['payload'])
+                        except queue.Full:
+                            log.warning('Detection queue full; preserving raw storage throughput')
+                            break
+                else:
+                    for record in records:
+                        from server.risk.pipeline import process_telemetry_risk
+                        process_telemetry_risk(self.legacy, record['payload'])
             self.journal.complete([r['seq'] for r in records])
             self._searchable_revision+=1
             self._drained_bytes += sum(len(canonical([r['envelope'],r['payload']])) for r in records)
@@ -713,7 +801,31 @@ class RAMTelemetryStorage:
         self._metrics=m
         limits=self.controller.sample(m)
         self.cache.maxlen=limits.cache_entries
+        ingestion_metrics.set_gauge('ingest_spool_bytes', float(stats['disk_bytes']))
+        ingestion_metrics.set_gauge('ingest_queue_oldest_seconds', float(stats['oldest_age']))
         return limits,stats
+
+    def pressure_snapshot(self):
+        stats = self.journal.stats()
+        m = self._metrics or {}
+        spool_usage = stats['disk_bytes'] / max(1, self.journal.max_bytes)
+        free_bytes = m.get('free_bytes')
+        if free_bytes is None:
+            try:
+                import shutil
+                free_bytes = shutil.disk_usage(self.journal.directory).free
+                total_bytes = shutil.disk_usage(self.journal.directory).total
+                disk_usage = 1.0 - (free_bytes / max(1, total_bytes))
+            except OSError:
+                disk_usage = 0.0
+        else:
+            try:
+                import shutil
+                total_bytes = shutil.disk_usage(self.journal.directory).total
+                disk_usage = 1.0 - (free_bytes / max(1, total_bytes))
+            except OSError:
+                disk_usage = 0.0
+        return min(1.0, spool_usage), min(1.0, max(0.0, disk_usage)), float(stats.get('oldest_age', 0.0))
 
     def _run(self):
         last_archive = last_compact = last_warm = 0
@@ -1135,6 +1247,12 @@ class RAMTelemetryStorage:
 
     def close(self):
         self._stop.set()
+        if self._detection_thread:
+            try:
+                self._detection_queue.put_nowait(None)
+            except queue.Full:
+                pass
+            self._detection_thread.join(timeout=10)
         if self._thread:
             self._thread.join(timeout=30)
             if self._thread.is_alive():

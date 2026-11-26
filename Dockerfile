@@ -62,7 +62,7 @@ COPY --from=frontend-builder /build/server/dashboard/dist/ ./server/dashboard/di
 
 RUN groupadd --gid 10001 insiedr \
     && useradd --uid 10001 --gid insiedr --no-create-home insiedr \
-    && mkdir -p /app/data/dlq /app/data/ingest-journal /app/data/sds \
+    && mkdir -p /app/data/dlq /app/data/ingest-journal /app/data/spool /app/data/sds \
     && chown -R insiedr:insiedr /app/data
 USER 10001:10001
 
@@ -74,4 +74,4 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --retries=5 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/api/health/ready', timeout=8)"
 
 # Run the app with uvicorn ASGI server
-CMD ["uvicorn", "server.app:app", "--host", "0.0.0.0", "--port", "5000", "--workers", "2", "--ws", "websockets", "--ws-max-size", "4096", "--ws-max-queue", "16", "--timeout-graceful-shutdown", "60"]
+CMD ["uvicorn", "server.app:app", "--host", "0.0.0.0", "--port", "5000", "--workers", "1", "--ws", "websockets", "--ws-max-size", "4096", "--ws-max-queue", "16", "--timeout-graceful-shutdown", "60"]

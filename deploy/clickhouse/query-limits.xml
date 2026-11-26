@@ -12,5 +12,14 @@
             <!-- The application's outbox requires confirmed inserts. -->
             <async_insert>0</async_insert>
         </default>
+        <soc_dashboard>
+            <max_threads>2</max_threads>
+            <max_memory_usage>1073741824</max_memory_usage>
+            <max_execution_time>5</max_execution_time>
+            <max_concurrent_queries_for_user>3</max_concurrent_queries_for_user>
+            <max_bytes_before_external_group_by>0</max_bytes_before_external_group_by>
+            <max_bytes_before_external_sort>0</max_bytes_before_external_sort>
+            <readonly>1</readonly>
+        </soc_dashboard>
     </profiles>
 </clickhouse>

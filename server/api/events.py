@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import uuid
 import logging
@@ -86,6 +87,7 @@ class EventBroadcaster:
         self._subscribers: dict[str, list[EventSubscription]] = {
             "threats": [],
             "agents": [],
+            "soc": [],
         }
         self._lock = threading.Lock()
         self.redis_url = redis_url or os.environ.get("INSIEDR_REDIS_URL") or os.environ.get("REDIS_URL")
@@ -232,9 +234,20 @@ def dispatch_agent_event(agent_dict: dict[str, Any]) -> None:
     broadcaster.publish("agents", "agent_status", agent_dict)
 
 
-def dispatch_telemetry_event(payload_id: str, *, invalidate: bool = True) -> None:
+_telemetry_gen_counter = itertools.count(1)
+_telemetry_generation = 0
+
+
+def get_telemetry_generation() -> int:
+    """Return the current process-local telemetry cache generation without Redis I/O."""
+    return _telemetry_generation
+
+
+def dispatch_telemetry_event(payload_id: str, *, invalidate: bool = False) -> None:
     # An invalidation carries no unsanitized collector payload. The authenticated
     # REST query remains authoritative for privacy policy and current filters.
+    global _telemetry_generation
+    _telemetry_generation = next(_telemetry_gen_counter)
     broadcaster.publish("telemetry", "telemetry_changed", {"payload_id": payload_id})
     if not invalidate:
         return

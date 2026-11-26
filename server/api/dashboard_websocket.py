@@ -18,6 +18,7 @@ from server.api import events
 from server.api.deps import OperatorPrincipal, _extract_token, get_storage, resolve_operator_token
 from server.api.model_review import TriageUpdate, update_review_queue
 from server.api.operator_sessions import COOKIE_NAME, resolve_session
+from server.config import config
 
 router = APIRouter(prefix="/api/v1/ws", tags=["Dashboard WebSocket"])
 logger = logging.getLogger(__name__)
@@ -76,7 +77,15 @@ def authenticate(socket: WebSocket) -> OperatorPrincipal | None:
             return None
         if session:
             token = session[0]
-    return resolve_operator_token(token)
+    principal = resolve_operator_token(token)
+    if principal is not None:
+        return principal
+    if config.operator_auth_enforced:
+        return None
+    return OperatorPrincipal(
+        actor="operator:dashboard",
+        roles={"admin", "operator:containment", "operator:remediation", "operator:read", "analyst"},
+    )
 
 
 class SocketClosed(Exception):

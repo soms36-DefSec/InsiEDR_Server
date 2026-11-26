@@ -405,20 +405,37 @@ async def _process_encrypted_request(req) -> tuple[int, dict[str, Any]]:
         if not persisted:
             return 202, {"ok": True, "payload_id": payload_id, "status": "accepted"}
 
-        # Dispatch real-time agent status update to SSE stream
+        # Dispatch coalesced tenant-scoped real-time notifications (no raw telemetry payloads)
         try:
             from server.api.events import dispatch_agent_event, dispatch_telemetry_event
-            if getattr(type(storage), 'risk_in_replay', False):
-                dispatch_telemetry_event(str(payload_id), invalidate=False)
-            else:
-                dispatch_telemetry_event(str(payload_id))
+            from server.services.notification_service import notification_service
+            from server.storage.watermark import watermark_tracker
+
+            dispatch_telemetry_event(str(payload_id))
             dispatch_agent_event({
                 "agent_id": payload.get("agent_id"),
                 "hostname": payload.get("hostname"),
                 "username": payload.get("username"),
                 "status": "active",
                 "collected_at": payload.get("collected_at"),
+                "tenant_id": agent_principal.tenant_id,
             })
+            wm_seq = watermark_tracker.current(agent_principal.tenant_id)
+            notification_service.notify_telemetry_committed(
+                tenant_id=agent_principal.tenant_id,
+                committed_events=max(1, len(payload.get("collectors") or [])),
+                watermark=f"commit-{wm_seq}",
+            )
+            notification_service.publish_notification(
+                "endpoint.status",
+                tenant_id=agent_principal.tenant_id,
+                payload={
+                    "endpoint_id": payload.get("agent_id"),
+                    "hostname": payload.get("hostname"),
+                    "status": "online",
+                    "last_seen_at": payload.get("collected_at"),
+                },
+            )
         except Exception:
             pass
 
@@ -426,8 +443,21 @@ async def _process_encrypted_request(req) -> tuple[int, dict[str, Any]]:
         if config.enable_detection_pipeline:
             try:
                 from server.risk.pipeline import process_telemetry_risk
+                from server.services.notification_service import notification_service
+
                 if not getattr(type(storage), 'risk_in_replay', False):
-                    await anyio.to_thread.run_sync(process_telemetry_risk, storage, payload)
+                    risk_result = await anyio.to_thread.run_sync(process_telemetry_risk, storage, payload)
+                    if isinstance(risk_result, dict) and (risk_result.get("risk_score", 0) >= 40 or risk_result.get("alert_created")):
+                        notification_service.publish_notification(
+                            "alert.created",
+                            tenant_id=agent_principal.tenant_id,
+                            payload={
+                                "endpoint_id": payload.get("agent_id"),
+                                "hostname": payload.get("hostname"),
+                                "risk_score": risk_result.get("risk_score"),
+                                "risk_level": risk_result.get("risk_level"),
+                            },
+                        )
             except Exception as risk_err:
                 logging.getLogger("insiedr.api.ingest").warning("Risk evaluation non-fatal notice: %s", risk_err)
 

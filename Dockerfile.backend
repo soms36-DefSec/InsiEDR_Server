@@ -78,11 +78,11 @@ EXPOSE 5000
 HEALTHCHECK --interval=20s --timeout=5s --start-period=60s --retries=3 \
     CMD curl -f -s http://127.0.0.1:5000/api/health/ready || exit 1
 
-# Production ASGI server with graceful shutdown and websocket support
+# Single-worker ASGI server ensures single-owner spool durability and prevents duplicate background threads
 CMD ["uvicorn", "server.app:app", \
      "--host", "0.0.0.0", \
      "--port", "5000", \
-     "--workers", "2", \
+     "--workers", "1", \
      "--ws", "websockets", \
      "--ws-max-size", "4096", \
      "--ws-max-queue", "16", \

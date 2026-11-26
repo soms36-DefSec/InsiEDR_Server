@@ -199,13 +199,20 @@ class ServerConfig:
         return os.environ.get("INSIEDR_SERVER_IP") or os.environ.get("SERVER_IP", "127.0.0.1")
 
     @property
+    def default_tenant_id(self) -> str:
+        from server.security.tenant_scope import normalize_tenant_id
+
+        return normalize_tenant_id(os.environ.get("INSIEDR_DEFAULT_TENANT_ID"))
+
+    @property
     def operator_api_key(self) -> str | None:
         return os.environ.get("INSIEDR_OPERATOR_API_KEY") or os.environ.get("OPERATOR_API_KEY")
 
     @property
     def operator_roles(self) -> dict[str, set[str]]:
         """
-        Parses INSIEDR_OPERATOR_ROLES string formatted as 'token:role1,role2;token2:role3'.
+        Parses INSIEDR_OPERATOR_ROLES string formatted as
+        'token:role1,role2[@tenant_id];token2:role3[@tenant_id]'.
         Defaults primary operator_api_key to {'admin'}.
         """
         roles_map: dict[str, set[str]] = {}
@@ -217,10 +224,82 @@ class ServerConfig:
                 if ":" in entry:
                     tok, rlist = entry.split(":", 1)
                     tok = tok.strip()
+                    if "@" in rlist:
+                        rlist, _tenant = rlist.rsplit("@", 1)
                     if tok:
                         roles = {r.strip() for r in rlist.split(",") if r.strip()}
                         roles_map[tok] = roles
         return roles_map
+
+    @property
+    def operator_tenants(self) -> dict[str, str]:
+        """Map operator tokens to canonical tenant UUIDs."""
+        from server.security.tenant_scope import normalize_tenant_id
+
+        tenants_map: dict[str, str] = {}
+        default_tid = self.default_tenant_id
+        if self.operator_api_key:
+            tenants_map[self.operator_api_key] = default_tid
+
+        raw_roles = os.environ.get("INSIEDR_OPERATOR_ROLES", "")
+        if raw_roles.strip():
+            for entry in raw_roles.split(";"):
+                if ":" in entry:
+                    tok, rlist = entry.split(":", 1)
+                    tok = tok.strip()
+                    if tok:
+                        if "@" in rlist:
+                            _roles, tenant_part = rlist.rsplit("@", 1)
+                            tenants_map[tok] = normalize_tenant_id(tenant_part)
+                        else:
+                            tenants_map.setdefault(tok, default_tid)
+
+        raw_tenants = os.environ.get("INSIEDR_OPERATOR_TENANTS", "").strip()
+        if raw_tenants:
+            if raw_tenants.startswith("{") and raw_tenants.endswith("}"):
+                try:
+                    import json
+
+                    parsed = json.loads(raw_tenants)
+                    for tok, tid in parsed.items():
+                        if str(tok).strip():
+                            tenants_map[str(tok).strip()] = normalize_tenant_id(str(tid))
+                except Exception:
+                    pass
+            else:
+                for entry in raw_tenants.split(";"):
+                    if ":" in entry:
+                        tok, tid = entry.split(":", 1)
+                        if tok.strip():
+                            tenants_map[tok.strip()] = normalize_tenant_id(tid)
+        return tenants_map
+
+    @property
+    def agent_tenants(self) -> dict[str, str]:
+        """Map agent_id -> canonical tenant UUID."""
+        from server.security.tenant_scope import normalize_tenant_id
+
+        raw = os.environ.get("INSIEDR_AGENT_TENANTS", "").strip()
+        mapping: dict[str, str] = {}
+        if not raw:
+            return mapping
+        if raw.startswith("{") and raw.endswith("}"):
+            try:
+                import json
+
+                parsed = json.loads(raw)
+                for aid, tid in parsed.items():
+                    if str(aid).strip():
+                        mapping[str(aid).strip()] = normalize_tenant_id(str(tid))
+                return mapping
+            except Exception:
+                return mapping
+        for entry in raw.split(";"):
+            if ":" in entry:
+                aid, tid = entry.split(":", 1)
+                if aid.strip():
+                    mapping[aid.strip()] = normalize_tenant_id(tid)
+        return mapping
 
     @property
     def environment(self) -> str:
@@ -240,15 +319,15 @@ class ServerConfig:
         """
         Whether strict authentication is enforced.
         Always True in production to eliminate permissive bypasses (audit finding I01).
-        In non-production, defaults to True if credentials are configured,
-        or if explicitly set via INSIEDR_AUTH_ENFORCED.
+        In non-production, defaults to True for operator RBAC or when credentials are configured,
+        unless explicitly disabled via INSIEDR_AUTH_ENFORCED=false.
         """
         if self.is_production:
             return True
         raw = os.environ.get("INSIEDR_AUTH_ENFORCED")
         if raw is not None:
             return raw.lower() in ("1", "true", "yes", "on")
-        return bool(self.operator_api_key or self.agent_bearer_token or self.agent_tokens or self.operator_roles)
+        return True
 
     @property
     def operator_auth_enforced(self) -> bool:
@@ -258,7 +337,7 @@ class ServerConfig:
         raw = os.environ.get("INSIEDR_AUTH_ENFORCED")
         if raw is not None:
             return raw.lower() in ("1", "true", "yes", "on")
-        return bool(self.operator_api_key or self.operator_roles)
+        return True
 
     @property
     def agent_auth_enforced(self) -> bool:
@@ -469,6 +548,17 @@ class ServerConfig:
             return 2.0
 
     @property
+    def ch_endpoint_events_enabled(self) -> bool:
+        """Whether normalized endpoint_events ClickHouse migrations are applied at startup."""
+        return self._env_bool("INSIEDR_CH_ENDPOINT_EVENTS_ENABLED", False)
+
+    @property
+    def ch_endpoint_events_mode(self) -> str:
+        """Normalized endpoint_events write mode: 'off', 'dual', or 'only'."""
+        mode = os.environ.get("INSIEDR_CH_ENDPOINT_EVENTS_MODE", "off").strip().lower()
+        return mode if mode in ("off", "dual", "only") else "off"
+
+    @property
     def agent_online_threshold_seconds(self) -> int:
         """Configurable window (in seconds) to consider an agent online since last heartbeat/observation."""
         try:
@@ -566,6 +656,67 @@ class ServerConfig:
 
     def load_aes_key(self) -> bytes:
         return load_aes_key(env_value=self.aes_key_env, key_path=self.aes_key_path)
+
+    @property
+    def previous_aes_key_ttl_hours(self) -> int:
+        raw = os.environ.get("INSIEDR_PREVIOUS_AES_KEY_TTL_HOURS", "24")
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 24
+        return max(1, min(value, max(24, self.replay_window_hours)))
+
+    def load_previous_aes_keys(self) -> dict[str, dict[str, str]]:
+        """Historical AES-256 keys retained with bounded finite expiration across rotation."""
+        from datetime import datetime, timedelta, timezone
+
+        raw = os.environ.get("INSIEDR_PREVIOUS_AES_KEYS", "").strip()
+        if not raw:
+            return {}
+        now = datetime.now(timezone.utc)
+        default_expiry = (now + timedelta(hours=self.previous_aes_key_ttl_hours)).isoformat()
+
+        def _entry(mat: str, exp: Any = None) -> dict[str, str] | None:
+            m_clean = str(mat or "").strip()
+            if not m_clean:
+                return None
+            if exp:
+                exp_dt = datetime.fromisoformat(str(exp).strip().replace("Z", "+00:00"))
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                return {"key": m_clean, "expires_at": exp_dt.astimezone(timezone.utc).isoformat()}
+            return {"key": m_clean, "expires_at": default_expiry}
+
+        out: dict[str, dict[str, str]] = {}
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                for kid, spec in parsed.items():
+                    if isinstance(spec, dict):
+                        ent = _entry(spec.get("key") or spec.get("material"), spec.get("expires_at"))
+                    else:
+                        ent = _entry(str(spec))
+                    if ent:
+                        out[str(kid)] = ent
+                return out
+        except Exception:
+            pass
+
+        for item in raw.split(","):
+            if ":" in item:
+                kid, mat_spec = item.split(":", 1)
+                kid = kid.strip()
+                mat_spec = mat_spec.strip()
+                if not kid or not mat_spec:
+                    continue
+                if "@" in mat_spec:
+                    mat, exp = mat_spec.rsplit("@", 1)
+                else:
+                    mat, exp = mat_spec, None
+                ent = _entry(mat, exp)
+                if ent:
+                    out[kid] = ent
+        return out
 
     @property
     def replay_window_hours(self) -> int:

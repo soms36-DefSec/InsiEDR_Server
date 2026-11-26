@@ -11,6 +11,8 @@ x-service-defaults: &service-defaults
       max-file: "3"
 
 services:
+  # Local MinIO shares the single host HDD and is only for local SDS validation.
+  # Production archival durability requires physically independent off-host storage.
   minio:
     <<: *service-defaults
     profiles: [sds]
@@ -73,7 +75,7 @@ services:
       - -c
       - autovacuum_work_mem=64MB
       - -c
-      - max_connections=60
+      - max_connections=40
       - -c
       - max_parallel_workers_per_gather=0
       - -c
@@ -81,9 +83,9 @@ services:
       - -c
       - checkpoint_completion_target=0.9
       - -c
-      - min_wal_size=1GB
+      - min_wal_size=256MB
       - -c
-      - max_wal_size=4GB
+      - max_wal_size=2GB
       - -c
       - wal_buffers=16MB
       - -c
@@ -211,10 +213,10 @@ services:
       INSIEDR_DATABASE_DSN: postgresql://${POSTGRES_USER:-insiedr}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-insiedr_db}
       INSIEDR_REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379/0
       INSIEDR_REDIS_SSL: "false"
-      INSIEDR_INGEST_CONCURRENCY: ${INSIEDR_INGEST_CONCURRENCY:-2}
+      INSIEDR_INGEST_CONCURRENCY: ${INSIEDR_INGEST_CONCURRENCY:-16}
       INSIEDR_ENABLE_STARTUP_BACKFILL: "false"
       INSIEDR_PG_POOL_MIN: "2"
-      INSIEDR_PG_POOL_MAX: "16"
+      INSIEDR_PG_POOL_MAX: "12"
       INSIEDR_PG_POOL_WAIT_SECONDS: ${INSIEDR_PG_POOL_WAIT_SECONDS:-10}
       INSIEDR_OUTBOX_POLL_SECONDS: ${INSIEDR_OUTBOX_POLL_SECONDS:-5}
       INSIEDR_OUTBOX_BATCH_MIN: ${INSIEDR_OUTBOX_BATCH_MIN:-128}
@@ -229,6 +231,9 @@ services:
       INSIEDR_CLICKHOUSE_ENABLED: "true"
       INSIEDR_TELEMETRY_READ_BACKEND: ${INSIEDR_TELEMETRY_READ_BACKEND:-postgres}
       INSIEDR_CH_COLLECTOR_SCHEMA_VERSION: ${INSIEDR_CH_COLLECTOR_SCHEMA_VERSION:-1}
+      INSIEDR_CH_ENDPOINT_EVENTS_ENABLED: ${INSIEDR_CH_ENDPOINT_EVENTS_ENABLED:-false}
+      INSIEDR_CH_ENDPOINT_EVENTS_MODE: ${INSIEDR_CH_ENDPOINT_EVENTS_MODE:-off}
+      INSIEDR_HEARTBEAT_COALESCING_ENABLED: ${INSIEDR_HEARTBEAT_COALESCING_ENABLED:-false}
       INSIEDR_CLICKHOUSE_HOST: clickhouse
       INSIEDR_CLICKHOUSE_PORT: "8123"
       INSIEDR_CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}

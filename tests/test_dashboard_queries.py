@@ -10,15 +10,15 @@ from fastapi.testclient import TestClient
 from psycopg2.pool import PoolError
 from psycopg2.errors import QueryCanceled, LockNotAvailable
 
-from server.api import logs, stats
 from server.api.deps import get_storage
 from server.api.errors import register_error_handlers
+from server.api.v1 import endpoints as endpoints_v1, events as events_v1, system as system_v1
 from server.storage.postgres_storage import PostgresStorage, _SQLiteParamAdapter
 
 
 @pytest.fixture
 def database():
-    connection = sqlite3.connect(':memory:')
+    connection = sqlite3.connect(':memory:', check_same_thread=False)
     connection.executescript('''
         CREATE TABLE raw_payloads (payload_id TEXT PRIMARY KEY, username TEXT, received_at TEXT);
         CREATE TABLE collector_results (id INTEGER PRIMARY KEY, payload_id TEXT, agent_id TEXT,
@@ -39,6 +39,7 @@ def database():
     for i in range(3):
         connection.execute('INSERT INTO risk_events VALUES (?, ?, ?, ?, ?, ?, ?)',
                            (i, '3', 'high', f'risk-{i}', '{}', 50 + i, '2026-10-07T12:00:00'))
+    connection.commit()
 
     @contextmanager
     def checkout():
@@ -129,75 +130,89 @@ def test_legacy_enrichment_uses_latest_risk_without_duplicate_rows(database):
     assert 'received_at' in row
 
 
-def api_client(storage):
+def api_client(storage, monkeypatch):
+    monkeypatch.setenv('INSIEDR_OPERATOR_API_KEY', 'queries-op-key')
     app = FastAPI()
-    app.include_router(logs.router)
-    app.include_router(stats.router)
+    app.include_router(events_v1.router)
+    app.include_router(endpoints_v1.router)
+    app.include_router(system_v1.router)
     register_error_handlers(app)
     app.dependency_overrides[get_storage] = lambda: storage
-    # Query validation tests are independent from the existing auth suite.
-    for route in app.routes:
-        for dependency in getattr(getattr(route, 'dependant', None), 'dependencies', []):
-            if dependency.name == 'operator':
-                app.dependency_overrides[dependency.call] = lambda: None
-    return TestClient(app)
+    return TestClient(app, headers={'Authorization': 'Bearer queries-op-key'})
 
 
-@pytest.mark.parametrize('query', ['limit=1001', 'offset=-1', 'start_time=nonsense',
-                                  'cursor=abc&offset=1', 'search_scope=invalid',
-                                  'search=' + 'x' * 257,
-                                  'start_time=2026-10-08&end_time=2026-10-07T00:00:00Z'])
-def test_api_rejects_invalid_or_unbounded_queries(query):
+@pytest.mark.parametrize('payload', [
+    {'limit': 1001},
+    {'search_scope': 'invalid'},
+    {'search': 'x' * 257},
+    {'time_range': {'start': 'nonsense'}},
+    {'time_range': {'start': '2026-10-08T00:00:00Z', 'end': '2026-10-07T00:00:00Z'}},
+    {'time_range': {'start': '2026-01-01T00:00:00Z', 'end': '2026-10-01T00:00:00Z'}},
+])
+def test_api_rejects_invalid_or_unbounded_queries(payload, monkeypatch):
     storage = Mock()
-    assert api_client(storage).get('/api/telemetry?' + query).status_code == 422
-    storage.get_telemetry_page.assert_not_called()
+    assert api_client(storage, monkeypatch).post('/api/v1/events/search', json=payload).status_code == 422
 
 
-def test_api_normalizes_date_zones_and_preserves_route_aliases():
-    storage = Mock()
-    storage.get_telemetry_page.return_value = {'logs': [], 'total': 0}
-    for route in ('/api/telemetry', '/api/v1/telemetry'):
-        response = api_client(storage).get(route, params={
-            'start_time': '2026-10-01', 'end_time': '2026-10-07T00:00:00Z',
-            'status': 'error', 'search': 'HOST', 'include_enrichment': 'false',
-        })
-        assert response.status_code == 200
-        kwargs = storage.get_telemetry_page.call_args.kwargs
-        assert kwargs['start_time'].tzinfo is not None
-        assert kwargs['search'] == 'HOST' and not kwargs['include_enrichment']
+def test_api_normalizes_date_zones_and_returns_cursor_meta(database, monkeypatch):
+    from server.api.cache import api_cache
+    api_cache.clear()
+    storage, _ = database
+    response = api_client(storage, monkeypatch).post('/api/v1/events/search', json={
+        'time_range': {'start': '2026-10-01T00:00:00Z', 'end': '2026-10-08T00:00:00Z'},
+        'filters': {'statuses': ['error']},
+        'search': 'HOST',
+        'limit': 5,
+    })
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body['items']) == 5
+    assert body['pagination']['has_more'] is True
+    assert body['pagination']['snapshot'].startswith('snap1.')
 
 
-def test_api_cursor_validation_and_count_opt_out():
-    storage = Mock()
-    storage.get_telemetry_page.return_value = {'logs': [], 'total': None, 'has_more': False}
-    response = api_client(storage).get('/api/telemetry?include_total=false&search_scope=metadata')
-    assert response.status_code == 200 and response.json()['total'] is None
-    assert storage.get_telemetry_page.call_args.kwargs['include_total'] is False
-    storage.get_telemetry_page.side_effect = ValueError('Invalid telemetry cursor')
-    assert api_client(storage).get('/api/telemetry?cursor=bad').status_code == 422
+def test_api_cursor_validation_and_snapshot_stability(database, monkeypatch):
+    from server.api.cache import api_cache
+    api_cache.clear()
+    storage, _ = database
+    client = api_client(storage, monkeypatch)
+    r1 = client.post('/api/v1/events/search', json={
+        'time_range': {'start': '2026-10-01T00:00:00Z', 'end': '2026-10-08T00:00:00Z'},
+        'limit': 3,
+    })
+    assert r1.status_code == 200
+    snap = r1.json()['pagination']['snapshot']
+    assert client.post('/api/v1/events/search', json={'cursor': 'bad-cursor', 'snapshot': snap}).status_code == 422
 
 
 @pytest.mark.parametrize('failure', [PoolError, QueryCanceled, LockNotAvailable])
-@pytest.mark.parametrize('route', ['/api/telemetry', '/api/dashboard-summary'])
-def test_capacity_and_query_timeouts_are_retryable(failure, route):
+def test_capacity_and_query_timeouts_are_retryable(failure, monkeypatch):
+    from server.api.cache import api_cache
+    api_cache.clear()
     storage = Mock()
-    storage.get_telemetry_page.side_effect = failure('internal detail')
-    storage.get_pc_status.side_effect = failure('internal detail')
-    response = api_client(storage).get(route)
+    storage.pg = storage
+    storage.ch = None
+    storage.telemetry_read_backend = 'postgres'
+    storage.connection.side_effect = failure('internal detail')
+    response = api_client(storage, monkeypatch).post('/api/v1/events/search', json={'limit': 5})
     assert response.status_code == 503
     assert response.headers['retry-after'] == '2'
     assert 'internal detail' not in response.text
 
 
-@pytest.mark.parametrize('route', ['/api/stats', '/api/dashboard-summary', '/api/telemetry', '/api/v1/stream/dashboard'])
-def test_dashboard_reads_require_existing_operator_auth(monkeypatch, route):
-    from server.api import events
+@pytest.mark.parametrize('route,method', [
+    ('/api/v1/events/search', 'POST'),
+    ('/api/v1/events/watermark', 'GET'),
+    ('/api/v1/endpoints', 'GET'),
+    ('/api/v1/system/health', 'GET'),
+])
+def test_dashboard_reads_require_existing_operator_auth(monkeypatch, route, method):
     monkeypatch.setenv('INSIEDR_AUTH_ENFORCED', 'true')
-    monkeypatch.setenv('INSIEDR_OPERATOR_ROLES', 'reader:operator:read')
+    monkeypatch.setenv('INSIEDR_OPERATOR_ROLES', 'reader:soc_viewer')
     app = FastAPI()
-    app.include_router(logs.router)
-    app.include_router(stats.router)
-    app.include_router(events.router)
+    app.include_router(events_v1.router)
+    app.include_router(endpoints_v1.router)
+    app.include_router(system_v1.router)
     register_error_handlers(app)
-    response = TestClient(app).get(route)
+    response = TestClient(app).request(method, route)
     assert response.status_code == 401

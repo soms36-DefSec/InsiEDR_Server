@@ -41,6 +41,16 @@ class Submission:
     error: Exception | None = None
 
 
+class CorruptJournalRecordError(ValueError):
+    """Raised when a single persisted journal record fails integrity/decryption checks."""
+
+    def __init__(self, seq: int, payload_id: str, cause: Exception) -> None:
+        super().__init__(f"Corrupt journal record seq={seq} payload_id={payload_id}: {cause}")
+        self.seq = seq
+        self.payload_id = payload_id
+        self.cause = cause
+
+
 class IngestJournal:
     def __init__(self, directory, key: bytes, *, max_bytes=20 * 1024**3,
                  reserve_bytes=50 * 1024**3, group_seconds=.02,
@@ -85,12 +95,23 @@ class IngestJournal:
               agent_id TEXT NOT NULL, envelope_hash TEXT NOT NULL, payload_hash TEXT NOT NULL,
               cipher_hash TEXT, received_at TEXT NOT NULL, accepted REAL NOT NULL,
               data BLOB, delivered INTEGER NOT NULL DEFAULT 0,
-              analytics_done INTEGER NOT NULL DEFAULT 0);
+              analytics_done INTEGER NOT NULL DEFAULT 0,
+              priority TEXT NOT NULL DEFAULT 'normal',
+              quarantined INTEGER NOT NULL DEFAULT 0,
+              error_reason TEXT);
             CREATE INDEX IF NOT EXISTS pending ON receipts(delivered, seq);
         ''')
-        if 'analytics_done' not in {r[1] for r in self._db.execute('PRAGMA table_info(receipts)')}:
+        cols = {r[1] for r in self._db.execute('PRAGMA table_info(receipts)')}
+        if 'analytics_done' not in cols:
             self._db.execute('ALTER TABLE receipts ADD COLUMN analytics_done INTEGER NOT NULL DEFAULT 0')
-            self._db.commit()
+        if 'priority' not in cols:
+            self._db.execute("ALTER TABLE receipts ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'")
+        if 'quarantined' not in cols:
+            self._db.execute('ALTER TABLE receipts ADD COLUMN quarantined INTEGER NOT NULL DEFAULT 0')
+        if 'error_reason' not in cols:
+            self._db.execute('ALTER TABLE receipts ADD COLUMN error_reason TEXT')
+        self._db.execute('CREATE INDEX IF NOT EXISTS pending_active ON receipts(delivered, quarantined, seq)')
+        self._db.commit()
         # Detect an incorrect encryption key even if every old record was reclaimed.
         sentinel = self._db.execute("SELECT value FROM settings WHERE name='key_check'").fetchone()
         try:
@@ -136,7 +157,7 @@ class IngestJournal:
             raise item.error
         return item.result
 
-    def append(self, envelope, payload, *, projection=None,stored_payload=None):
+    def append(self, envelope, payload, *, projection=None, stored_payload=None, priority='normal'):
         if stored_payload is not None and any(stored_payload.get(k)!=payload.get(k) for k in ('payload_id','agent_id')):
             raise ValueError('journal projection changed authenticated identity')
         value=dict(envelope=envelope,payload=stored_payload if stored_payload is not None else payload)
@@ -144,7 +165,7 @@ class IngestJournal:
             value['projection']=projection
         if len(canonical(value)) > self.max_record_bytes:
             raise ValueError('journal record exceeds byte limit')
-        return self._submit('append', envelope, payload, projection, stored_payload)
+        return self._submit('append', envelope, payload, projection, stored_payload, priority)
 
     def setting(self,name):
         with self._lock:
@@ -161,11 +182,30 @@ class IngestJournal:
 
     def lookup(self, payload_id):
         with self._lock:
-            row = self._db.execute('''SELECT envelope_hash,payload_hash,cipher_hash,agent_id,seq,received_at
+            row = self._db.execute('''SELECT envelope_hash,payload_hash,cipher_hash,agent_id,seq,received_at,
+                                      delivered,analytics_done,quarantined
                                       FROM receipts WHERE payload_id=?''', (payload_id,)).fetchone()
         if row is None:
             return None
-        return dict(zip(('envelope_hash', 'decrypted_payload_hash', 'ciphertext_hash', 'agent_id', 'seq', 'received_at'), row))
+        return dict(zip(('envelope_hash', 'decrypted_payload_hash', 'ciphertext_hash', 'agent_id',
+                         'seq', 'received_at', 'delivered', 'analytics_done', 'quarantined'), row))
+
+    def status(self, payload_id):
+        row = self.lookup(payload_id)
+        if row is None:
+            return None
+        if row['quarantined']:
+            state = 'quarantined'
+        elif row['analytics_done'] or row['delivered']:
+            state = 'committed'
+        else:
+            state = 'durably_accepted'
+        return {
+            'batch_id': payload_id,
+            'endpoint_id': row['agent_id'],
+            'status': state,
+            'received_at': row['received_at'],
+        }
 
     def record(self,seq):
         with self._lock:
@@ -176,15 +216,52 @@ class IngestJournal:
             value=self._decode(row[2],row[0]) if row[2] is not None else {}
             return dict(seq=seq,payload_id=row[0],received_at=row[1],analytics_done=bool(row[3]),**value)
 
+    def pending_meta(self, *, limit=4096, before_seq=None):
+        with self._lock:
+            extra=' AND seq<=?' if before_seq is not None else ''
+            params=(before_seq,limit) if before_seq is not None else (limit,)
+            rows = self._db.execute('''SELECT seq,agent_id,priority,COALESCE(length(data),0),accepted,analytics_done,received_at
+                                      FROM receipts WHERE delivered=0 AND quarantined=0'''+extra+' ORDER BY seq LIMIT ?', params).fetchall()
+        return [
+            dict(seq=seq, agent_id=agent_id, priority=priority or 'normal',
+                 size_bytes=max(1, int(size_bytes)), accepted=accepted,
+                 analytics_done=bool(analytics_done), received_at=received_at)
+            for seq, agent_id, priority, size_bytes, accepted, analytics_done, received_at in rows
+        ]
+
+    def fetch_by_seqs(self, seqs):
+        if not seqs:
+            return []
+        placeholders = ','.join('?' for _ in seqs)
+        with self._lock:
+            rows = self._db.execute(
+                f'''SELECT seq,payload_id,received_at,data,analytics_done,priority
+                    FROM receipts WHERE seq IN ({placeholders}) AND delivered=0 AND quarantined=0
+                    ORDER BY seq''',
+                tuple(seqs),
+            ).fetchall()
+        records = []
+        for seq, pid, received, data, analytics_done, priority in rows:
+            try:
+                value = self._decode(data, pid)
+            except Exception as exc:
+                raise CorruptJournalRecordError(seq, pid, exc) from exc
+            records.append(dict(seq=seq, payload_id=pid, received_at=received,
+                                analytics_done=bool(analytics_done), priority=priority or 'normal', **value))
+        return records
+
     def pending(self, *, limit=1024, max_bytes=8 * 1024**2,before_seq=None):
         records, size = [], 0
         with self._lock:
             extra=' AND seq<=?' if before_seq is not None else ''
             params=(before_seq,limit) if before_seq is not None else (limit,)
             rows = self._db.execute('''SELECT seq,payload_id,received_at,data,analytics_done FROM receipts
-                                      WHERE delivered=0'''+extra+' ORDER BY seq LIMIT ?', params)
+                                      WHERE delivered=0 AND quarantined=0'''+extra+' ORDER BY seq LIMIT ?', params).fetchall()
             for seq, pid, received, data, analytics_done in rows:
-                value = self._decode(data, pid)
+                try:
+                    value = self._decode(data, pid)
+                except Exception as exc:
+                    raise CorruptJournalRecordError(seq, pid, exc) from exc
                 cost = len(canonical(value))
                 if size + cost > max_bytes:
                     if not records:
@@ -198,6 +275,9 @@ class IngestJournal:
     def complete(self, sequences):
         return self._submit('complete', tuple(sequences))
 
+    def quarantine(self, sequences, reason='corrupted_record'):
+        return self._submit('quarantine', tuple(sequences), str(reason)[:500])
+
     def mark_analytics(self,sequences):
         return self._submit('analytics',tuple(sequences))
 
@@ -208,7 +288,7 @@ class IngestJournal:
     def stats(self,before_seq=None):
         with self._lock:
             count, oldest, size,received = self._db.execute('''SELECT count(*),min(accepted),
-                COALESCE(sum(length(data)),0),min(received_at) FROM receipts WHERE delivered=0'''+
+                COALESCE(sum(length(data)),0),min(received_at) FROM receipts WHERE delivered=0 AND quarantined=0'''+
                 (' AND seq<=?' if before_seq is not None else ''),
                 (before_seq,) if before_seq is not None else ()).fetchone()
         return dict(pending=count, oldest_age=0 if oldest is None else time.time()-oldest,
@@ -240,7 +320,8 @@ class IngestJournal:
                      accepted_at.isoformat(timespec='milliseconds'),accepted_at.timestamp(),1,1))
             return
         if item.operation == 'append':
-            envelope, payload, projection, stored_payload = item.args
+            envelope, payload, projection, stored_payload = item.args[:4]
+            priority = item.args[4] if len(item.args) > 4 else 'normal'
             pid = str(payload['payload_id'])
             existing = self.lookup(pid)
             if existing:
@@ -256,24 +337,28 @@ class IngestJournal:
             if (self.disk_bytes() + self._group_reserved + 4 * len(data) + 65536 > self.max_bytes
                     or shutil.disk_usage(self.directory).free < self.reserve_bytes + 4 * len(data)):
                 raise RuntimeError('journal disk reserve or capacity exhausted; retry')
-            self._group_reserved += 4 * len(data) + 65536
             received = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
             cipher = envelope.get('ciphertext')
             cur = self._db.execute('''INSERT INTO receipts
-                (payload_id,agent_id,envelope_hash,payload_hash,cipher_hash,received_at,accepted,data)
-                VALUES (?,?,?,?,?,?,?,?)''',
+                (payload_id,agent_id,envelope_hash,payload_hash,cipher_hash,received_at,accepted,data,priority)
+                VALUES (?,?,?,?,?,?,?,?,?)''',
                 (pid, str(payload['agent_id']), digest(envelope), digest(payload),
                  hashlib.sha256(cipher.encode()).hexdigest() if cipher is not None else None,
-                 received, time.time(), data))
+                 received, time.time(), data, str(priority or 'normal')))
+            self._group_reserved += 4 * len(data) + 65536
             return cur.lastrowid
         if item.operation == 'complete':
             self._db.executemany('UPDATE receipts SET delivered=1,data=NULL WHERE seq=?',
                                  [(s,) for s in item.args[0]])
+        elif item.operation == 'quarantine':
+            seqs, reason = item.args
+            self._db.executemany('UPDATE receipts SET quarantined=1,delivered=1,data=NULL,error_reason=? WHERE seq=?',
+                                 [(reason, s) for s in seqs])
         elif item.operation == 'analytics':
             self._db.executemany('UPDATE receipts SET analytics_done=1 WHERE seq=?',
                                 [(s,) for s in item.args[0]])
         elif item.operation == 'compact':
-            self._db.execute('DELETE FROM receipts WHERE delivered=1 AND accepted<? AND received_at<?', item.args)
+            self._db.execute('DELETE FROM receipts WHERE delivered=1 AND quarantined=0 AND accepted<? AND received_at<?', item.args)
         else:
             raise ValueError('unsupported journal operation')
 
@@ -298,8 +383,21 @@ class IngestJournal:
                 try:
                     self._group_reserved = 0
                     self._db.execute('BEGIN IMMEDIATE')
-                    for item in batch:
-                        item.result = self._apply(item)
+                    # Isolate each submission with a SAVEPOINT so one poison/duplicate
+                    # submission never aborts healthy records in the same commit group.
+                    for idx, item in enumerate(batch):
+                        sp = f'sp_item_{idx}'
+                        self._db.execute(f'SAVEPOINT {sp}')
+                        try:
+                            item.result = self._apply(item)
+                            self._db.execute(f'RELEASE SAVEPOINT {sp}')
+                        except Exception as item_exc:
+                            try:
+                                self._db.execute(f'ROLLBACK TO SAVEPOINT {sp}')
+                                self._db.execute(f'RELEASE SAVEPOINT {sp}')
+                            except Exception:
+                                pass
+                            item.error = item_exc
                     self._db.commit()  # FULL synchronous WAL commit is the ACK boundary.
                     row=self._db.execute("SELECT seq FROM sqlite_sequence WHERE name='receipts'").fetchone()
                     self.revision=max(self.revision,int(row[0]) if row else 0)
@@ -314,7 +412,8 @@ class IngestJournal:
                     except Exception:
                         pass
                     for item in batch:
-                        item.error = exc
+                        if item.error is None:
+                            item.error = exc
             for item in batch:
                 item.done.set()
             batch.clear()

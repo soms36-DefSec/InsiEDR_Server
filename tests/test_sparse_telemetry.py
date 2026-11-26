@@ -163,7 +163,8 @@ def test_postgres_bulk_feature_lookup_returns_page_vectors(pg, monkeypatch):
     assert vectors == {"feature-a": {"count": 0.0}, "feature-b": {"active": 0.0}}
 
 
-def test_latest_state_endpoint_reports_freshness_and_keeps_dashboard_access(client_for):
+def test_latest_state_endpoint_reports_freshness_and_keeps_dashboard_access(client_for, monkeypatch):
+    monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "sparse-test-op-key")
     storage = MagicMock()
     storage.get_latest_collector_states.return_value = [
         {"collector": "old", "collector_collected_at": (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()},
@@ -172,7 +173,7 @@ def test_latest_state_endpoint_reports_freshness_and_keeps_dashboard_access(clie
     ]
     client = client_for(storage)
     for url in ("/api/collector-states/agent-a", "/api/v1/collector-states/agent-a"):
-        response = client.get(url)
+        response = client.get(url, headers={"Authorization": "Bearer sparse-test-op-key"})
         assert response.status_code == 200
         states = {s["collector"]: s for s in response.json()["states"]}
         assert states["old"]["stale"] is True

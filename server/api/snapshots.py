@@ -35,7 +35,7 @@ def snapshot_key(storage, actor, name, filters=None):
 
 
 @contextmanager
-def workload_slot(group):
+def workload_slot(group, *, fail_open: bool = False):
     """One active job per workload across workers, with a renewable Redis lease."""
     slot = _slots[group]
     acquired = slot.acquire(blocking=False)
@@ -49,7 +49,7 @@ def workload_slot(group):
         if api_cache.l2 is not None:
             client = api_cache.l2._client
             if client is None:
-                yield False
+                yield fail_open
                 return
             try:
                 lease_timeout = 30 if group in ('fleet', 'logs') else 120
@@ -62,7 +62,11 @@ def workload_slot(group):
                 got_lease = False
             if not got_lease:
                 lease = None
-                yield False
+                if fail_open:
+                    logger.warning('Redis unavailable for %s lease; proceeding with single-worker local lock', group)
+                    yield True
+                else:
+                    yield False
                 return
 
             def renew():

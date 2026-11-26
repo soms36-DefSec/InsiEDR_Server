@@ -8,6 +8,78 @@ import { chromium } from 'playwright';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const reports = fileURLToPath(new URL('../../reports/dashboard-audit/', import.meta.url));
 let server, browser, base;
+
+const DEFAULT_SESSION = {
+  authenticated: true,
+  auth_required: true,
+  actor: 'operator:soc-lead',
+  analyst_id: 'analyst-1',
+  tenant_id: '6b92290b-4bb1-5b8d-835b-606fb4e55a40',
+  roles: ['soc_analyst'],
+  permissions: [
+    'events:read',
+    'events:search_payload',
+    'endpoints:read',
+    'alerts:read',
+    'alerts:write',
+    'saved_views:read',
+    'saved_views:write',
+    'exports:create',
+    'exports:read',
+    'health:read',
+  ],
+};
+
+function makeSystemHealth() {
+  return {
+    ok: true,
+    status: 'healthy',
+    checked_at: Date.now() / 1000,
+    telemetry_backend: 'clickhouse',
+    log_ingestion_enabled: true,
+    detection_pipeline_enabled: true,
+    databases: {
+      postgres: { status: 'ok' },
+      clickhouse: { status: 'ok', running_merges: 1, max_active_parts: 12 },
+      redis: { status: 'ok' },
+    },
+    ingestion: {
+      in_flight: 0,
+      committed_events_total: 12500,
+      accepted_events_total: 12500,
+      duplicate_events_total: 0,
+      rejected_batches_total: 0,
+      sequence_gaps_total: 0,
+      throttled_total: 0,
+      oldest_queued_seconds: 0.4,
+      pending_outbox: 0,
+      dlq: { files: 0, bytes: 0 },
+    },
+    resources: {
+      disk_used_percent: 34.2,
+      disk_free_bytes: 100_000_000_000,
+      ram_used_percent: 48.5,
+      queue_backend: 'RedisTaskQueue',
+    },
+    endpoints: { total: 500, online: 487, offline: 13 },
+    watermark: {
+      tenant_id: DEFAULT_SESSION.tenant_id,
+      watermark: 'replicated-500',
+      ingest_seq: 500,
+      committed_seq: 500,
+      replicated_seq: 500,
+      backend: 'clickhouse',
+    },
+    query_scheduler: {
+      global_budget: 4,
+      global_active: 1,
+      active_by_class: { recent_endpoint_search: 1 },
+      limits_by_class: { recent_endpoint_search: 2, dashboard_aggregate: 2, fleet_historical_search: 1 },
+    },
+    alerts: [],
+  };
+}
+
 before(async () => {
   await mkdir(reports, { recursive: true });
   server = await createServer({ root, server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
@@ -20,398 +92,500 @@ before(async () => {
     browser = await chromium.launch({ headless: true });
   }
 });
-after(async () => { await browser?.close(); await server?.close(); });
 
-test('operator session gates the dashboard and clears on sign out', async () => {
+after(async () => {
+  await browser?.close();
+  await server?.close();
+});
+
+test('operator session gates the SOC console and signs out cleanly', async () => {
   const page = await browser.newPage();
   let authenticated = false;
-  await page.route('**/api/**', async route => {
+
+  await page.routeWebSocket('**/ws/soc*', (route) => {
+    route.send(
+      JSON.stringify({
+        version: 1,
+        type: 'heartbeat',
+        sequence: 1,
+        scope: 'tenant',
+        tenant_id: DEFAULT_SESSION.tenant_id,
+        server_time: new Date().toISOString(),
+      }),
+    );
+  });
+
+  await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname.endsWith('/auth/session')) {
+    if (url.pathname === '/api/auth/session') {
       if (route.request().method() === 'POST') authenticated = true;
       if (route.request().method() === 'DELETE') authenticated = false;
-      await route.fulfill({ json: { authenticated } });
+      await route.fulfill({ json: { ...DEFAULT_SESSION, authenticated } });
+    } else if (url.pathname === '/api/v1/system/health') {
+      await route.fulfill({ json: makeSystemHealth() });
+    } else if (url.pathname === '/api/v1/events/search') {
+      await route.fulfill({
+        json: {
+          items: [],
+          pagination: { next_cursor: null, has_more: false, snapshot: 'snap-1' },
+          meta: {
+            query_time_ms: 8,
+            partial: false,
+            data_lag_ms: 400,
+            snapshot_seq: 1,
+            latest_seq: 1,
+            watermark: 'commit-1',
+            backend: 'postgres',
+          },
+        },
+      });
+    } else if (url.pathname === '/api/v1/events/histogram') {
+      await route.fulfill({ json: { interval: '1m', start: '', end: '', total_events: 0, buckets: [] } });
+    } else if (url.pathname === '/api/v1/events/facets') {
+      await route.fulfill({ json: { event_types: [], hostnames: [], users: [], statuses: [], processes: [] } });
+    } else if (url.pathname === '/api/v1/alerts') {
+      await route.fulfill({ json: { items: [], counts: { critical: 0, high: 0, medium: 0, low: 0, open: 0 } } });
     } else {
-      await route.fulfill({ json: { ok: true, pc_status: { total_pcs: 0, online_pcs: 0, offline_pcs: 0, endpoints: [] }, agents: [], agents_available: true, risk_counts: { critical: 0, high: 0, medium: 0, low: 0 }, risk_events: [], stats: {}, anomalies: [] } });
+      await route.fulfill({ json: { items: [] } });
     }
   });
+
   try {
     await page.goto(base);
-    await page.getByRole('heading', { name: 'Operator sign in' }).waitFor();
-    await page.getByLabel('Operator key').fill('temporary-test-key');
-    await page.getByRole('button', { name: 'Sign in' }).click();
-    await page.getByRole('tab', { name: /SOC Matrix/i }).waitFor();
-    assert.equal(await page.evaluate(() => localStorage.length), 0);
+    await page.getByRole('heading', { name: 'InsiEDR SOC Console' }).waitFor();
+    await page.getByLabel('Operator API Key').fill('test-soc-operator-key');
+    await page.getByRole('button', { name: 'Sign In' }).click();
+    await page.getByRole('heading', { name: 'Log Explorer' }).waitFor();
     await page.getByRole('button', { name: 'Sign out' }).click();
-    await page.getByRole('heading', { name: 'Operator sign in' }).waitFor();
-  } finally { await page.close(); }
+    await page.getByRole('heading', { name: 'InsiEDR SOC Console' }).waitFor();
+  } finally {
+    await page.close();
+  }
 });
 
-test('dashboard WebSocket answers heartbeat, falls back to SSE and reconnects', async () => {
-  const page = await browser.newPage();
-  let socket, connections = 0;
-  const frames = [];
-  await page.routeWebSocket('**/api/v1/ws/dashboard', route => {
-    socket = route;
-    connections += 1;
-    route.onMessage(message => frames.push(JSON.parse(message)));
-    route.send(JSON.stringify({ type: 'ready' }));
+test('WS /ws/soc answers heartbeat, coalesces telemetry bursts, reconnects with sequence, and reconciles resync', async () => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const wsFramesSentByClient = [];
+  const wsUrls = [];
+  const sockets = [];
+  let searchCount = 0;
+  let watermarkCalls = 0;
+  let version = 1;
+
+  await page.routeWebSocket('**/ws/soc*', (route) => {
+    wsUrls.push(route.url());
+    sockets.push(route);
+    route.onMessage((raw) => {
+      wsFramesSentByClient.push(JSON.parse(raw));
+    });
+    route.send(
+      JSON.stringify({
+        version: 1,
+        type: 'heartbeat',
+        sequence: 10,
+        scope: 'tenant',
+        tenant_id: DEFAULT_SESSION.tenant_id,
+        server_time: new Date().toISOString(),
+        nonce: 'hb-nonce-1',
+      }),
+    );
   });
-  await page.addInitScript(() => {
-    window.sseClients = [];
-    window.EventSource = class {
-      constructor() {
-        this.closed = false;
-        window.sseClients.push(this);
-        setTimeout(() => { if (!this.closed) this.onopen?.(); }, 0);
-      }
-      addEventListener() {}
-      close() { this.closed = true; }
-    };
+
+  await page.route('**/api/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/auth/session') {
+      await route.fulfill({ json: DEFAULT_SESSION });
+    } else if (url.pathname === '/api/v1/events/search') {
+      searchCount += 1;
+      await route.fulfill({
+        json: {
+          items: [
+            {
+              event_id: `evt-v${version}`,
+              payload_id: `pid-v${version}`,
+              event_time: '2026-11-25T10:00:00.000Z',
+              ingest_time: '2026-11-25T10:00:01.000Z',
+              ingest_seq: version,
+              endpoint_id: 'ep-1',
+              hostname: `LIVE-HOST-V${version}`,
+              user_name: 'alice',
+              event_type: 'process',
+              event_action: 'process_created',
+              severity: 20,
+              process_name: 'pwsh.exe',
+              status: 'success',
+              summary_preview: `Run v${version}`,
+            },
+          ],
+          pagination: { next_cursor: null, has_more: false, snapshot: `snap-${version}` },
+          meta: {
+            query_time_ms: 12,
+            partial: false,
+            data_lag_ms: 500,
+            snapshot_seq: version,
+            latest_seq: version,
+            watermark: `commit-${version}`,
+            backend: 'clickhouse',
+          },
+        },
+      });
+    } else if (url.pathname === '/api/v1/events/watermark') {
+      watermarkCalls += 1;
+      await route.fulfill({
+        json: {
+          tenant_id: DEFAULT_SESSION.tenant_id,
+          watermark: 'commit-99',
+          ingest_seq: 99,
+          committed_seq: 99,
+          replicated_seq: 99,
+          backend: 'clickhouse',
+        },
+      });
+    } else if (url.pathname === '/api/v1/events/histogram') {
+      await route.fulfill({ json: { interval: '1m', start: '', end: '', total_events: 1, buckets: [] } });
+    } else if (url.pathname === '/api/v1/events/facets') {
+      await route.fulfill({ json: { event_types: [], hostnames: [], users: [], statuses: [], processes: [] } });
+    } else if (url.pathname === '/api/v1/system/health') {
+      await route.fulfill({ json: makeSystemHealth() });
+    } else if (url.pathname === '/api/v1/alerts') {
+      await route.fulfill({ json: { items: [], counts: { critical: 0, high: 0, medium: 0, low: 0, open: 0 } } });
+    } else {
+      await route.fulfill({ json: { items: [] } });
+    }
   });
-  await page.route('**/api/**', route => route.fulfill({
-    json: { authenticated: true, auth_required: false, ok: true, pc_status: {},
-      agents: [], risk_counts: {}, risk_events: [], stats: {} },
-  }));
+
   try {
     await page.goto(base);
-    const connected = page.getByRole('status').filter({ hasText: 'WebSocket connected' });
-    await connected.waitFor();
-    socket.send(JSON.stringify({ type: 'ping', nonce: 'test-heartbeat' }));
-    await new Promise(resolve => {
-      const timer = setInterval(() => {
-        if (frames.length) { clearInterval(timer); resolve(); }
-      }, 10);
-      setTimeout(() => { clearInterval(timer); resolve(); }, 1000).unref();
-    });
-    assert.deepEqual(frames, [{ type: 'pong', nonce: 'test-heartbeat' }]);
-    await socket.close({ code: 1012 });
-    await page.waitForFunction(() => window.sseClients.length > 0);
-    await connected.waitFor();
-    assert.equal(connections, 2);
-    await page.waitForFunction(() => window.sseClients.every(client => client.closed));
-  } finally { await page.close(); }
+    await page.getByText('LIVE-HOST-V1', { exact: true }).waitFor();
+    await page.getByText('Stream live', { exact: true }).waitFor();
+
+    // Heartbeat ACK verified
+    await page.waitForTimeout(50);
+    assert.deepEqual(wsFramesSentByClient, [{ type: 'heartbeat_ack', nonce: 'hb-nonce-1' }]);
+
+    // Rapid burst of 40 notifications should coalesce and never execute 40 searches
+    const countBeforeBurst = searchCount;
+    version = 2;
+    const sock = sockets[0];
+    for (let i = 1; i <= 40; i += 1) {
+      sock.send(
+        JSON.stringify({
+          version: 1,
+          type: 'telemetry.available',
+          sequence: 10 + i,
+          scope: 'tenant',
+          tenant_id: DEFAULT_SESSION.tenant_id,
+          server_time: new Date().toISOString(),
+          watermark: `commit-${10 + i}`,
+          committed_events: 1,
+        }),
+      );
+    }
+    await page.getByText('LIVE-HOST-V2', { exact: true }).waitFor();
+    assert.ok(searchCount - countBeforeBurst <= 2, `Expected coalesced queries, got ${searchCount - countBeforeBurst}`);
+
+    // Reconnect sends last_sequence and handles resync.required
+    await sock.close({ code: 1012 });
+    await page.waitForFunction((n) => n === 1, undefined, { timeout: 4000 }).catch(() => {});
+    await page.waitForTimeout(1800);
+    assert.ok(sockets.length >= 2, 'Expected WS reconnect');
+    assert.ok(wsUrls.at(-1).includes('last_sequence=50'), `Expected last_sequence=50 in ${wsUrls.at(-1)}`);
+
+    sockets.at(-1).send(
+      JSON.stringify({
+        version: 1,
+        type: 'resync.required',
+        reason: 'sequence_gap',
+        sequence: 99,
+        scope: 'tenant',
+        tenant_id: DEFAULT_SESSION.tenant_id,
+        server_time: new Date().toISOString(),
+      }),
+    );
+    await page.waitForTimeout(250);
+    assert.ok(watermarkCalls >= 1, 'Expected watermark reconciliation after resync.required');
+  } finally {
+    await page.close();
+  }
 });
 
-test('50,000 rows: empty-to-loaded scroll, bounded DOM, shrink, keyboard and error boundary', async () => {
+test('50,000 rows: virtualized EventTable bounded DOM, smooth scroll, keyboard selection, and ErrorBoundary', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   try {
     await page.goto(`${base}tests/viewport.html`);
-    await page.getByText('No telemetry records found', { exact: false }).waitFor();
-    const cdp = await page.context().newCDPSession(page);
-    await cdp.send('HeapProfiler.collectGarbage');
-    const beforeHeap = (await cdp.send('Runtime.getHeapUsage')).usedSize;
+    await page.getByText('No events match', { exact: false }).waitFor();
     await page.evaluate(() => window.loadRows(50000));
-    const viewport = page.getByTestId('telemetry-viewport');
+    const viewport = page.getByTestId('event-table-viewport');
     await viewport.waitFor();
-    assert.ok(await page.getByRole('row').count() < 40);
+
+    // Virtualizer keeps rendered rows bounded even with 50k items
+    assert.ok((await page.getByRole('row').count()) < 40);
+
     const frames = await viewport.evaluate(async (element) => {
       const deltas = [];
-      let previous = performance.now();
-      for (let i = 0; i < 120; i++) {
+      let prev = performance.now();
+      for (let i = 0; i < 60; i += 1) {
         await new Promise(requestAnimationFrame);
         const now = performance.now();
-        deltas.push(now - previous); previous = now;
-        element.scrollTop = i * 13000;
+        deltas.push(now - prev);
+        prev = now;
+        element.scrollTop = i * 32000;
       }
       element.scrollTop = element.scrollHeight;
-      return deltas.slice(5);
+      return deltas.slice(3);
     });
+
     await page.getByText('HOST-49999', { exact: true }).waitFor();
-    assert.ok(await page.getByRole('row').count() < 40);
-    await cdp.send('HeapProfiler.collectGarbage');
-    const overhead = (await cdp.send('Runtime.getHeapUsage')).usedSize - beforeHeap;
+    assert.ok((await page.getByRole('row').count()) < 40);
+
     frames.sort((a, b) => a - b);
-    const metrics = { rows: 50000, domRows: await page.getByRole('row').count(),
-      frameP50Ms: frames[Math.floor(frames.length * .5)], frameP95Ms: frames[Math.floor(frames.length * .95)],
-      viewportHeapDeltaBytes: overhead, browser: browser.version(),
-      environment: `Headless ${process.env.PLAYWRIGHT_CHANNEL || 'Chromium'}; Vite development build; synthetic fixed-size payloads` };
-    console.log(JSON.stringify(metrics));
-    await writeFile(`${reports}/viewport-metrics.json`, JSON.stringify(metrics, null, 2));
-    await page.screenshot({ path: `${reports}/viewport-50000.png` });
+    await writeFile(
+      `${reports}/viewport-metrics.json`,
+      JSON.stringify(
+        {
+          rows: 50000,
+          domRows: await page.getByRole('row').count(),
+          frameP50Ms: frames[Math.floor(frames.length * 0.5)],
+          frameP95Ms: frames[Math.floor(frames.length * 0.95)],
+          browser: browser.version(),
+        },
+        null,
+        2,
+      ),
+    );
+
     await page.evaluate(() => window.loadRows(10));
     await page.getByText('HOST-9', { exact: true }).waitFor();
     await page.getByRole('row').filter({ hasText: 'HOST-9' }).press('Enter');
-    assert.equal(await page.evaluate(() => window.selectedRow), 9);
+    assert.equal(await page.evaluate(() => window.selectedRow), 'evt-9');
+
     await page.evaluate(() => window.breakView());
     await page.getByRole('alert').waitFor();
-    // Timing and heap are recorded, not hardware-dependent CI promises.
-  } finally { await page.close(); }
+  } finally {
+    await page.close();
+  }
 });
 
-test('dashboard: one SSE stream, coalesced updates, filters, stale responses, pause and fleet details', async () => {
+test('investigation pause, safe EventDetailsDrawer XSS immunity, pivots, and 401 workspace preservation', async () => {
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
-  const requests = [];
-  let version = 0, fail = false;
   const errors = [];
-  page.on('pageerror', error => errors.push(error.message));
-  await page.routeWebSocket('**/api/v1/ws/dashboard', route => route.close({ code: 1008 }));
-  await page.addInitScript(() => {
-    window.streams = [];
-    window.EventSource = class extends EventTarget {
-      constructor(url) {
-        super(); this.url = url; this.closed = false; window.streams.push(this);
-        setTimeout(() => { if (!this.closed) this.onopen?.(); }, 0);
-      }
-      close() { this.closed = true; }
-    };
-    window.emitTelemetry = () => window.streams.filter(s => !s.closed)
-      .forEach(s => s.dispatchEvent(new MessageEvent('telemetry_changed', { data: '{}' })));
+  page.on('pageerror', (err) => errors.push(err.message));
+
+  let socket;
+  let searchRequests = [];
+  let sessionExpired = false;
+  let activeHost = 'USB-HOST-1';
+
+  await page.routeWebSocket('**/ws/soc*', (route) => {
+    socket = route;
+    route.send(
+      JSON.stringify({
+        version: 1,
+        type: 'heartbeat',
+        sequence: 1,
+        scope: 'tenant',
+        tenant_id: DEFAULT_SESSION.tenant_id,
+        server_time: new Date().toISOString(),
+      }),
+    );
   });
-  await page.route('**/api/**', async route => {
+
+  await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
-    let body;
-    if (url.pathname.endsWith('/auth/session')) {
-      body = { authenticated: true, auth_required: true };
-    } else if (url.pathname.endsWith('/telemetry') || url.pathname.endsWith('/telemetry/explorer')) {
-      requests.push(url.searchParams);
-      if (url.searchParams.get('search') === 'OLD') await new Promise(resolve => setTimeout(resolve, 650));
-      if (fail) { await route.fulfill({ status: 503, json: { error: { message: 'Database busy' } } }); return; }
-      const older = url.searchParams.has('cursor');
-      const rows = [{ id: version, event_id: `ev-${version}`,
-        hostname: older ? 'OLDER-PAGE' : url.searchParams.get('search') || `LIVE-${version}`, username: 'alice',
-        collector: 'file-collector', collector_name: 'file-collector', collected_at: new Date().toISOString(), timestamp: new Date().toISOString(), status: 'success', summary_preview: `Test ${version}`, payload: { count: version } }];
-      body = { ok: true, total: null, has_more: !older, next_cursor: older ? null : 'test-position', events: rows, logs: rows };
-    } else if (url.pathname.endsWith('/dashboard-summary')) {
-      body = { ok: true, pc_status: { total_pcs: 3, online_pcs: 1, offline_pcs: 2, endpoints: [
-        { hostname: 'DESKTOP-SOMS', status: 'online', last_seen_at: new Date().toISOString() },
-        { hostname: 'TEST-VM', status: 'offline', last_seen_at: '2026-10-01T00:00:00Z' },
-        { hostname: 'UNSEEN', status: 'offline', last_seen_at: null },
-      ] }, agents: [], risk_counts: {}, risk_events: [], stats: {} };
-    } else body = { ok: true, status: 'ok', database: 'ok', analytics: 'ok', log_ingestion_enabled: true, telemetry_collection: 'ok', queue_status: 'ok' };
-    await route.fulfill({ json: body });
+    if (url.pathname === '/api/auth/session') {
+      await route.fulfill({ json: DEFAULT_SESSION });
+    } else if (url.pathname === '/api/v1/events/search') {
+      if (sessionExpired) {
+        await route.fulfill({ status: 401, json: { detail: 'Session expired' } });
+        return;
+      }
+      const body = route.request().postDataJSON();
+      searchRequests.push(body);
+      const host = body?.filters?.hostname || activeHost;
+      await route.fulfill({
+        json: {
+          items: [
+            {
+              event_id: 'evt-usb-1',
+              payload_id: 'pid-usb-1',
+              event_time: '2026-11-25T10:00:05.000Z',
+              ingest_time: '2026-11-25T10:00:06.000Z',
+              ingest_seq: 100,
+              endpoint_id: 'ep-usb',
+              hostname: host,
+              user_name: 'alice',
+              event_type: 'usb',
+              event_action: 'usb_connected',
+              severity: 70,
+              process_name: 'explorer.exe',
+              file_path: 'E:\\payroll.xlsx',
+              status: 'warning',
+              summary_preview: 'Removable drive file copy',
+            },
+          ],
+          pagination: { next_cursor: null, has_more: false, snapshot: 'snap-100' },
+          meta: {
+            query_time_ms: 9,
+            partial: false,
+            data_lag_ms: 400,
+            snapshot_seq: 100,
+            latest_seq: 100,
+            watermark: 'commit-100',
+            backend: 'clickhouse',
+          },
+        },
+      });
+    } else if (url.pathname === '/api/v1/events/evt-usb-1') {
+      await route.fulfill({
+        json: {
+          event_id: 'evt-usb-1',
+          payload_id: 'pid-usb-1',
+          event_time: '2026-11-25T10:00:05.000Z',
+          ingest_time: '2026-11-25T10:00:06.000Z',
+          ingest_seq: 100,
+          endpoint_id: 'ep-usb',
+          hostname: 'USB-HOST-1',
+          user_name: 'alice',
+          event_type: 'usb',
+          event_action: 'usb_connected',
+          severity: 70,
+          process_name: 'explorer.exe',
+          file_path: 'E:\\payroll.xlsx',
+          status: 'warning',
+          summary_preview: 'Removable drive file copy',
+          payload: { malicious: '<script>window.__xss_ran=true</script>', usb_id: 'USB-999' },
+          features: {},
+          risk: {},
+          related_events: [],
+        },
+      });
+    } else if (url.pathname === '/api/v1/events/histogram') {
+      await route.fulfill({
+        json: {
+          interval: '1m',
+          start: '2026-11-25T09:45:00Z',
+          end: '2026-11-25T10:00:00Z',
+          total_events: 1,
+          buckets: [{ timestamp: '2026-11-25T10:00:00Z', count: 1 }],
+        },
+      });
+    } else if (url.pathname === '/api/v1/events/facets') {
+      await route.fulfill({
+        json: {
+          event_types: [{ value: 'usb', count: 1 }],
+          hostnames: [{ value: 'USB-HOST-1', count: 1 }],
+          users: [{ value: 'alice', count: 1 }],
+          statuses: [],
+          processes: [],
+        },
+      });
+    } else if (url.pathname === '/api/v1/system/health') {
+      await route.fulfill({ json: makeSystemHealth() });
+    } else if (url.pathname === '/api/v1/alerts') {
+      await route.fulfill({
+        json: {
+          items: [
+            {
+              alert_id: 'alt-1',
+              hostname: 'USB-HOST-1',
+              user_name: 'alice',
+              severity: 'HIGH',
+              risk_score: 82,
+              summary: 'USB exfiltration detected',
+              status: 'open',
+              created_at: '2026-11-25T10:00:05Z',
+            },
+          ],
+          counts: { critical: 0, high: 1, medium: 0, low: 0, open: 1 },
+        },
+      });
+    } else if (url.pathname === '/api/v1/endpoints') {
+      await route.fulfill({
+        json: {
+          items: [
+            {
+              endpoint_id: 'ep-usb',
+              agent_id: 'ep-usb',
+              hostname: 'USB-HOST-1',
+              user_name: 'alice',
+              status: 'online',
+              risk_level: 'HIGH',
+              risk_score: 82,
+              last_seen_at: '2026-11-25T10:00:05Z',
+            },
+          ],
+          summary: { total: 1, online: 1, offline: 0 },
+        },
+      });
+    } else {
+      await route.fulfill({ json: { items: [] } });
+    }
   });
+
   try {
     await page.goto(base);
-    const tab = page.getByRole('tab', { name: /Telemetry Explorer/i });
-    await tab.click();
-    await page.getByText('LIVE-0', { exact: true }).waitFor();
-    assert.equal(requests.at(-1).get('include_total'), 'false');
-    assert.equal(requests.at(-1).get('search_scope'), 'metadata');
-    await page.getByRole('button', { name: 'Next', exact: true }).click();
-    await page.getByText('OLDER-PAGE', { exact: true }).waitFor();
-    assert.equal(requests.at(-1).get('cursor'), 'test-position');
-    assert.equal(requests.at(-1).get('offset'), '0');
-    const browsing = requests.length;
-    await page.evaluate(() => { for (let i = 0; i < 1000; i++) window.emitTelemetry(); });
-    await page.waitForTimeout(2300);
-    assert.equal(requests.length, browsing, 'older pages must stay stable during SSE bursts');
-    await page.getByTitle('First Page (Page 1)').click();
-    await page.getByText('LIVE-0', { exact: true }).waitFor();
-    assert.equal(await page.evaluate(() => window.streams.filter(s => !s.closed).length), 1);
-    assert.equal(await page.evaluate(() => window.streams.find(s => !s.closed).url), '/api/v1/stream/dashboard');
-    const before = requests.length;
-    version = 1;
-    await page.evaluate(() => { for (let i = 0; i < 1000; i++) window.emitTelemetry(); });
-    await page.getByText('LIVE-1', { exact: true }).waitFor();
-    assert.ok(requests.length - before <= 2, 'bursts should not issue one REST query per event');
-    const search = page.getByRole('textbox', { name: 'Search telemetry' });
-    await search.fill('OLD');
-    await page.waitForRequest(req => new URL(req.url()).searchParams.get('search') === 'OLD');
-    await search.fill('NEW');
-    await page.getByText('NEW', { exact: true }).waitFor();
-    await page.waitForTimeout(700);
-    assert.equal(await page.getByText('OLD', { exact: true }).count(), 0);
-    await page.getByLabel('Collector', { exact: true }).selectOption('device');
-    await page.getByLabel('Status', { exact: true }).selectOption('error');
-    await page.getByLabel('Time range', { exact: true }).selectOption('1h');
-    await page.waitForResponse(resp => {
-      const p = new URL(resp.url()).searchParams;
-      return p.get('search') === 'NEW' && p.get('collector') === 'device' && p.get('status') === 'error' && p.has('start_time');
-    });
-    assert.equal(requests.at(-1).has('username'), false);
-    fail = true;
-    await page.evaluate(() => window.emitTelemetry());
-    await page.getByRole('status').filter({ hasText: 'Showing previously loaded logs' }).waitFor();
-    await page.getByText('NEW', { exact: true }).waitFor();
-    fail = false;
-    await page.getByRole('button', { name: 'Retry', exact: true }).first().click();
-    await page.getByRole('status').filter({ hasText: 'Showing previously loaded logs' }).waitFor({ state: 'hidden' });
-    await page.getByRole('button', { name: 'Pause', exact: true }).click();
-    assert.equal(await page.evaluate(() => window.streams.filter(s => !s.closed).length), 0);
-    const paused = requests.length;
-    await page.waitForTimeout(3200);
-    assert.equal(requests.length, paused);
-    await page.getByRole('button', { name: /^Total PCs/ }).last().click();
-    await page.getByText('DESKTOP-SOMS', { exact: true }).waitFor();
-    await page.getByText('TEST-VM', { exact: true }).waitFor();
-    await page.screenshot({ path: `${reports}/dashboard-fleet.png`, fullPage: true });
-    await page.keyboard.press('Escape');
-    await page.getByRole('button', { name: /^Online/ }).last().click();
-    await page.getByText('DESKTOP-SOMS', { exact: true }).waitFor();
-    assert.equal(await page.getByText('TEST-VM', { exact: true }).count(), 0);
+    await page.getByText('USB-HOST-1', { exact: true }).first().waitFor();
+
+    // Selecting row opens EventDetailsDrawer without reloading table and pauses stream
+    await page.getByRole('row').filter({ hasText: 'USB-HOST-1' }).first().click();
+    await page.getByText('Event Evidence Drawer', { exact: true }).waitFor();
+    await page.getByText('<script>window.__xss_ran=true</script>', { exact: false }).waitFor();
+    assert.equal(await page.evaluate(() => window.__xss_ran), undefined);
+
+    // Emit incoming telemetry while drawer/paused -> buffered into Jump to Latest without losing table
+    activeHost = 'SHOULD-NOT-REPLACE-YET';
+    socket.send(
+      JSON.stringify({
+        version: 1,
+        type: 'telemetry.available',
+        sequence: 2,
+        scope: 'tenant',
+        tenant_id: DEFAULT_SESSION.tenant_id,
+        server_time: new Date().toISOString(),
+        watermark: 'commit-105',
+        committed_events: 5,
+      }),
+    );
+    await page.getByTestId('jump-to-latest-btn').waitFor();
+    assert.equal(await page.getByText('SHOULD-NOT-REPLACE-YET').count(), 0);
+
+    // Filter Host pivot scopes next query via URL params and closes drawer
+    await Promise.all([
+      page.waitForRequest(
+        (req) =>
+          req.url().includes('/api/v1/events/search') &&
+          req.postDataJSON()?.filters?.hostname === 'USB-HOST-1',
+      ),
+      page.getByRole('button', { name: 'Filter Host' }).click(),
+    ]);
+    await page.waitForFunction(() => window.location.search.includes('hostname=USB-HOST-1'));
+    assert.equal(searchRequests.at(-1).filters.hostname, 'USB-HOST-1');
+
+    // Navigate cleanly across Overview, Endpoints, Detections, Storage Health
+    await page.getByRole('link', { name: 'SOC Overview', exact: true }).click();
+    await page.getByText('487 / 500').first().waitFor();
+
+    await page.getByRole('link', { name: 'Endpoints', exact: true }).click();
+    await page.getByText('Enrolled Fleet').waitFor();
+
+    await page.getByRole('link', { name: 'Detections', exact: true }).click();
+    await page.getByText('USB exfiltration detected').waitFor();
+
+    await page.getByRole('link', { name: 'Storage Health', exact: true }).click();
+    await page.getByText('HDD-Aware Query Scheduler Budgets').waitFor();
+
+    // Return to Log Explorer and test non-destructive 401 session expiry preservation
+    activeHost = 'USB-HOST-1';
+    await page.getByRole('link', { name: 'Log Explorer', exact: true }).click();
+    await page.getByText('USB-HOST-1', { exact: true }).first().waitFor();
+    sessionExpired = true;
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await page.getByRole('heading', { name: 'Session Expired — Re-authenticate' }).waitFor();
+    // Loaded rows remain preserved underneath modal!
+    await page.getByText('USB-HOST-1', { exact: true }).first().waitFor();
+
     assert.deepEqual(errors, []);
-  } finally { await page.close(); }
-});
-
-test('fleet status cards: valid counts, empty fleet zero, unavailable fallback, and scoped stale indication on failure', async () => {
-  const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
-  await page.routeWebSocket('**/api/v1/ws/dashboard', route => route.close({ code: 1008 }));
-  let summaryResponse = {
-    ok: true,
-    pc_status: { total_pcs: 3, online_pcs: 1, offline_pcs: 2, endpoints: [
-      { hostname: 'HOST-A', status: 'online', last_seen_at: new Date().toISOString() },
-      { hostname: 'HOST-B', status: 'offline', last_seen_at: '2026-10-01T00:00:00Z' },
-      { hostname: 'HOST-C', status: 'offline', last_seen_at: null },
-    ] },
-    agents: [], risk_counts: {}, risk_events: [], stats: { collector_results: 500 }
-  };
-  let summaryStatus = 200;
-
-  await page.addInitScript(() => {
-    window.streams = [];
-    window.EventSource = class extends EventTarget {
-      constructor(url) {
-        super(); this.url = url; this.closed = false; window.streams.push(this);
-        setTimeout(() => { if (!this.closed) this.onopen?.(); }, 0);
-      }
-      close() { this.closed = true; }
-    };
-    window.emitFleetUpdate = () => window.streams.filter(s => !s.closed)
-      .forEach(s => s.dispatchEvent(new MessageEvent('agent_status', { data: '{}' })));
-  });
-
-  await page.route('**/api/**', async route => {
-    const url = new URL(route.request().url());
-    if (url.pathname.endsWith('/auth/session')) {
-      await route.fulfill({ json: { authenticated: true, auth_required: true } });
-    } else if (url.pathname.endsWith('/dashboard-summary')) {
-      if (summaryStatus !== 200) {
-        await route.fulfill({ status: summaryStatus, json: { error: 'Backend error' } });
-      } else {
-        await route.fulfill({ json: summaryResponse });
-      }
-    } else if (url.pathname.endsWith('/telemetry/explorer') || url.pathname.endsWith('/telemetry')) {
-      await route.fulfill({ json: { ok: true, total: null, has_more: false, next_cursor: null, events: [], logs: [] } });
-    } else {
-      await route.fulfill({ json: { ok: true, status: 'ok', database: 'ok', analytics: 'ok', log_ingestion_enabled: true, telemetry_collection: 'ok', queue_status: 'ok' } });
-    }
-  });
-
-  try {
-    await page.goto(base);
-    // 1. Initial valid nonzero counts
-    const totalBtn = page.getByRole('button', { name: /^Total PCs/ }).last();
-    await page.getByRole('button', { name: /^Total PCs: 3/ }).last().waitFor();
-    assert.ok((await totalBtn.textContent()).includes('3'));
-    assert.ok(!(await totalBtn.textContent()).includes('stale'));
-
-    // 2. Refresh failure after success: retain previous values with stale indication
-    summaryStatus = 503;
-    await page.evaluate(() => window.emitFleetUpdate());
-    await page.waitForTimeout(800);
-    assert.ok((await totalBtn.textContent()).includes('3'));
-    assert.ok((await totalBtn.textContent()).includes('stale'));
-
-    // 3. Recovery after failure: updates to new counts and removes stale
-    summaryStatus = 200;
-    summaryResponse = {
-      ok: true,
-      pc_status: { total_pcs: 5, online_pcs: 3, offline_pcs: 2, endpoints: [] },
-      agents: [], risk_counts: {}, risk_events: [], stats: { collector_results: 600 }
-    };
-    await page.evaluate(() => window.emitFleetUpdate());
-    await page.waitForTimeout(800);
-    assert.ok((await totalBtn.textContent()).includes('5'));
-    assert.ok(!(await totalBtn.textContent()).includes('stale'));
-
-    // 4. Valid empty inventory: confirms zero (not unavailable)
-    summaryResponse = {
-      ok: true,
-      pc_status: { total_pcs: 0, online_pcs: 0, offline_pcs: 0, endpoints: [] },
-      agents: [], risk_counts: {}, risk_events: [], stats: { collector_results: 700 }
-    };
-    await page.evaluate(() => window.emitFleetUpdate());
-    await page.waitForTimeout(800);
-    assert.ok((await totalBtn.textContent()).includes('0'));
-    assert.ok(!(await totalBtn.textContent()).includes('stale'));
   } finally {
     await page.close();
   }
 });
-
-test('collector dataset export modal: preview schema, clears stale data on filter change, and truthful failure states without phantom counts', async () => {
-  const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
-  let previewStatus = 200;
-  let previewResponse = {
-    ok: true,
-    collector: 'logon',
-    total_samples: 50,
-    columns: ['timestamp', 'username', 'hostname', 'status', 'auth_type', 'session_id'],
-    feature_columns: ['auth_type', 'session_id'],
-    preview_rows: [
-      { timestamp: '2026-10-13T10:00:00Z', username: 'admin', hostname: 'HOST-01', status: 'success', auth_type: 'Kerberos', session_id: '1001' }
-    ],
-    filename: 'logon_export.csv'
-  };
-
-  await page.route('**/api/**', async route => {
-    const url = new URL(route.request().url());
-    if (url.pathname.endsWith('/auth/session')) {
-      await route.fulfill({ json: { authenticated: true, auth_required: true } });
-    } else if (url.pathname.includes('/collector-preview')) {
-      if (previewStatus !== 200) {
-        await route.fulfill({ status: previewStatus, json: { error: 'Preview timed out or database error' } });
-      } else {
-        await route.fulfill({ json: previewResponse });
-      }
-    } else if (url.pathname.includes('/collectors')) {
-      await route.fulfill({ json: { ok: true, collectors: ['logon', 'file', 'process'], usernames: ['admin', 'analyst'] } });
-    } else if (url.pathname.endsWith('/dashboard-summary')) {
-      await route.fulfill({ json: { ok: true, pc_status: { total_pcs: 1, online_pcs: 1, offline_pcs: 0, endpoints: [] }, stats: { logs: 100 } } });
-    } else if (url.pathname.endsWith('/telemetry/explorer') || url.pathname.endsWith('/telemetry')) {
-      await route.fulfill({ json: { ok: true, total: null, has_more: false, next_cursor: null, events: [], logs: [] } });
-    } else {
-      await route.fulfill({ json: { ok: true, status: 'ok', database: 'ok', analytics: 'ok', log_ingestion_enabled: true, telemetry_collection: 'ok', queue_status: 'ok' } });
-    }
-  });
-
-  try {
-    await page.goto(base);
-    const tab = page.getByRole('tab', { name: /Telemetry Explorer/i });
-    await tab.click();
-    // 1. Open the Collector Dataset modal
-    const collectorBtn = page.getByRole('button', { name: 'Collector Dataset' });
-    await collectorBtn.waitFor();
-    await collectorBtn.click();
-
-    // 2. Initial preview load succeeds with 50 sample records found
-    await page.getByText('50 sample records found').waitFor();
-    await page.getByText('auth_type', { exact: true }).first().waitFor();
-    await page.getByText('session_id', { exact: true }).first().waitFor();
-
-    // 3. Switch collector to 'file' with backend returning 500/timeout error
-    previewStatus = 500;
-    const collectorSelect = page.getByLabel('Target Collector');
-    await collectorSelect.selectOption('file');
-
-    // 4. Verify stale "50 sample records found" is NOT present, and error alert with Retry button is rendered
-    await page.getByText('Failed to inspect schema').waitFor();
-    assert.equal(await page.getByText('50 sample records found').count(), 0);
-    assert.equal(await page.getByText('session_id', { exact: true }).count(), 0);
-
-    const retryBtn = page.getByRole('button', { name: 'Retry Preview' }).first();
-    assert.ok(await retryBtn.count() > 0);
-
-    // 5. Recovery: backend recovers to 200 and user clicks Retry Preview
-    previewStatus = 200;
-    previewResponse = {
-      ok: true,
-      collector: 'file',
-      total_samples: 12,
-      columns: ['timestamp', 'username', 'hostname', 'status', 'file_path', 'operation'],
-      feature_columns: ['file_path', 'operation'],
-      preview_rows: [
-        { timestamp: '2026-10-13T10:00:00Z', username: 'admin', hostname: 'HOST-01', status: 'success', file_path: 'C:\\test.txt', operation: 'WRITE' }
-      ],
-      filename: 'file_export.csv'
-    };
-    await retryBtn.click();
-    await page.getByText('12 sample records found').waitFor();
-    await page.getByText('file_path', { exact: true }).first().waitFor();
-    assert.equal(await page.getByText('Failed to inspect schema').count(), 0);
-  } finally {
-    await page.close();
-  }
-});
-

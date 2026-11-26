@@ -1,0 +1,133 @@
+import { act, renderHook } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import type { ReactNode } from 'react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { useLiveEvents } from './useLiveEvents';
+import { useWorkspaceStore } from '../../stores/workspace.store';
+import { socWebSocket } from '../../services/websocket.client';
+import type { WSMessage } from '../../types/soc';
+
+vi.mock('../../services/api.client', async () => {
+  const actual = await vi.importActual<typeof import('../../services/api.client')>('../../services/api.client');
+  return {
+    ...actual,
+    fetchEventsWatermark: vi.fn().mockResolvedValue({
+      tenant_id: 't1',
+      watermark: 'commit-150',
+      ingest_seq: 150,
+      committed_seq: 150,
+      replicated_seq: 150,
+      backend: 'postgres',
+    }),
+  };
+});
+
+describe('useLiveEvents state machine', () => {
+  let listener: ((msg: WSMessage) => void) | null = null;
+
+  beforeEach(() => {
+    listener = null;
+    useWorkspaceStore.setState({
+      mode: 'live',
+      selectedEventId: null,
+      pendingEvents: 0,
+      lastWatermark: null,
+      lastCommittedSeq: 0,
+    });
+    vi.spyOn(socWebSocket, 'subscribe').mockImplementation((fn) => {
+      listener = fn;
+      return () => {
+        listener = null;
+      };
+    });
+  });
+
+  function makeWrapper() {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    return function Wrapper({ children }: { children: ReactNode }) {
+      return <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
+    };
+  }
+
+  it('queues pending events while paused without refreshing and clears on jumpToLatest', () => {
+    const onRefresh = vi.fn();
+    const onScrollTop = vi.fn();
+
+    const { result, rerender } = renderHook(
+      ({ isAtTop }: { isAtTop: boolean }) =>
+        useLiveEvents({
+          isAtTop,
+          loadedPagesCount: 1,
+          isHistoricalRange: false,
+          onLiveRefreshNeeded: onRefresh,
+          onScrollToTop: onScrollTop,
+        }),
+      {
+        wrapper: makeWrapper(),
+        initialProps: { isAtTop: true },
+      },
+    );
+
+    // Pause explicitly
+    act(() => {
+      result.current.toggleLivePause();
+    });
+    rerender({ isAtTop: true });
+    expect(useWorkspaceStore.getState().mode).toBe('paused');
+
+    act(() => {
+      listener?.({
+        version: 1,
+        type: 'telemetry.available',
+        sequence: 10,
+        scope: 'tenant',
+        tenant_id: 't1',
+        server_time: '2026-11-25T10:00:00Z',
+        committed_events: 12,
+        watermark: 'commit-12',
+      });
+    });
+
+    expect(onRefresh).not.toHaveBeenCalled();
+    expect(useWorkspaceStore.getState().pendingEvents).toBe(12);
+
+    // Jump to latest restores live mode and refreshes
+    act(() => {
+      result.current.jumpToLatest();
+    });
+    expect(useWorkspaceStore.getState().mode).toBe('live');
+    expect(useWorkspaceStore.getState().pendingEvents).toBe(0);
+    expect(onScrollTop).toHaveBeenCalledTimes(1);
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('queues notifications when scrolled away from top', () => {
+    const onRefresh = vi.fn();
+    renderHook(
+      () =>
+        useLiveEvents({
+          isAtTop: false,
+          loadedPagesCount: 1,
+          isHistoricalRange: false,
+          onLiveRefreshNeeded: onRefresh,
+        }),
+      { wrapper: makeWrapper() },
+    );
+
+    act(() => {
+      listener?.({
+        version: 1,
+        type: 'telemetry.available',
+        sequence: 11,
+        scope: 'tenant',
+        tenant_id: 't1',
+        server_time: '2026-11-25T10:00:01Z',
+        committed_events: 5,
+        watermark: 'commit-17',
+      });
+    });
+
+    expect(onRefresh).not.toHaveBeenCalled();
+    expect(useWorkspaceStore.getState().pendingEvents).toBe(5);
+  });
+});

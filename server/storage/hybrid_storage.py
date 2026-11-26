@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional
 
 from server.storage.base import BaseStorage
 from server.storage.interceptors import interceptor_pipeline
+from server.storage.operational_repo import HeartbeatCoalescer, OperationalRepository
 from server.storage.repositories import FleetRepository, TelemetryRepository, ThreatRepository
 
 logger = logging.getLogger("insiedr.storage.hybrid")
@@ -55,6 +56,8 @@ class HybridStorage(BaseStorage):
         self.fleet = FleetRepository(self.pg, self.ch)
         self.telemetry = TelemetryRepository(self.pg, self.ch, telemetry_read_backend)
         self.threat = ThreatRepository(self.pg, self.ch)
+        self.operational = OperationalRepository(self.pg)
+        self.heartbeat_coalescer: Optional[HeartbeatCoalescer] = None
 
         logger.info("HybridStorage initialized (Postgres: %s, ClickHouse: %s)",
                     "Active", "Active" if (self.ch and getattr(self.ch, "is_connected", lambda: False)()) else "Disabled/Fallback")
@@ -109,6 +112,11 @@ class HybridStorage(BaseStorage):
 
     def close(self) -> None:
         """Close connection pools and stop background batchers."""
+        if self.heartbeat_coalescer is not None:
+            try:
+                self.heartbeat_coalescer.stop()
+            except Exception:
+                pass
         if self.ch and hasattr(self.ch, "close"):
             try:
                 self.ch.close()
@@ -217,6 +225,34 @@ class HybridStorage(BaseStorage):
     def get_agent(self, agent_id: str) -> Dict[str, Any] | None:
         return self.fleet.get_agent(agent_id)
 
+    def register_agent_credential(self, agent_id: str, token_hash: str, **kwargs) -> None:
+        self.fleet.register_agent_credential(agent_id, token_hash, **kwargs)
+
+    def resolve_agent_credential(self, token_hash: str) -> str | None:
+        return self.fleet.resolve_agent_credential(token_hash)
+
+    def start_heartbeat_coalescer(
+        self,
+        *,
+        flush_interval: float = 2.0,
+        max_pending: int = 500,
+    ) -> HeartbeatCoalescer:
+        if self.heartbeat_coalescer is None:
+            if getattr(self.pg, "_is_sqlite", False):
+                self.operational.ensure_sqlite_schema()
+            self.heartbeat_coalescer = HeartbeatCoalescer(
+                self.operational.upsert_endpoints_batch,
+                flush_interval=flush_interval,
+                max_pending=max_pending,
+            )
+            self.heartbeat_coalescer.start()
+        return self.heartbeat_coalescer
+
+    def flush_heartbeats(self) -> int:
+        if self.heartbeat_coalescer is None:
+            return 0
+        return self.heartbeat_coalescer.flush()
+
     def upsert_agent_heartbeat(
         self,
         agent_id: str,
@@ -226,7 +262,22 @@ class HybridStorage(BaseStorage):
         status: str = "active",
         metrics: dict[str, Any] | None = None,
         config_version: str | None = None,
+        tenant_id: str | None = None,
     ) -> None:
+        if self.heartbeat_coalescer is not None:
+            os_ver = None
+            if isinstance(metrics, dict):
+                os_ver = metrics.get("os_version")
+            self.heartbeat_coalescer.submit(
+                endpoint_id=agent_id,
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                hostname=hostname,
+                agent_version=agent_version,
+                os_version=os_ver,
+                status=status,
+            )
+            return
         self.fleet.upsert_agent_heartbeat(
             agent_id=agent_id,
             hostname=hostname,
@@ -258,6 +309,9 @@ class HybridStorage(BaseStorage):
             actor_role=actor_role,
             ip_address=ip_address,
         )
+
+    def create_case_evidence_request(self, **kwargs: Any) -> None:
+        return self.fleet.create_case_evidence_request(**kwargs)
 
     def get_pending_agent_tasks(self, agent_id: str) -> List[Dict[str, Any]]:
         return self.fleet.get_pending_tasks(agent_id)

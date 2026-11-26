@@ -85,6 +85,7 @@ def test_crash_expiry_and_stale_completion_fencing(pg):
         cur.execute("UPDATE clickhouse_outbox SET lease_expires_at = NOW() - INTERVAL '1 second'")
         conn.commit()
     assert repo.renew('old', 120) == 0
+    repo.release('old', 'stale retry', 300)
     assert len(repo.claim('new')) == 1
     assert repo.complete('old', ids) == 0
     repo.release('old', 'late failure', 1)

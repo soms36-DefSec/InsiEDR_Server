@@ -31,7 +31,7 @@ class FakeS3:
             raise OSError("offline")
         for item in Delete["Objects"]:
             self.bodies.pop(item["Key"], None)
-        return {}
+        return {"Deleted": Delete["Objects"]}
 
 
 def make_objects(tmp_path, client, max_bytes=1_000_000):
@@ -112,6 +112,31 @@ def test_verified_migration_and_retryable_object_expiry(archive, tmp_path):
         archive.expire(cutoff)
     assert archive.pg.db.execute("SELECT count(*) FROM telemetry_archive_object_deletions").fetchone() == (3,)
     client.offline = False
+    archive.expire(cutoff)
+    assert not client.bodies
+    assert archive.pg.db.execute("SELECT count(*) FROM telemetry_archive_object_deletions").fetchone() == (0,)
+
+
+def test_expiry_retries_unconfirmed_keys(archive, tmp_path, monkeypatch):
+    client = FakeS3()
+    archive.objects = make_objects(tmp_path, client)
+    source, day = archived_source()
+    archive.archive_day(source, day)
+    first, failed, omitted = sorted(client.bodies)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=10)
+
+    def partial_delete(*, Delete, **_):
+        assert Delete["Quiet"] is False
+        del client.bodies[first]
+        return {"Deleted": [{"Key": first}], "Errors": [{"Key": failed, "Code": "InternalError"}]}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "delete_objects", partial_delete)
+        with pytest.raises(ArchiveUnavailable, match="still pending"):
+            archive.expire(cutoff)
+    pending = archive.pg.db.execute("SELECT object_key FROM telemetry_archive_object_deletions")
+    assert {row[0] for row in pending} == {failed, omitted}
+
     archive.expire(cutoff)
     assert not client.bodies
     assert archive.pg.db.execute("SELECT count(*) FROM telemetry_archive_object_deletions").fetchone() == (0,)

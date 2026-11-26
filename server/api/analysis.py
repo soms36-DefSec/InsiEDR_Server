@@ -6,9 +6,10 @@ import anyio
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
 
-from server.api.cache import api_cache
-from server.api.deps import get_storage, require_operator
+from server.api.deps import OperatorPrincipal, get_storage, require_operator
+from server.config import config
 from server.risk.presentation import annotate_risk_event
+from server.security.tenant_scope import DEFAULT_TENANT_ID, normalize_tenant_id
 
 logger = logging.getLogger("insiedr.api.analysis")
 
@@ -20,33 +21,6 @@ router = APIRouter(
     dependencies=[Depends(require_operator("operator:read"))],
 )
 bp = router  # Backward compatibility alias
-
-
-@router.get("/pc-status")
-@router.get("/v1/pc-status")
-async def get_pc_status(
-    seconds: int = Query(300, ge=1),
-    storage=Depends(get_storage),
-):
-    """Returns PC online/offline status"""
-    cache_key = f"pc_status_{seconds}"
-    cached_val = api_cache.get(cache_key)
-    if cached_val is not None:
-        return cached_val
-
-    if storage is None:
-        return JSONResponse({"ok": False, "error": "storage is not configured"}, status_code=503)
-
-    try:
-        status = await anyio.to_thread.run_sync(
-            lambda: storage.get_pc_status(seconds_since_online=seconds)
-        )
-        resp_data = {"ok": True, **status}
-        api_cache.set(cache_key, resp_data, ttl=3.0)
-        return resp_data
-    except Exception:
-        logger.exception("Failed to read PC status")
-        return JSONResponse({"ok": False, "error": "internal server error"}, status_code=500)
 
 
 @router.get("/user-collectors/{username}")
@@ -187,17 +161,29 @@ async def get_risk_events(
     limit: int = Query(500, ge=1, le=500),
     offset: int = Query(0, ge=0),
     storage=Depends(get_storage),
+    operator: OperatorPrincipal = Depends(require_operator("alerts:read")),
 ):
     """Returns paginated risk events for historical timeline views."""
     if storage is None:
         return JSONResponse({"ok": False, "error": "storage is not configured"}, status_code=503)
 
     try:
-        risk_events = await anyio.to_thread.run_sync(
+        raw_events = await anyio.to_thread.run_sync(
             lambda: storage.list_risk_events(limit=limit, offset=offset)
         )
-        for event in risk_events:
+        risk_events = []
+        for event in raw_events:
+            aid = str(event.get("agent_id") or "")
+            raw_tid = event.get("tenant_id")
+            owner_tid = (
+                normalize_tenant_id(str(raw_tid))
+                if raw_tid
+                else config.agent_tenants.get(aid, DEFAULT_TENANT_ID)
+            )
+            if owner_tid != operator.tenant_id:
+                continue
             _patch_risk_level(event)
+            risk_events.append(event)
         return {"ok": True, "risk_events": risk_events}
     except Exception:
         logger.exception("Failed to read risk events")

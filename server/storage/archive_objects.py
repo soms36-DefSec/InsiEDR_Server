@@ -119,12 +119,13 @@ class S3ArchiveObjects:
     def delete_many(self, keys):
         try:
             response = self.client.delete_objects(
-                Bucket=self.bucket, Delete={"Objects": [{"Key": key} for key in keys], "Quiet": True},
+                Bucket=self.bucket, Delete={"Objects": [{"Key": key} for key in keys], "Quiet": False},
             )
         except Exception as exc:
             raise ArchiveUnavailable("SDS archive deletion deferred") from exc
         errors = {item["Key"] for item in response.get("Errors", [])}
-        return [key for key in keys if key not in errors]
+        confirmed = {item["Key"] for item in response.get("Deleted", [])}
+        return [key for key in keys if key in confirmed and key not in errors]
 
 
 def objects_from_environment():

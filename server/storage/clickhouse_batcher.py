@@ -173,6 +173,14 @@ class ClickHouseBatcher:
             current_count = len(self._buffers[table])
             current_bytes = self._table_bytes.get(table, 0)
 
+            if not self.dlq_enabled and (
+                current_count + len(rows) > self.max_buffer_rows
+                or current_bytes + added_bytes > self.max_buffer_bytes
+            ):
+                # Reject the entire submission so the producer can retry it after a drain.
+                self.total_overflow_dropped += len(rows)
+                raise BufferError('ClickHouse buffer capacity exceeded; DLQ is disabled')
+
             while (current_count + len(rows) > self.max_buffer_rows or current_bytes + added_bytes > self.max_buffer_bytes) and self._buffers[table]:
                 # Evict oldest batch slice to prevent unbounded memory growth during ClickHouse outages
                 evict_count = min(self.batch_size, len(self._buffers[table]))
@@ -213,8 +221,6 @@ class ClickHouseBatcher:
         if spool_overflow:
             with self._lock:
                 self._delivery_error = RuntimeError('Rows overflowed into DLQ or were rejected')
-        if spool_overflow and not self.dlq_enabled:
-            raise BufferError('ClickHouse buffer capacity exceeded; DLQ is disabled')
         if spool_overflow and self.dlq_enabled:
             logger.warning("Buffer capacity reached for table '%s'; durably spilling %d rows to DLQ",
                            table, len(spool_overflow))

@@ -55,10 +55,17 @@ async def serve_dashboard(path: str = ""):
                     headers["Cache-Control"] = "public, max-age=31536000, immutable"
                 return FileResponse(file_path, headers=headers)
 
-            # 2. Subpath under dist/assets/ (e.g. requested via /assets/{filename})
+            # 2. Subpath under dist/assets/ (e.g. requested via /assets/{filename} or /dashboard/subroute/assets/{filename})
             asset_file = DIST_DIR / "assets" / clean_path
             if asset_file.is_file():
                 return FileResponse(asset_file, headers={"Cache-Control": "public, max-age=31536000, immutable"})
+            if is_asset:
+                nested_asset = DIST_DIR / "assets" / Path(clean_path).name
+                if nested_asset.is_file():
+                    return FileResponse(nested_asset, headers={"Cache-Control": "public, max-age=31536000, immutable"})
+                top_asset = DIST_DIR / Path(clean_path).name
+                if top_asset.is_file():
+                    return FileResponse(top_asset, headers={"Cache-Control": "public, max-age=86400"})
 
             # If an asset was explicitly requested but does not exist, return 404 immediately.
             # NEVER fall through to index.html for stylesheets, scripts, or images.

@@ -8,7 +8,7 @@
  */
 
 import React from 'react';
-import type { RiskLevel } from '../../types/telemetry';
+import type { RiskLevel } from '../../types/soc';
 
 export interface BadgeProps {
   level?: RiskLevel | string;

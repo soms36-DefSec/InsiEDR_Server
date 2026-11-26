@@ -105,5 +105,54 @@ def operations_snapshot(storage, app_state):
     except OSError as exc:
         result['disk_metrics_error'] = type(exc).__name__
         alerts.append('disk_metrics_unavailable')
+
+    ch = getattr(storage, 'ch', None)
+    if ch is not None and getattr(ch, 'is_connected', lambda: False)() and hasattr(ch, '_query'):
+        try:
+            parts_res = ch._query(
+                "SELECT table, count() AS active_parts, sum(bytes_on_disk) AS bytes_on_disk "
+                "FROM system.parts WHERE active AND database = currentDatabase() "
+                "GROUP BY table ORDER BY active_parts DESC LIMIT 20"
+            )
+            parts = [
+                {'table': str(r[0]), 'active_parts': int(r[1]), 'bytes_on_disk': int(r[2])}
+                for r in (getattr(parts_res, 'result_rows', None) or [])
+            ]
+            merges_res = ch._query(
+                "SELECT count() AS running_merges, max(elapsed) AS max_elapsed FROM system.merges"
+            )
+            m_row = (getattr(merges_res, 'result_rows', None) or [(0, 0.0)])[0]
+            result['clickhouse'] = {
+                'active_parts_by_table': parts,
+                'max_active_parts': max((p['active_parts'] for p in parts), default=0),
+                'running_merges': int(m_row[0] or 0),
+                'max_merge_elapsed_seconds': round(float(m_row[1] or 0.0), 2),
+            }
+            max_parts_limit = int(os.environ.get('INSIEDR_CH_MAX_ACTIVE_PARTS_ALERT', '300'))
+            if result['clickhouse']['max_active_parts'] > max_parts_limit:
+                alerts.append('clickhouse_parts_high')
+        except Exception as exc:
+            result['clickhouse_metrics_error'] = type(exc).__name__
+
+    if pg is not None and getattr(pg, '_is_sqlite', None) is False:
+        try:
+            with pg.connection() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT relname, n_live_tup, n_dead_tup "
+                    "FROM pg_stat_user_tables ORDER BY n_dead_tup DESC LIMIT 10"
+                )
+                tables = [
+                    {'table': str(r[0]), 'live_tuples': int(r[1] or 0), 'dead_tuples': int(r[2] or 0)}
+                    for r in cur.fetchall()
+                ]
+                cur.execute("SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')::bigint")
+                wal_row = cur.fetchone()
+                result['postgres_health'] = {
+                    'top_dead_tuple_tables': tables,
+                    'wal_lsn_bytes': int(wal_row[0]) if wal_row and wal_row[0] is not None else None,
+                }
+        except Exception as exc:
+            result['postgres_metrics_error'] = type(exc).__name__
+
     result.update(ok=not alerts, alerts=alerts, checked_at=time.time())
     return result
