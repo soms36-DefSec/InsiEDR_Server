@@ -4,6 +4,7 @@ tests/test_detection_pipeline_toggle.py
 Verifies that the entire detection pipeline can be turned OFF while telemetry log
 collection, decryption, storage persistence, and export remain fully functional.
 """
+import secrets
 import pytest
 from unittest.mock import MagicMock
 from fastapi.testclient import TestClient
@@ -86,6 +87,7 @@ def test_process_telemetry_risk_bypassed_when_disabled(clean_config, monkeypatch
 def test_health_check_reports_detection_disabled(clean_config, monkeypatch):
     """Verify that /api/health accurately reports detection pipeline state."""
     monkeypatch.setenv("INSIEDR_ENABLE_DETECTION_PIPELINE", "false")
+    monkeypatch.setenv("INSIEDR_AES_KEY", secrets.token_hex(32))
     config_module.ENABLE_DETECTION_PIPELINE = False
     config_module.ENABLE_LOG_INGESTION = True
 

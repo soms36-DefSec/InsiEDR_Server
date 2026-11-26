@@ -13,6 +13,7 @@ Unit and integration tests for InsiEDR FastAPI ASGI Full-Stack REST + SSE API:
 from __future__ import annotations
 
 import json
+import secrets
 import pytest
 from unittest.mock import MagicMock
 from fastapi.testclient import TestClient
@@ -164,6 +165,7 @@ def mock_storage():
 @pytest.fixture
 def client(mock_storage, monkeypatch):
     monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "fastapi-test-op-key")
+    monkeypatch.setenv("INSIEDR_AES_KEY", secrets.token_hex(32))
     app = create_app(storage=mock_storage, apply_migrations=False)
     api_cache.clear()
     with TestClient(
