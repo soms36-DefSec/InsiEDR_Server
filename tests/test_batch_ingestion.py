@@ -567,7 +567,15 @@ def test_stage6_key_and_token_rotation_across_resend_horizon_and_signed_policy(b
     # 1. AES-GCM Keyring retains historical key_v1 so delayed offline batches decrypt after rotating to key_v2
     old_key = b"A" * 32
     new_key = b"B" * 32
-    plugin = AESGCMPlugin(new_key, previous_keys={"key-v1": old_key})
+    plugin = AESGCMPlugin(
+        new_key,
+        previous_keys={
+            "key-v1": {
+                "key": old_key,
+                "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+            }
+        },
+    )
     nonce = b"N" * 12
     ct = AESGCM(old_key).encrypt(nonce, b'{"delayed":true}', AES_GCM_AAD)
     envelope = {

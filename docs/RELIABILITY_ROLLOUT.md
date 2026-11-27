@@ -190,3 +190,12 @@ schema keeps the existing 90-day collector TTL.
 Source references: [ClickHouse retry deduplication](https://clickhouse.com/docs/guides/developer/deduplicating-inserts-on-retries),
 [ReplacingMergeTree](https://clickhouse.com/docs/engines/table-engines/mergetree-family/replacingmergetree),
 [PostgreSQL partition maintenance](https://www.postgresql.org/docs/16/ddl-partitioning.html).
+
+## AES-256-GCM historical key rotation migration
+
+Before deploying this release on servers configured with `INSIEDR_PREVIOUS_AES_KEYS`, every historical entry must include an explicit, timezone-aware ISO-8601 expiration timestamp (`expires_at` in JSON, or `@<ISO-8601-UTC>` in comma format). Undated entries or naive timestamps without a timezone offset are rejected during startup configuration validation (`ServerConfig.validate_configuration()` / `create_app()`) so process restarts can never slide historical decryption deadlines forward.
+
+Pre-deployment migration steps:
+1. Inspect existing `INSIEDR_PREVIOUS_AES_KEYS` in the target environment/secret store.
+2. Mint a single fixed UTC deadline matching your remaining recovery window (e.g. `date -u -d "+24 hours" +%Y-%m-%dT%H:%M:%SZ`) and attach it to every retained key (`{"<kid>":{"key":"<hex>","expires_at":"<UTC-ISO>"}}` or `<kid>:<hex>@<UTC-ISO>`).
+3. Validate configuration before cutover (`python -c "from server.config import config; config.validate_configuration()"`), then deploy and restart; once the deadline passes, remove the retired key from configuration.

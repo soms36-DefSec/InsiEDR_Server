@@ -4,8 +4,9 @@ import base64
 import binascii
 import hashlib
 import hmac
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from cryptography.hazmat.primitives.asymmetric import x25519
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -90,6 +91,40 @@ def load_aes_key(*, env_value: Optional[str] = None, key_path: Optional[str] = N
 
 def key_fingerprint(key: bytes) -> str:
     return hashlib.sha256(key).hexdigest()[:12]
+
+
+def parse_tz_aware_utc_timestamp(
+    raw: Any,
+    *,
+    field_name: str = "expires_at",
+    migration_hint: str | None = None,
+) -> datetime:
+    """Parse an explicit, timezone-aware ISO-8601 timestamp and normalize to UTC."""
+    hint = f" {migration_hint}" if migration_hint else ""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        raise CryptoConfigError(
+            f"missing required fixed timezone-aware '{field_name}' ISO-8601 timestamp "
+            f"(for example '2026-12-01T00:00:00Z').{hint}"
+        )
+    if isinstance(raw, datetime):
+        dt = raw
+    else:
+        text = str(raw).strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError as exc:
+            raise CryptoConfigError(
+                f"invalid '{field_name}' timestamp {raw!r}; expected timezone-aware ISO-8601 "
+                f"(for example '2026-12-01T00:00:00Z').{hint}"
+            ) from exc
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise CryptoConfigError(
+            f"'{field_name}' timestamp {raw!r} must include an explicit timezone offset "
+            f"(for example 'Z' or '+00:00').{hint}"
+        )
+    return dt.astimezone(timezone.utc)
 
 
 def sign_hmac_sha256(secret: bytes, payload: bytes) -> str:

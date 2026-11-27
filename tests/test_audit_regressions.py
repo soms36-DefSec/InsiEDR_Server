@@ -718,3 +718,147 @@ def test_endpoint_events_preserves_unknown_transfer_outcome_and_metrics():
     assert report["transfers"][0]["operation_outcome"] == "unknown"
     assert report["usb_summary"]["unknown_copies"] == 1
     assert report["usb_summary"]["completed_copies"] == 0
+
+
+def test_previous_aes_keys_validation_rejects_undated_and_naive_timestamps(monkeypatch):
+    import json
+    import os
+    import pytest
+    from server.config import ServerConfig
+    from server.crypto.aesgcm_plugin import AESGCMPlugin, AESGCMPluginError
+    from shared.crypto_utils import CryptoConfigError
+
+    old_hex = os.urandom(32).hex()
+    primary = os.urandom(32)
+
+    bad_configs = [
+        (f"rot-k1:{old_hex}", "undated"),  # undated comma entry
+        (json.dumps({"rot-k1": old_hex}), "undated"),  # undated JSON string entry
+        (json.dumps({"rot-k1": {"key": old_hex}}), "expires_at"),  # JSON dict missing expires_at
+        (f"rot-k1:{old_hex}@2026-12-01T12:00:00", "timezone"),  # naive timestamp lacking timezone
+        ("{invalid-json", "malformed json"),  # malformed JSON
+    ]
+    for raw_val, expected_substr in bad_configs:
+        monkeypatch.setenv("INSIEDR_PREVIOUS_AES_KEYS", raw_val)
+        cfg = ServerConfig()
+        with pytest.raises(CryptoConfigError) as exc_info:
+            cfg.load_previous_aes_keys()
+        assert expected_substr in str(exc_info.value).lower()
+        assert "migration" in str(exc_info.value).lower()
+        with pytest.raises(RuntimeError, match="Configuration validation failed"):
+            cfg.validate_configuration()
+        with pytest.raises(RuntimeError, match="Configuration validation failed"):
+            create_app(apply_migrations=False)
+
+        monkeypatch.setenv("INSIEDR_ENVIRONMENT", "production")
+        monkeypatch.setenv("INSIEDR_AGENT_BEARER_TOKEN", "prod-token-valid-1")
+        monkeypatch.setenv("INSIEDR_SECRET_KEY", "prod-secret-valid-1")
+        monkeypatch.setenv("INSIEDR_REQUIRE_HTTPS", "true")
+        monkeypatch.setenv("INSIEDR_STORE_PLAINTEXT_PAYLOADS", "false")
+        monkeypatch.setenv("INSIEDR_ENABLE_PLAINTEXT_CRYPTO", "false")
+        monkeypatch.setenv("INSIEDR_CORS_ORIGINS", "https://soc.example.com")
+        with pytest.raises(RuntimeError, match="Production readiness validation failed"):
+            ServerConfig().validate_production_readiness()
+        monkeypatch.delenv("INSIEDR_ENVIRONMENT", raising=False)
+
+    # AESGCMPlugin must likewise refuse undated or naive previous_keys directly
+    with pytest.raises(AESGCMPluginError, match="expires_at"):
+        AESGCMPlugin(primary, previous_keys={"rot-k1": old_hex})
+    with pytest.raises(AESGCMPluginError, match="timezone"):
+        AESGCMPlugin(primary, previous_keys={"rot-k1": {"key": old_hex, "expires_at": "2026-12-01T12:00:00"}})
+
+
+def test_previous_aes_keys_fixed_expiry_across_server_restart_and_deadline(monkeypatch):
+    import json
+    import os
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    import server.crypto.aesgcm_plugin as aes_mod
+    from server.config import ServerConfig
+    from server.plugin_registry import registry
+    from shared.crypto_utils import b64encode
+    from shared.protocol import CRYPTO_SCHEME_AESGCM
+
+    old_key = os.urandom(32)
+    new_key = os.urandom(32)
+    tok = "tok-rot-restart-01"
+    fixed_deadline_iso = "2026-12-01T12:00:00Z"
+
+    monkeypatch.setenv("INSIEDR_REQUIRE_HTTPS", "false")
+    monkeypatch.setenv("INSIEDR_AGENT_AUTH_ENFORCED", "true")
+    monkeypatch.setenv("INSIEDR_AGENT_TOKENS", f"{tok}:ep-rot-1")
+    monkeypatch.setenv("INSIEDR_AGENT_TENANTS", "ep-rot-1:tenant-rot")
+    monkeypatch.setenv("INSIEDR_AES_KEY", new_key.hex())
+    monkeypatch.setenv(
+        "INSIEDR_PREVIOUS_AES_KEYS",
+        json.dumps({"rot-k1": {"key": old_key.hex(), "expires_at": fixed_deadline_iso}}),
+    )
+
+    batch_payload = json.dumps(
+        {
+            "schema_version": 1,
+            "batch_id": "66666666-6666-4666-8666-666666666666",
+            "endpoint_id": "ep-rot-1",
+            "agent_epoch": "epoch-rot-1",
+            "hostname": "ROT-PC",
+            "username": "alice",
+            "sequence_start": 1,
+            "sequence_end": 1,
+            "priority": "normal",
+            "event_count": 1,
+            "events": [
+                {
+                    "event_id": "77777777-7777-4777-8777-777777777777",
+                    "sequence": 1,
+                    "event_time": "2026-12-01T11:55:00Z",
+                    "event_type": "window_summary",
+                    "event_action": "sealed",
+                    "priority": "normal",
+                    "payload": {},
+                }
+            ],
+        }
+    ).encode("utf-8")
+    nonce = os.urandom(12)
+    ct = AESGCM(old_key).encrypt(nonce, batch_payload, aes_mod.AES_GCM_AAD)
+    frozen_wire_batch = {
+        "protocol_version": "2.0",
+        "scheme": CRYPTO_SCHEME_AESGCM,
+        "key_id": "rot-k1",
+        "nonce": b64encode(nonce),
+        "ciphertext": b64encode(ct),
+    }
+
+    storage, conn = _make_regression_storage()
+    try:
+        storage.is_batch_accepted = Mock(return_value=False)
+        storage.record_accepted_batch = Mock(return_value=None)
+        storage.get_payload = Mock(return_value=None)
+        storage.store_raw_payload = Mock(return_value=True)
+        headers = {"Authorization": f"Bearer {tok}", "X-INSIEDR-AGENT-ID": "ep-rot-1"}
+
+        # Server start #1 just BEFORE fixed deadline: frozen batch decrypts and is accepted
+        monkeypatch.setattr(aes_mod, "_utc_now", lambda: datetime(2026, 12, 1, 11, 59, 55, tzinfo=timezone.utc))
+        ServerConfig().validate_configuration()
+        app1 = create_app(storage=storage, apply_migrations=False)
+        with TestClient(app1) as client1:
+            r1 = client1.post("/api/v1/ingest/batch", json=frozen_wire_batch, headers=headers)
+            assert r1.status_code == 202
+            assert r1.json()["accepted_events"] == 1
+
+        # Simulate process restart with IDENTICAL env/config AT exact deadline: must NOT extend TTL
+        registry._plugins.clear()
+        monkeypatch.setattr(aes_mod, "_utc_now", lambda: datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc))
+        ServerConfig().validate_configuration()
+        app2 = create_app(storage=storage, apply_migrations=False)
+        with TestClient(app2) as client2:
+            r_exact = client2.post("/api/v1/ingest/batch", json=frozen_wire_batch, headers=headers)
+            assert r_exact.status_code == 422
+            assert "expired" in r_exact.json()["error"].lower()
+
+            # Past deadline: still rejected cleanly
+            monkeypatch.setattr(aes_mod, "_utc_now", lambda: datetime(2026, 12, 1, 12, 5, 0, tzinfo=timezone.utc))
+            r_after = client2.post("/api/v1/ingest/batch", json=frozen_wire_batch, headers=headers)
+            assert r_after.status_code == 422
+            assert "expired" in r_after.json()["error"].lower()
+    finally:
+        conn.close()

@@ -23,14 +23,15 @@ class PluginRegistry:
                 self._plugins[HPKEPlugin.scheme] = HPKEPlugin(hpke_keys, default_key_id=config.hpke_key_id)
         except Exception:
             pass
-        # Initialize AES-GCM plugin if key is available (plus historical keys across rotation horizon)
+        # Initialize AES-GCM plugin if key is available; always surface invalid previous-key expiry config.
+        key = None
         try:
             key = config.load_aes_key()
-            prev_keys = config.load_previous_aes_keys() if hasattr(config, "load_previous_aes_keys") else {}
-            self._plugins[AESGCMPlugin.scheme] = AESGCMPlugin(key, previous_keys=prev_keys)
         except Exception:
-            # If no key configured, do not fail import but leave plugin out
             pass
+        prev_keys = config.load_previous_aes_keys() if hasattr(config, "load_previous_aes_keys") else {}
+        if key is not None:
+            self._plugins[AESGCMPlugin.scheme] = AESGCMPlugin(key, previous_keys=prev_keys)
         # Initialize Fernet only when explicitly enabled.
         if config.enable_fernet:
             try:

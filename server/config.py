@@ -15,6 +15,7 @@ Configuration Groups:
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Optional
@@ -24,6 +25,8 @@ from cryptography.hazmat.primitives.asymmetric import x25519
 from shared.crypto_utils import (
     CryptoConfigError,
     load_aes_key,
+    normalize_aes_key,
+    parse_tz_aware_utc_timestamp,
     redact_secret,
     redact_url_credentials,
     redact_dsn_credentials,
@@ -352,6 +355,21 @@ class ServerConfig:
             return raw.lower() in ("1", "true", "yes", "on")
         return bool(self.agent_tokens or self.agent_bearer_token)
 
+    def validate_previous_aes_keys(self) -> list[str]:
+        """Validate INSIEDR_PREVIOUS_AES_KEYS configuration across all environments."""
+        try:
+            self.load_previous_aes_keys()
+            return []
+        except CryptoConfigError as exc:
+            return [str(exc)]
+
+    def validate_configuration(self) -> None:
+        """Validate security-critical configuration invariants across all environments."""
+        errors = self.validate_previous_aes_keys()
+        if errors:
+            raise RuntimeError("Configuration validation failed:\n - " + "\n - ".join(errors))
+        self.validate_production_readiness()
+
     def validate_production_readiness(self) -> None:
         """
         Hard fail-safe validation when running in production.
@@ -360,7 +378,7 @@ class ServerConfig:
         if not self.is_production:
             return
 
-        errors = []
+        errors = self.validate_previous_aes_keys()
         if not (self.agent_bearer_token or self.agent_tokens):
             errors.append("INSIEDR_AGENT_BEARER_TOKEN or INSIEDR_AGENT_TOKENS must be set in production")
         if not self.secret_key:
@@ -657,65 +675,76 @@ class ServerConfig:
     def load_aes_key(self) -> bytes:
         return load_aes_key(env_value=self.aes_key_env, key_path=self.aes_key_path)
 
-    @property
-    def previous_aes_key_ttl_hours(self) -> int:
-        raw = os.environ.get("INSIEDR_PREVIOUS_AES_KEY_TTL_HOURS", "24")
-        try:
-            value = int(raw)
-        except ValueError:
-            value = 24
-        return max(1, min(value, max(24, self.replay_window_hours)))
-
     def load_previous_aes_keys(self) -> dict[str, dict[str, str]]:
-        """Historical AES-256 keys retained with bounded finite expiration across rotation."""
-        from datetime import datetime, timedelta, timezone
-
+        """Historical AES-256 keys retained with an explicit, fixed timezone-aware UTC expiry."""
         raw = os.environ.get("INSIEDR_PREVIOUS_AES_KEYS", "").strip()
         if not raw:
             return {}
-        now = datetime.now(timezone.utc)
-        default_expiry = (now + timedelta(hours=self.previous_aes_key_ttl_hours)).isoformat()
 
-        def _entry(mat: str, exp: Any = None) -> dict[str, str] | None:
+        migration_hint = (
+            "Pre-deployment migration: assign a fixed UTC deadline once at key rotation time "
+            "(for example ISO-8601 'YYYY-MM-DDTHH:MM:SSZ' in JSON "
+            "'{\"kid\":{\"key\":\"<hex>\",\"expires_at\":\"2026-12-01T00:00:00Z\"}}' "
+            "or comma format 'kid:<hex>@2026-12-01T00:00:00Z') before deploying."
+        )
+
+        def _entry(kid: str, mat: Any, exp: Any) -> dict[str, str]:
+            k_clean = str(kid or "").strip()
+            if not k_clean:
+                raise CryptoConfigError(f"INSIEDR_PREVIOUS_AES_KEYS contains an empty key_id. {migration_hint}")
             m_clean = str(mat or "").strip()
             if not m_clean:
-                return None
-            if exp:
-                exp_dt = datetime.fromisoformat(str(exp).strip().replace("Z", "+00:00"))
-                if exp_dt.tzinfo is None:
-                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
-                return {"key": m_clean, "expires_at": exp_dt.astimezone(timezone.utc).isoformat()}
-            return {"key": m_clean, "expires_at": default_expiry}
+                raise CryptoConfigError(
+                    f"Historical AES key '{k_clean}' in INSIEDR_PREVIOUS_AES_KEYS has empty key material. {migration_hint}"
+                )
+            normalize_aes_key(m_clean)
+            exp_dt = parse_tz_aware_utc_timestamp(
+                exp,
+                field_name=f"INSIEDR_PREVIOUS_AES_KEYS[{k_clean}].expires_at",
+                migration_hint=migration_hint,
+            )
+            return {"key": m_clean, "expires_at": exp_dt.isoformat()}
 
         out: dict[str, dict[str, str]] = {}
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                for kid, spec in parsed.items():
-                    if isinstance(spec, dict):
-                        ent = _entry(spec.get("key") or spec.get("material"), spec.get("expires_at"))
-                    else:
-                        ent = _entry(str(spec))
-                    if ent:
-                        out[str(kid)] = ent
-                return out
-        except Exception:
-            pass
+        if raw.lstrip().startswith(("{", "[")):
+            try:
+                parsed = json.loads(raw)
+            except Exception as exc:
+                raise CryptoConfigError(
+                    f"INSIEDR_PREVIOUS_AES_KEYS contains malformed JSON ({exc}). {migration_hint}"
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise CryptoConfigError(
+                    f"INSIEDR_PREVIOUS_AES_KEYS JSON must be an object mapping key_id to {{key, expires_at}}. {migration_hint}"
+                )
+            for kid, spec in parsed.items():
+                if not isinstance(spec, dict):
+                    raise CryptoConfigError(
+                        f"Undated historical AES key '{kid}' in INSIEDR_PREVIOUS_AES_KEYS: "
+                        f"each entry must be an object with 'key' and timezone-aware 'expires_at'. {migration_hint}"
+                    )
+                mat = spec.get("key") if spec.get("key") is not None else spec.get("material")
+                out[str(kid).strip()] = _entry(str(kid), mat, spec.get("expires_at"))
+            return out
 
         for item in raw.split(","):
-            if ":" in item:
-                kid, mat_spec = item.split(":", 1)
-                kid = kid.strip()
-                mat_spec = mat_spec.strip()
-                if not kid or not mat_spec:
-                    continue
-                if "@" in mat_spec:
-                    mat, exp = mat_spec.rsplit("@", 1)
-                else:
-                    mat, exp = mat_spec, None
-                ent = _entry(mat, exp)
-                if ent:
-                    out[kid] = ent
+            entry_raw = item.strip()
+            if not entry_raw:
+                continue
+            if ":" not in entry_raw:
+                raise CryptoConfigError(
+                    f"Invalid entry {entry_raw!r} in INSIEDR_PREVIOUS_AES_KEYS (expected 'kid:<key>@<iso_utc>'). {migration_hint}"
+                )
+            kid, mat_spec = entry_raw.split(":", 1)
+            kid = kid.strip()
+            mat_spec = mat_spec.strip()
+            if "@" not in mat_spec:
+                raise CryptoConfigError(
+                    f"Undated historical AES key '{kid}' in INSIEDR_PREVIOUS_AES_KEYS "
+                    f"(missing '@<expires_at>'). {migration_hint}"
+                )
+            mat, exp = mat_spec.rsplit("@", 1)
+            out[kid] = _entry(kid, mat, exp)
         return out
 
     @property
