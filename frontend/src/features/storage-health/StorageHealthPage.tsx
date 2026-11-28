@@ -5,6 +5,100 @@ import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { fetchSystemHealth } from '../../services/api.client';
+import type { SystemHealthResponse } from '../../types/soc';
+
+const days = (value: number | null | undefined): string => (value == null ? '—' : `${value} d`);
+
+/** Audit E4: the retention policy the maintenance worker and ClickHouse TTLs actually use. */
+export const RetentionCard: React.FC<{
+  retention: SystemHealthResponse['retention'];
+  quarantined: number;
+}> = ({ retention, quarantined }) => {
+  if (!retention) return null;
+  if ('error' in retention) {
+    return (
+      <Card title="Retention Policy">
+        <p className="text-xs text-neutral-600">Retention settings unavailable ({retention.error}).</p>
+      </Card>
+    );
+  }
+  const ttl = retention.clickhouse_ttl ?? {};
+  const drift = Object.entries(ttl).filter(([, v]) => v.matches === false).map(([table]) => table);
+  const maintenance = retention.maintenance;
+  return (
+    <Card
+      title="Retention Policy"
+      subtitle="Unified policy (audit E4): PostgreSQL drops whole weekly partitions, ClickHouse drops expired months"
+    >
+      <div className="overflow-x-auto">
+        <table className="w-full text-left text-xs" aria-label="Retention policy">
+          <thead>
+            <tr className="border-b border-neutral-200 text-neutral-600">
+              <th className="py-1.5 pr-3 font-medium">Data</th>
+              <th className="py-1.5 pr-3 font-medium">PostgreSQL</th>
+              <th className="py-1.5 pr-3 font-medium">ClickHouse</th>
+              <th className="py-1.5 pr-3 font-medium">Cold (MinIO)</th>
+              <th className="py-1.5 font-medium">Delete</th>
+            </tr>
+          </thead>
+          <tbody className="font-mono tabular-nums text-black">
+            {retention.rows.map((row) => (
+              <tr key={row.key} className="border-b border-neutral-100 align-top">
+                <td className="py-1.5 pr-3 font-sans">
+                  {row.data}
+                  {row.note && <div className="text-[11px] text-neutral-500">{row.note}</div>}
+                </td>
+                <td className="py-1.5 pr-3">
+                  {days(row.postgres_days)}
+                  {row.critical_days != null && (
+                    <span className="text-neutral-500"> ({row.critical_days} d critical)</span>
+                  )}
+                </td>
+                <td className="py-1.5 pr-3">{days(row.clickhouse_days)}</td>
+                <td className="py-1.5 pr-3">
+                  {days(row.cold_days)}
+                  {row.cold_status && <div className="text-[11px] text-neutral-500">{row.cold_status}</div>}
+                </td>
+                <td className="py-1.5 font-sans">{row.delete}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <dl className="mt-3 grid grid-cols-1 gap-x-6 gap-y-1.5 text-xs sm:grid-cols-2">
+        {retention.cold_tier && !retention.cold_tier.active && (
+          <div className="flex justify-between gap-2 sm:col-span-2">
+            <dt className="text-neutral-600">Cold tier</dt>
+            <dd className="text-right text-black">{retention.cold_tier.note}</dd>
+          </div>
+        )}
+        {maintenance && (
+          <div className="flex justify-between gap-2">
+            <dt className="text-neutral-600">Maintenance worker</dt>
+            <dd className="font-mono text-black">
+              {maintenance.enabled ? `every ${Math.round(maintenance.interval_seconds / 60)} min` : 'disabled'}
+              {maintenance.last_status ? ` · last ${maintenance.last_status}` : ''}
+            </dd>
+          </div>
+        )}
+        <div className="flex justify-between gap-2">
+          <dt className="text-neutral-600">ClickHouse TTLs</dt>
+          <dd className="font-mono text-black">
+            {Object.keys(ttl).length === 0
+              ? 'not checked'
+              : drift.length === 0
+                ? 'match policy'
+                : `differ: ${drift.join(', ')}`}
+          </dd>
+        </div>
+        <div className="flex justify-between gap-2">
+          <dt className="text-neutral-600">Quarantined outbox rows</dt>
+          <dd className="font-mono text-black">{quarantined}</dd>
+        </div>
+      </dl>
+    </Card>
+  );
+};
 
 export const StorageHealthPage: React.FC = () => {
   const healthQuery = useQuery({
@@ -166,6 +260,8 @@ export const StorageHealthPage: React.FC = () => {
               })}
             </div>
           </Card>
+
+          <RetentionCard retention={data.retention} quarantined={data.ingestion.quarantined_outbox} />
 
           {data.alerts.length > 0 && (
             <Card title="Active Storage & Coverage Alerts">

@@ -283,6 +283,48 @@ export const ExportStatusResponseSchema = z.object({
 });
 export type ExportStatusResponse = z.infer<typeof ExportStatusResponseSchema>;
 
+// Audit E4: unified retention policy as reported by /api/v1/system/health -> retention.
+export const RetentionRowSchema = z.object({
+  key: z.string(),
+  data: z.string(),
+  postgres_days: z.number().nullable().optional(),
+  clickhouse_days: z.number().nullable().optional(),
+  critical_days: z.number().nullable().optional(),
+  cold_days: z.number().nullable().optional(),
+  cold_status: z.string().nullable().optional(),
+  delete: z.string(),
+  note: z.string().nullable().optional(),
+});
+export type RetentionRow = z.infer<typeof RetentionRowSchema>;
+
+export const RetentionStatusSchema = z.object({
+  rows: z.array(RetentionRowSchema).default([]),
+  cold_tier: z.object({ active: z.boolean(), note: z.string() }).optional(),
+  partition_slack_days: z.record(z.string(), z.number()).optional(),
+  maintenance: z
+    .object({
+      enabled: z.boolean(),
+      interval_seconds: z.number(),
+      last_status: z.string().nullable().optional(),
+      last_finished_at: z.union([z.string(), z.number()]).nullable().optional(),
+      last_dropped_partitions: z.number().default(0),
+      last_errors: z.array(z.string()).default([]),
+    })
+    .optional(),
+  clickhouse_ttl: z
+    .record(
+      z.string(),
+      z.object({
+        expected: z.string().optional(),
+        actual: z.string().nullable().optional(),
+        matches: z.boolean().nullable().optional(),
+      }),
+    )
+    .optional(),
+  sources: z.record(z.string(), z.string()).optional(),
+});
+export type RetentionStatus = z.infer<typeof RetentionStatusSchema>;
+
 export const SystemHealthResponseSchema = z.object({
   ok: z.boolean(),
   status: z.string(),
@@ -305,6 +347,7 @@ export const SystemHealthResponseSchema = z.object({
     throttled_total: z.number().default(0),
     oldest_queued_seconds: z.number().default(0),
     pending_outbox: z.number().default(0),
+    quarantined_outbox: z.number().default(0),
     dlq: z.object({
       files: z.number().default(0),
       bytes: z.number().default(0),
@@ -328,6 +371,8 @@ export const SystemHealthResponseSchema = z.object({
     active_by_class: z.record(z.string(), z.number()),
     limits_by_class: z.record(z.string(), z.number()),
   }),
+  // Older servers do not send it; an error object (e.g. {error: 'X'}) is tolerated and shown as unavailable.
+  retention: z.object({ error: z.string() }).or(RetentionStatusSchema).optional().catch(undefined),
   alerts: z.array(z.string()).default([]),
 });
 export type SystemHealthResponse = z.infer<typeof SystemHealthResponseSchema>;
