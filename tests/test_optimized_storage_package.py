@@ -253,11 +253,8 @@ def test_endpoint_events_batch_writer_flushes_on_threshold():
 def test_endpoint_events_query_service_and_fastapi_routes(monkeypatch):
     tenant_a = coerce_uuid("tenant", "tenant-a")
     tenant_b = coerce_uuid("tenant", "tenant-b")
-    monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "")
-    monkeypatch.setenv(
-        "INSIEDR_OPERATOR_ROLES",
-        "tok-analyst-a:soc_analyst@tenant-a;tok-viewer-a:soc_viewer@tenant-a;tok-analyst-b:soc_analyst@tenant-b",
-    )
+    # One shared dashboard (F6): it serves the deployment's default tenant.
+    monkeypatch.setenv("INSIEDR_DEFAULT_TENANT_ID", "tenant-a")
     ep_uuid = coerce_uuid("endpoint", "WIN-042")
     ev1 = str(uuid.uuid4())
     ev2 = str(uuid.uuid4())
@@ -330,14 +327,7 @@ def test_endpoint_events_query_service_and_fastapi_routes(monkeypatch):
     app.include_router(ee_api.router)
     register_error_handlers(app)
     app.dependency_overrides[get_storage] = lambda: storage
-    unauth_client = TestClient(app)
-    assert unauth_client.get(
-        "/api/v1/endpoint-events",
-        params={"endpoint_id": ep_uuid},
-    ).status_code == 401
-
-    client = TestClient(app, headers={"Authorization": "Bearer tok-analyst-a"})
-    viewer = TestClient(app, headers={"Authorization": "Bearer tok-viewer-a"})
+    client = TestClient(app)  # no credentials needed (F6)
 
     # Tenant A request omits tenant_id and resolves to tenant_a automatically
     r1 = client.get(
@@ -357,9 +347,6 @@ def test_endpoint_events_query_service_and_fastapi_routes(monkeypatch):
         params={"endpoint_id": ep_uuid, "tenant_id": tenant_b},
     )
     assert r_cross.status_code == 403
-
-    # Viewer cannot mutate cases (RBAC enforcement)
-    assert viewer.post("/api/v1/cases", json={"title": "Unauthorized"}).status_code == 403
 
     # Second page uses keyset cursor and does not emit OFFSET
     r2 = client.get(
@@ -406,8 +393,8 @@ def test_endpoint_events_query_service_and_fastapi_routes(monkeypatch):
     assert rg.status_code == 200
     assert rg.json()["events"][0]["detail"]["process_name"] == "powershell.exe"
 
-    client_b = TestClient(app, headers={"Authorization": "Bearer tok-analyst-b"})
-    assert client_b.get(f"/api/v1/cases/{case_id}/events").json()["events"] == []
+    monkeypatch.setenv("INSIEDR_DEFAULT_TENANT_ID", "tenant-b")
+    assert client.get(f"/api/v1/cases/{case_id}/events").json()["events"] == []
     sqlite_conn.close()
 
 

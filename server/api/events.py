@@ -12,7 +12,7 @@ import time
 from typing import Any, AsyncGenerator
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
-from server.api.deps import require_operator, OperatorPrincipal
+from server.api.deps import dashboard_principal, DashboardPrincipal
 
 logger = logging.getLogger("insiedr.api.events")
 
@@ -286,27 +286,27 @@ def _stream_response(topic: str) -> StreamingResponse:
 
 @router.get("/v1/stream/telemetry")
 @router.get("/stream/telemetry")
-async def stream_telemetry(operator: OperatorPrincipal = Depends(require_operator("operator:read"))):
+async def stream_telemetry(operator: DashboardPrincipal = Depends(dashboard_principal)):
     return _stream_response("telemetry")
 
 
 @router.get("/v1/stream/dashboard")
 @router.get("/stream/dashboard")
-async def stream_dashboard(operator: OperatorPrincipal = Depends(require_operator("operator:read"))):
+async def stream_dashboard(operator: DashboardPrincipal = Depends(dashboard_principal)):
     """One connection for telemetry, fleet and threat notifications."""
     return _stream_response("dashboard")
 
 
 @router.get("/v1/stream/threats")
 @router.get("/stream/threats")
-async def stream_threats(operator: OperatorPrincipal = Depends(require_operator("operator:read"))):
+async def stream_threats(operator: DashboardPrincipal = Depends(dashboard_principal)):
     """Server-Sent Events endpoint streaming real-time threat alerts and ML anomaly scores."""
     return _stream_response("threats")
 
 
 @router.get("/v1/stream/agents")
 @router.get("/stream/agents")
-async def stream_agents(operator: OperatorPrincipal = Depends(require_operator("operator:read"))):
+async def stream_agents(operator: DashboardPrincipal = Depends(dashboard_principal)):
     """Server-Sent Events endpoint streaming real-time agent status, heartbeats, and tamper events."""
     return _stream_response("agents")
 
@@ -314,7 +314,7 @@ async def stream_agents(operator: OperatorPrincipal = Depends(require_operator("
 @router.post("/v1/stream/test-broadcast")
 async def test_broadcast(
     request: Request,
-    operator: OperatorPrincipal = Depends(require_operator("admin")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """Dev/Admin endpoint to test broadcasting a synthetic alert over SSE."""
     payload = None

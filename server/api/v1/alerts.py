@@ -8,7 +8,7 @@ import anyio
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from server.api.deps import OperatorPrincipal, extract_client_ip, get_storage, require_operator
+from server.api.deps import DashboardPrincipal, extract_client_ip, get_storage, dashboard_principal
 from server.api.errors import NotFoundError, ServiceUnavailableError
 from server.config import config
 from server.risk.presentation import annotate_risk_event
@@ -58,7 +58,7 @@ async def list_alerts(
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("alerts:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         raise ServiceUnavailableError("Storage is unavailable", status_code=503)
@@ -131,7 +131,7 @@ async def update_alert(
     body: AlertPatchRequest,
     request: Request,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("alerts:write")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         raise ServiceUnavailableError("Storage is unavailable", status_code=503)
@@ -192,7 +192,6 @@ async def update_alert(
         storage,
         tenant_id=operator.tenant_id,
         actor=operator.actor,
-        roles=operator.roles,
         action="alert.update",
         resource_type="alert",
         resource_id=alert_id,

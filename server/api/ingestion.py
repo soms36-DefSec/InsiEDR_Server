@@ -21,8 +21,8 @@ from server.api.deps import (
     _extract_token,
     authenticate_agent_request,
     get_storage,
+    is_https_request,
     require_agent,
-    resolve_operator_token,
     verify_agent_identity,
 )
 from server.api.errors import AuthenticationError, ForbiddenError
@@ -77,22 +77,7 @@ def _normalize_content_type(raw: str | None) -> str:
 
 
 def _is_https_request(request: Any) -> bool:
-    is_secure = getattr(request, "is_secure", False)
-    if not is_secure and hasattr(request, "url"):
-        is_secure = request.url.scheme in ("https", "wss")
-    client_host = getattr(getattr(request, "client", None), "host", "") or ""
-    is_trusted_proxy = (
-        not client_host
-        or client_host in ("127.0.0.1", "::1", "localhost", "testclient")
-        or client_host.startswith(
-            ("10.", "172.16.", "172.17.", "172.18.", "172.19.", "172.20.", "172.21.", "172.22.",
-             "172.23.", "172.24.", "172.25.", "172.26.", "172.27.", "172.28.", "172.29.", "172.30.",
-             "172.31.", "192.168.")
-        )
-    )
-    if not is_secure and is_trusted_proxy and hasattr(request, "headers"):
-        is_secure = request.headers.get("x-forwarded-proto", "").lower() == "https"
-    return bool(is_secure)
+    return is_https_request(request)
 
 
 def _decode_protobuf_batch_bytes(raw_bytes: bytes, headers: Mapping[str, str]) -> tuple[TelemetryBatch, dict[str, Any]]:
@@ -534,10 +519,8 @@ async def ingest_batch(request: Request, storage=Depends(get_storage)):
 
 @router.get("/ingest/status/{batch_id}", response_model=BatchStatusResponse)
 async def get_batch_status(batch_id: str, request: Request, storage=Depends(get_storage)):
-    if config.agent_auth_enforced or config.operator_auth_enforced:
-        op_token = _extract_token(request, specific_header="X-Operator-Key")
-        if resolve_operator_token(op_token) is None:
-            authenticate_agent_request(request)
+    if config.agent_auth_enforced:
+        authenticate_agent_request(request)
 
     if storage is None:
         return JSONResponse({"ok": False, "error": "storage is not configured"}, status_code=503)
@@ -568,11 +551,8 @@ async def register_agent(
     request: Request,
     storage=Depends(get_storage),
 ):
-    if config.agent_auth_enforced or config.operator_auth_enforced:
+    if config.agent_auth_enforced:
         authorized = False
-        op_token = _extract_token(request, specific_header="X-Operator-Key")
-        if resolve_operator_token(op_token) is not None:
-            authorized = True
         enrollment_secret = os.environ.get("INSIEDR_ENROLLMENT_TOKEN")
         provided_enroll = request.headers.get("X-Enrollment-Token") or _extract_token(request)
         if enrollment_secret and provided_enroll and hmac.compare_digest(provided_enroll, enrollment_secret):

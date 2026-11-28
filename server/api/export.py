@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Generator
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from server.api.deps import get_storage, require_operator, OperatorPrincipal
+from server.api.deps import get_storage, dashboard_principal, DashboardPrincipal
 from server.config import config
 from server.risk.presentation import is_test_risk_event
 
@@ -243,7 +243,7 @@ async def export_logs(
     start_time: str | None = None,
     end_time: str | None = None,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """Stream telemetry logs in CSV or JSON format with constant memory usage."""
     if storage is None:
@@ -304,7 +304,7 @@ async def export_threats(
     format: str = Query("csv"),
     limit: int = Query(50000),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """Stream risk events and threat detections in CSV or JSON format."""
     if storage is None:
@@ -793,7 +793,7 @@ async def export_training_dataset(
     format: str = Query("xlsx", description="Format: 'xlsx' (Excel), 'csv', or 'json'"),
     limit: int = Query(100000, ge=1, description="Maximum number of log samples to export (default 100000, or higher for complete dataset)"),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """Export training dataset containing User, Parameters, and Raw Logs over N days.
     
@@ -1196,7 +1196,7 @@ async def export_features(
     collector: str | None = None,
     feature_name: str | None = None,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """Export normalized features from all 20 sensors in Excel (.xlsx) or CSV format."""
     if storage is None:
@@ -1264,7 +1264,7 @@ async def export_keystrokes(
     username: str | None = None,
     agent_id: str | None = None,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """Export keystroke dynamics biometric feature logs in Excel (.xlsx) or CSV format."""
     if storage is None:
@@ -1597,7 +1597,7 @@ def _stream_csv_collector_dataset(
 @router.get("/export/collectors")
 def get_export_collectors(
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """Return available telemetry collectors and known users for export filtering."""
     if storage is None:
@@ -1633,7 +1633,7 @@ def preview_collector_dataset(
     username: str | None = Query(None, description="Filter by user or omit for all"),
     limit: int = Query(50, ge=1, le=200, description="Preview sample limit"),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """Preview collector-specific dataset schema and matching records before full export."""
     if storage is None:
@@ -1709,7 +1709,7 @@ async def export_collector_dataset(
     username: str | None = Query(None, description="Filter by user or omit for all"),
     limit: int | None = Query(None, ge=1, description="Maximum number of log samples to export (omit for full dataset export)"),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """Export collector-specific dataset with unrolled feature columns in CSV format."""
     if storage is None:

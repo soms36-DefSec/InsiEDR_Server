@@ -1,4 +1,4 @@
-"""Authenticated dashboard transport over the shared Redis Pub/Sub event bus."""
+"""Dashboard transport over the shared Redis Pub/Sub event bus (one shared dashboard, F6)."""
 from __future__ import annotations
 
 import asyncio
@@ -15,10 +15,8 @@ from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from server.api import events
-from server.api.deps import OperatorPrincipal, _extract_token, get_storage, resolve_operator_token
+from server.api.deps import DashboardPrincipal, dashboard_principal, get_storage
 from server.api.model_review import TriageUpdate, update_review_queue
-from server.api.operator_sessions import COOKIE_NAME, resolve_session
-from server.config import config
 
 router = APIRouter(prefix="/api/v1/ws", tags=["Dashboard WebSocket"])
 logger = logging.getLogger(__name__)
@@ -60,7 +58,8 @@ message_adapter = TypeAdapter(Annotated[Pong | SetFilters | AcknowledgeReview, F
 def origin_allowed(socket: WebSocket) -> bool:
     origin = socket.headers.get("origin")
     if origin is None:
-        return not socket.cookies.get(COOKIE_NAME)
+        # Non-browser clients send no Origin. Browsers always do, which blocks cross-site hijacking.
+        return True
     configured = os.environ.get("INSIEDR_DASHBOARD_WS_ORIGINS", "")
     if configured.strip():
         return origin in {entry.strip() for entry in configured.split(",")}
@@ -68,24 +67,9 @@ def origin_allowed(socket: WebSocket) -> bool:
     return origin == f"{scheme}://{socket.headers.get('host', '')}"
 
 
-def authenticate(socket: WebSocket) -> OperatorPrincipal | None:
-    token = _extract_token(socket, "X-Operator-Key")
-    if token is None:
-        try:
-            session = resolve_session(socket.cookies.get(COOKIE_NAME))
-        except (UnicodeError, ValueError):
-            return None
-        if session:
-            token = session[0]
-    principal = resolve_operator_token(token)
-    if principal is not None:
-        return principal
-    if config.operator_auth_enforced:
-        return None
-    return OperatorPrincipal(
-        actor="operator:dashboard",
-        roles={"admin", "operator:containment", "operator:remediation", "operator:read", "analyst"},
-    )
+def authenticate(socket: WebSocket) -> DashboardPrincipal:
+    """Every dashboard socket gets the single shared dashboard principal (F6)."""
+    return dashboard_principal(socket)
 
 
 class SocketClosed(Exception):
@@ -96,7 +80,7 @@ class SocketClosed(Exception):
 @dataclass(eq=False)
 class DashboardConnection:
     socket: WebSocket
-    principal: OperatorPrincipal
+    principal: DashboardPrincipal
     event_types: frozenset[str] = EVENT_TYPES
     agent_id: str | None = None
     nonce: str | None = None
@@ -109,8 +93,6 @@ class DashboardConnection:
     async def heartbeat(self) -> None:
         while True:
             await asyncio.sleep(HEARTBEAT_INTERVAL)
-            if authenticate(self.socket) != self.principal:
-                raise SocketClosed(1008)
             if self.nonce is not None:
                 raise SocketClosed(1001)
             self.nonce = secrets.token_hex(12)
@@ -157,8 +139,6 @@ class DashboardConnection:
                 if command.nonce == self.nonce:
                     self.nonce = None
                 continue
-            if authenticate(self.socket) != self.principal:
-                raise SocketClosed(1008)
             if isinstance(command, SetFilters):
                 self.event_types = frozenset(command.event_types)
                 self.agent_id = command.agent_id
@@ -168,8 +148,6 @@ class DashboardConnection:
             await self.send({"type": "result", "request_id": command.request_id, "ok": error is None, "error": error})
 
     async def acknowledge(self, command: AcknowledgeReview) -> str | None:
-        if not self.principal.has_permission("analyst"):
-            return "forbidden"
         try:
             await anyio.to_thread.run_sync(
                 update_review_queue, command.as_of, command.agent_id,
@@ -247,7 +225,4 @@ async def dashboard_websocket(socket: WebSocket) -> None:
         await socket.close(code=1008)
         return
     principal = authenticate(socket)
-    if principal is None or not principal.has_permission("operator:read"):
-        await socket.close(code=1008)
-        return
     await socket.app.state.dashboard_connections.serve(DashboardConnection(socket, principal))

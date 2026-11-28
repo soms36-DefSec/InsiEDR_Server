@@ -74,10 +74,8 @@ def _reset_watermarks() -> None:
 @pytest.fixture
 def l1_env(monkeypatch, tmp_path):
     _reset_watermarks()
-    monkeypatch.setenv(
-        "INSIEDR_OPERATOR_ROLES",
-        "analyst-alpha:soc_analyst@tenant-alpha;analyst-beta:soc_analyst@tenant-beta",
-    )
+    # One shared dashboard (F6): the dashboard reads the deployment's default tenant.
+    monkeypatch.setenv("INSIEDR_DEFAULT_TENANT_ID", ALPHA)
     monkeypatch.setenv("INSIEDR_STORE_PLAINTEXT_PAYLOADS", "true")
     monkeypatch.setenv("INSIEDR_EXPORTS_DIR", str(tmp_path / "exports"))
     storage, conn = _make_soc_storage()
@@ -136,8 +134,7 @@ def _capture_sql(storage):
     return seen
 
 
-H_ALPHA = {"Authorization": "Bearer analyst-alpha"}
-H_BETA = {"Authorization": "Bearer analyst-beta"}
+H_ALPHA: dict[str, str] = {}  # no credentials: one shared dashboard (F6)
 
 
 def test_projection_function_never_leaves_event_time_null():
@@ -374,7 +371,9 @@ def test_tail_endpoint_orders_limits_and_isolates_tenants(l1_env):
     assert [i["ingest_seq"] for i in limited["items"]] == seqs[:2]
     assert limited["has_more"] is True and limited["last_seq"] == seqs[1]
 
-    beta = client.get("/api/v1/events/tail", params={"after_seq": 0}, headers=H_BETA).json()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("INSIEDR_DEFAULT_TENANT_ID", BETA)
+        beta = client.get("/api/v1/events/tail", params={"after_seq": 0}).json()
     assert [i["process_name"] for i in beta["items"]] == ["b.exe"]
 
     empty = client.get("/api/v1/events/tail", params={"after_seq": seqs[-1]}, headers=H_ALPHA).json()
@@ -401,9 +400,9 @@ def test_tail_keeps_ingest_groups_whole_and_applies_filters(l1_env):
     assert only_first["last_seq"] == only_first["watermark"] > only_first["items"][0]["ingest_seq"]
 
 
-def test_tail_requires_auth_and_bounds_limit(l1_env):
+def test_tail_needs_no_credentials_and_bounds_limit(l1_env):
     client, _, _ = l1_env
-    assert client.get("/api/v1/events/tail").status_code == 401
+    assert client.get("/api/v1/events/tail").status_code == 200
     assert client.get("/api/v1/events/tail", params={"limit": 501}, headers=H_ALPHA).status_code == 422
     assert client.get("/api/v1/events/tail", params={"after_seq": -1}, headers=H_ALPHA).status_code == 422
 

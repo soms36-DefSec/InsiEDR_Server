@@ -9,7 +9,7 @@ import anyio
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import ValidationError as PydanticValidationError
 
-from server.api.deps import OperatorPrincipal, get_storage, require_operator
+from server.api.deps import DashboardPrincipal, get_storage, dashboard_principal
 from server.api.errors import ValidationError
 from server.services.event_query_service import TAIL_MAX_LIMIT, EventQueryService
 from server.services.filter_compiler import EventAggregateRequest, EventSearchRequest
@@ -51,7 +51,7 @@ async def search_events(
     body: EventSearchRequest,
     request: Request,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("events:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     service = EventQueryService(storage)
     return await _run_cancellable(request, storage, lambda: service.search_events(operator, body))
@@ -62,7 +62,7 @@ async def events_histogram(
     body: EventAggregateRequest,
     request: Request,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("events:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     service = EventQueryService(storage)
     return await _run_cancellable(request, storage, lambda: service.get_histogram(operator, body))
@@ -73,7 +73,7 @@ async def events_facets(
     body: EventAggregateRequest,
     request: Request,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("events:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     service = EventQueryService(storage)
     return await _run_cancellable(request, storage, lambda: service.get_facets(operator, body))
@@ -82,7 +82,7 @@ async def events_facets(
 @router.get("/watermark")
 async def events_watermark(
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("events:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     return await anyio.to_thread.run_sync(lambda: read_tenant_watermark(storage, operator.tenant_id))
 
@@ -102,7 +102,7 @@ async def events_tail(
     search: str = Query("", max_length=256),
     search_scope: Literal["metadata", "payload"] = "metadata",
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("events:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """Rows committed after ``after_seq`` (ingest order), with the same filters as /search minus the time range."""
     try:
@@ -131,7 +131,7 @@ async def events_tail(
 async def get_event_detail(
     event_id: str,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("events:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     service = EventQueryService(storage)
     return await anyio.to_thread.run_sync(lambda: service.get_event_detail(operator, event_id))

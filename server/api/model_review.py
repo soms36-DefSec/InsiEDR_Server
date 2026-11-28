@@ -7,7 +7,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from server.api.deps import OperatorPrincipal, get_storage, require_operator
+from server.api.deps import DashboardPrincipal, get_storage, dashboard_principal
 from server.storage.repositories.model_repo import ModelReviewRepository
 
 router = APIRouter(prefix="/api/v1/detection/ml", tags=["Model V3 Review"])
@@ -31,7 +31,7 @@ def _repo(storage) -> ModelReviewRepository:
 def get_review_queue(
     as_of: date | None = Query(default=None),
     storage=Depends(get_storage),
-    _operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    _operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     items = _repo(storage).get_latest_review_queue(as_of)
     return {"ok": True, "as_of": as_of.isoformat() if as_of else
@@ -42,7 +42,7 @@ def get_review_queue(
 def update_review_queue(
     as_of: date, agent_id: str, body: TriageUpdate,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("analyst")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if not _repo(storage).update_queue_triage(as_of, agent_id, body.analyst_status,
                                               body.analyst_note, operator.actor):
@@ -55,7 +55,7 @@ def get_endpoint_trajectory(
     agent_id: str, as_of: date | None = Query(default=None),
     limit: int = Query(default=30, ge=1, le=90),
     storage=Depends(get_storage),
-    _operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    _operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     day = as_of or (datetime.now(timezone.utc).date() - timedelta(days=1))
     rows = _repo(storage).get_endpoint_trajectory(agent_id, limit)

@@ -10,7 +10,7 @@ import anyio
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from server.api.deps import OperatorPrincipal, extract_client_ip, get_storage, require_operator
+from server.api.deps import DashboardPrincipal, extract_client_ip, get_storage, dashboard_principal
 from server.api.errors import NotFoundError, ServiceUnavailableError, ValidationError
 from server.security.audit import record_audit_event
 from server.security.tenant_scope import reject_supplied_tenant
@@ -45,7 +45,7 @@ def _parse_json(val: Any, default: Any) -> Any:
 @router.get("")
 async def list_saved_views(
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("saved_views:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         raise ServiceUnavailableError("Storage is unavailable", status_code=503)
@@ -94,7 +94,7 @@ async def upsert_saved_view(
     body: SavedViewCreateRequest,
     request: Request,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("saved_views:write")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         raise ServiceUnavailableError("Storage is unavailable", status_code=503)
@@ -163,7 +163,6 @@ async def upsert_saved_view(
         storage,
         tenant_id=operator.tenant_id,
         actor=operator.actor,
-        roles=operator.roles,
         action="saved_view.save",
         resource_type="saved_view",
         resource_id=view_id,
@@ -178,7 +177,7 @@ async def delete_saved_view(
     view_id: str,
     request: Request,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("saved_views:write")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         raise ServiceUnavailableError("Storage is unavailable", status_code=503)
@@ -204,7 +203,6 @@ async def delete_saved_view(
         storage,
         tenant_id=operator.tenant_id,
         actor=operator.actor,
-        roles=operator.roles,
         action="saved_view.delete",
         resource_type="saved_view",
         resource_id=view_id,

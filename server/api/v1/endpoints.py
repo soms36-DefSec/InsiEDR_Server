@@ -7,7 +7,7 @@ from typing import Any
 import anyio
 from fastapi import APIRouter, Depends, Query
 
-from server.api.deps import OperatorPrincipal, get_storage, require_operator
+from server.api.deps import DashboardPrincipal, get_storage, dashboard_principal
 from server.api.errors import NotFoundError, ServiceUnavailableError
 from server.config import config
 from server.risk.presentation import annotate_risk_event
@@ -38,7 +38,7 @@ async def list_endpoints(
     limit: int = Query(500, ge=1, le=1000),
     offset: int = Query(0, ge=0),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("endpoints:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         raise ServiceUnavailableError("Storage is unavailable", status_code=503)
@@ -165,7 +165,7 @@ async def endpoint_timeline(
     cursor: str | None = Query(None, max_length=1024),
     snapshot: str | None = Query(None, max_length=512),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("endpoints:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         raise ServiceUnavailableError("Storage is unavailable", status_code=503)
@@ -200,7 +200,7 @@ async def endpoint_timeline(
 async def endpoint_sensor_health(
     endpoint_id: str,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("endpoints:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         raise ServiceUnavailableError("Storage is unavailable", status_code=503)
@@ -336,17 +336,14 @@ async def request_case_evidence(
     endpoint_id: str,
     body: dict[str, Any],
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("endpoints:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
-    from server.api.errors import ForbiddenError, ValidationError
+    from server.api.errors import ValidationError
     import json as _json
     import uuid as _uuid
 
     if storage is None:
         raise ServiceUnavailableError("Storage is unavailable", status_code=503)
-
-    if not any(r in ("admin", "senior_analyst", "soc_analyst") for r in operator.roles):
-        raise ForbiddenError("Insufficient role to initiate case-bound evidence retrieval", status_code=403)
 
     case_id = str(body.get("case_id") or "").strip()
     evidence_type = str(body.get("evidence_type") or "diagnostics").strip()
@@ -401,7 +398,7 @@ async def request_case_evidence(
 
     task_id = str(_uuid.uuid4())
     audit_id = str(_uuid.uuid4())
-    actor_role = next(iter(operator.roles), "analyst")
+    actor_role = operator.actor
     signature = None
     try:
         from shared.crypto_utils import sign_hmac_sha256
@@ -422,6 +419,7 @@ async def request_case_evidence(
                 case_id=case_id,
                 operator_id=operator.actor,
                 actor_role=actor_role,
+                ip_address=operator.client_ip,
                 evidence_type=evidence_type,
                 target_path=str(target_path) if target_path else None,
                 params=params,
@@ -454,7 +452,7 @@ async def request_case_evidence(
 async def list_case_evidence_audit(
     endpoint_id: str,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("endpoints:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         raise ServiceUnavailableError("Storage is unavailable", status_code=503)

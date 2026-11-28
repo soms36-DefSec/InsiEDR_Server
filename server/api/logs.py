@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 
 from server.config import config
 from server.api.ingest import process_encrypted_request, IngestError
-from server.api.deps import get_storage, require_operator, OperatorPrincipal
+from server.api.deps import get_storage, dashboard_principal, DashboardPrincipal
 
 router = APIRouter(prefix="/api", tags=["Telemetry & Ingestion"])
 bp = router  # Backward compatibility alias
@@ -32,7 +32,7 @@ async def get_collector_states(
     agent_id: str,
     stale_after_seconds: int = Query(600, ge=1),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """Current observations across sparse payloads, with explicit freshness.
 

@@ -2,37 +2,40 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
+import logging
 import os
 from dataclasses import dataclass
-from typing import Any, Callable, Optional, Set
-from fastapi import Header, Request
+from functools import lru_cache
+from typing import Any
+from fastapi import Request
 from starlette.requests import HTTPConnection
 
 from server.config import config
 from server.api.errors import AuthenticationError, ForbiddenError
-from server.api.operator_sessions import COOKIE_NAME, resolve_session
-from server.security.rbac import expand_permissions, has_permission as rbac_has_permission
 from server.security.tenant_scope import DEFAULT_TENANT_ID, deterministic_analyst_id
+
+logger = logging.getLogger("insiedr.api.deps")
+
+DASHBOARD_ACTOR = "dashboard"
 
 
 @dataclass(frozen=True)
-class OperatorPrincipal:
-    """Authenticated operator or SOC analyst identity with assigned RBAC roles and tenant scope."""
-    actor: str
-    roles: Set[str]
+class DashboardPrincipal:
+    """The single shared dashboard identity (F6).
+
+    The dashboard has no login and no roles: everyone who can reach it gets the same view and
+    actions. Network-level protection (the nginx ``DASHBOARD_ALLOW_CIDRS`` allow-list) replaces the
+    login, and ``client_ip`` records who acted, for the audit log.
+    """
+    actor: str = DASHBOARD_ACTOR
     tenant_id: str = DEFAULT_TENANT_ID
     analyst_id: str = ""
+    client_ip: str | None = None
 
     def __post_init__(self) -> None:
         if not self.analyst_id:
             object.__setattr__(self, "analyst_id", deterministic_analyst_id(self.actor))
-
-    @property
-    def permissions(self) -> list[str]:
-        return sorted(expand_permissions(self.roles))
-
-    def has_permission(self, permission: str | None) -> bool:
-        return rbac_has_permission(self.roles, permission)
 
 
 @dataclass(frozen=True)
@@ -68,17 +71,77 @@ def get_task_queue(request: Request) -> Any:
     return None
 
 
-def extract_client_ip(request: Request) -> str | None:
-    """Extract client IP, inspecting X-Forwarded-For or X-Real-IP if present."""
-    x_forwarded = request.headers.get("X-Forwarded-For")
-    if x_forwarded:
-        first = x_forwarded.split(",")[0].strip()
-        if first:
-            return first
-    x_real = request.headers.get("X-Real-IP")
-    if x_real and x_real.strip():
-        return x_real.strip()
-    return request.client.host if request.client else None
+@lru_cache(maxsize=32)
+def _parse_networks(cidrs: tuple[str, ...]) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    networks = []
+    for cidr in cidrs:
+        try:
+            networks.append(ipaddress.ip_network(cidr, strict=False))
+        except ValueError:
+            logger.warning("Ignoring invalid INSIEDR_TRUSTED_PROXIES entry %r", cidr)
+    return tuple(networks)
+
+
+def is_trusted_proxy(host: str | None) -> bool:
+    """True when ``host`` (the direct socket peer) is inside ``INSIEDR_TRUSTED_PROXIES``."""
+    if not host:
+        return False
+    try:
+        addr = ipaddress.ip_address(host.strip())
+    except ValueError:
+        return False
+    if getattr(addr, "ipv4_mapped", None):
+        addr = addr.ipv4_mapped
+    return any(addr in net for net in _parse_networks(tuple(config.trusted_proxies)))
+
+
+_LOCAL_PEERS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+
+
+def is_https_request(request: Any) -> bool:
+    """True when the request arrived over TLS, directly or via a trusted proxy's X-Forwarded-Proto (F7)."""
+    is_secure = bool(getattr(request, "is_secure", False))
+    if not is_secure and hasattr(request, "url"):
+        is_secure = request.url.scheme in ("https", "wss")
+    if is_secure or not hasattr(request, "headers"):
+        return is_secure
+    client_host = getattr(getattr(request, "client", None), "host", "") or ""
+    if not client_host or client_host in _LOCAL_PEERS or is_trusted_proxy(client_host):
+        return request.headers.get("x-forwarded-proto", "").lower() == "https"
+    return False
+
+
+def _valid_ip(value: str | None) -> str | None:
+    if not value:
+        return None
+    candidate = value.strip()
+    try:
+        ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+    return candidate
+
+
+def extract_client_ip(request: HTTPConnection) -> str | None:
+    """Return the real client IP for auditing (F7).
+
+    ``X-Real-IP`` / ``X-Forwarded-For`` are honoured only when the direct peer is a trusted proxy
+    (``INSIEDR_TRUSTED_PROXIES``, the Docker networks by default). nginx sets both to
+    ``$remote_addr``. From any other peer the headers are ignored and the socket peer is used, so a
+    client cannot spoof its address in the audit log.
+    """
+    peer = request.client.host if getattr(request, "client", None) else None
+    if is_trusted_proxy(peer):
+        real_ip = _valid_ip(request.headers.get("X-Real-IP"))
+        if real_ip:
+            return real_ip
+        forwarded = request.headers.get("X-Forwarded-For")
+        if forwarded:
+            # The proxy appends the address it saw last; the right-most entry is the one it vouches for.
+            last = _valid_ip(forwarded.split(",")[-1])
+            if last:
+                return last
+    return peer
 
 
 def _extract_token(request: HTTPConnection, specific_header: str | None = None) -> str | None:
@@ -99,47 +162,12 @@ def _extract_token(request: HTTPConnection, specific_header: str | None = None) 
     return None
 
 
-def resolve_operator_token(token: str | None) -> OperatorPrincipal | None:
-    if not token:
-        return None
-    roles = config.operator_roles.get(token)
-    if roles is None:
-        return None
-    actor = f"operator:{hashlib.sha256(token.encode()).hexdigest()[:12]}"
-    tenant_id = config.operator_tenants.get(token, config.default_tenant_id)
-    return OperatorPrincipal(
-        actor=actor,
-        roles=roles,
-        tenant_id=tenant_id,
-        analyst_id=deterministic_analyst_id(actor),
+def dashboard_principal(request: HTTPConnection) -> DashboardPrincipal:
+    """FastAPI dependency for every dashboard route (F6). It never denies a request."""
+    return DashboardPrincipal(
+        tenant_id=config.default_tenant_id,
+        client_ip=extract_client_ip(request),
     )
-
-
-def require_operator(required_permission: str | None = None) -> Callable[[Request], OperatorPrincipal]:
-    """Apply strict multi-tenant operator RBAC across SOC dashboard and API endpoints."""
-    def _dependency(request: Request) -> OperatorPrincipal:
-        token = _extract_token(request, specific_header="X-Operator-Key")
-        if not token:
-            session = resolve_session(request.cookies.get(COOKIE_NAME))
-            if session:
-                token = session[0]
-
-        principal = resolve_operator_token(token)
-        if principal:
-            if required_permission and not principal.has_permission(required_permission):
-                raise ForbiddenError(f"Insufficient permissions: required '{required_permission}'", status_code=403)
-            return principal
-        if config.operator_auth_enforced:
-            raise AuthenticationError("Missing or invalid operator credentials", status_code=401)
-
-        return OperatorPrincipal(
-            actor="operator:dashboard",
-            roles={"admin"},
-            tenant_id=config.default_tenant_id,
-            analyst_id=deterministic_analyst_id("operator:dashboard"),
-        )
-
-    return _dependency
 
 
 def authenticate_agent_request(request: Request) -> AgentPrincipal:

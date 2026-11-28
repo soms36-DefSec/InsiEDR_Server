@@ -10,10 +10,10 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from server.api.deps import (
-    OperatorPrincipal,
+    DashboardPrincipal,
     extract_client_ip,
     get_storage,
-    require_operator,
+    dashboard_principal,
 )
 from server.api.errors import AnalyticsUnavailableError
 from server.security.audit import record_audit_event
@@ -72,7 +72,7 @@ async def query_endpoint_events(
     tenant_id: str | None = Query(default=None),
     limit: int = Query(100, ge=1, le=100),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("events:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         return JSONResponse({"ok": False, "error": "storage is unavailable"}, status_code=503)
@@ -111,7 +111,7 @@ async def query_endpoint_events_hourly(
     endpoint_id: str | None = None,
     tenant_id: str | None = Query(default=None),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("events:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         return JSONResponse({"ok": False, "error": "storage is unavailable"}, status_code=503)
@@ -147,7 +147,7 @@ async def query_usb_file_correlation(
     tenant_id: str | None = Query(default=None),
     limit: int = Query(1000, ge=1, le=1000),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("events:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         return JSONResponse({"ok": False, "error": "storage is unavailable"}, status_code=503)
@@ -184,7 +184,7 @@ async def get_single_endpoint_event(
     end_time: datetime = Query(...),
     tenant_id: str | None = Query(default=None),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("events:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         return JSONResponse({"ok": False, "error": "storage is unavailable"}, status_code=503)
@@ -213,7 +213,7 @@ async def list_active_detection_alerts(
     tenant_id: str | None = Query(default=None),
     limit: int = Query(100, ge=1, le=500),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("alerts:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         return JSONResponse({"ok": False, "error": "storage is unavailable"}, status_code=503)
@@ -230,7 +230,7 @@ async def update_detection_alert_status(
     body: AlertStatusUpdate,
     request: Request,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("alerts:write")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         return JSONResponse({"ok": False, "error": "storage is unavailable"}, status_code=503)
@@ -245,7 +245,6 @@ async def update_detection_alert_status(
         storage,
         tenant_id=scoped_tenant,
         actor=operator.actor,
-        roles=operator.roles,
         action="alert.status.update",
         resource_type="detection_alert",
         resource_id=alert_id,
@@ -261,7 +260,7 @@ async def create_investigation_case(
     body: CaseCreateRequest,
     request: Request,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("cases:write")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         return JSONResponse({"ok": False, "error": "storage is unavailable"}, status_code=503)
@@ -279,7 +278,6 @@ async def create_investigation_case(
         storage,
         tenant_id=scoped_tenant,
         actor=operator.actor,
-        roles=operator.roles,
         action="case.create",
         resource_type="investigation_case",
         resource_id=case_id,
@@ -296,7 +294,7 @@ async def attach_event_to_case(
     body: CaseEventAttachRequest,
     request: Request,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("cases:write")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         return JSONResponse({"ok": False, "error": "storage is unavailable"}, status_code=503)
@@ -317,7 +315,6 @@ async def attach_event_to_case(
         storage,
         tenant_id=scoped_tenant,
         actor=operator.actor,
-        roles=operator.roles,
         action="case.event.attach",
         resource_type="investigation_case",
         resource_id=case_id,
@@ -334,7 +331,7 @@ async def get_case_events(
     tenant_id: str | None = Query(default=None),
     hydrate: bool = Query(False),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("cases:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         return JSONResponse({"ok": False, "error": "storage is unavailable"}, status_code=503)

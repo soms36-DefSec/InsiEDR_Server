@@ -1,4 +1,4 @@
-"""Authenticated SOC notifications and log queries at WS /ws/soc."""
+"""SOC notifications and log queries at WS /ws/soc (one shared dashboard, F6)."""
 from __future__ import annotations
 
 import asyncio
@@ -13,10 +13,7 @@ from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from server.api import events
-from server.api.deps import OperatorPrincipal, get_storage, _extract_token, resolve_operator_token
-from server.api.operator_sessions import COOKIE_NAME, resolve_session
-from server.config import config
-from server.security.tenant_scope import deterministic_analyst_id
+from server.api.deps import DashboardPrincipal, dashboard_principal, get_storage
 from server.services.event_query_service import EventQueryService
 from server.services.filter_compiler import EventSearchRequest
 from server.services.notification_service import notification_service
@@ -66,7 +63,8 @@ client_frame_adapter = TypeAdapter(HeartbeatAck | SubscribeAck | LogSearch)
 def origin_allowed(socket: WebSocket) -> bool:
     origin = socket.headers.get("origin")
     if origin is None:
-        return not socket.cookies.get(COOKIE_NAME)
+        # Non-browser clients send no Origin. Browsers always do, which blocks cross-site hijacking.
+        return True
     configured = os.environ.get("INSIEDR_DASHBOARD_WS_ORIGINS", "")
     if configured.strip():
         return origin in {entry.strip() for entry in configured.split(",") if entry.strip()}
@@ -74,26 +72,9 @@ def origin_allowed(socket: WebSocket) -> bool:
     return origin == f"{scheme}://{socket.headers.get('host', '')}"
 
 
-def authenticate_soc_socket(socket: WebSocket) -> OperatorPrincipal | None:
-    token = _extract_token(socket, "X-Operator-Key")
-    if token is None:
-        try:
-            session = resolve_session(socket.cookies.get(COOKIE_NAME))
-        except (UnicodeError, ValueError):
-            return None
-        if session:
-            token = session[0]
-    principal = resolve_operator_token(token)
-    if principal:
-        return principal
-    if not config.operator_auth_enforced:
-        return OperatorPrincipal(
-            actor="operator:dashboard",
-            roles={"admin"},
-            tenant_id=config.default_tenant_id,
-            analyst_id=deterministic_analyst_id("operator:dashboard"),
-        )
-    return None
+def authenticate_soc_socket(socket: WebSocket) -> DashboardPrincipal:
+    """Every /ws/soc client gets the single shared dashboard principal (F6)."""
+    return dashboard_principal(socket)
 
 
 class SocketClosed(Exception):
@@ -104,7 +85,7 @@ class SocketClosed(Exception):
 @dataclass(eq=False)
 class SOCConnection:
     socket: WebSocket
-    principal: OperatorPrincipal
+    principal: DashboardPrincipal
     nonce: str | None = None
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -194,8 +175,6 @@ class SOCConnection:
             except ValidationError:
                 continue
             if isinstance(parsed, LogSearch):
-                if authenticate_soc_socket(self.socket) != self.principal or not self.principal.has_permission("events:read"):
-                    raise SocketClosed(1008)
                 try:
                     self.searches.put_nowait(parsed)
                 except asyncio.QueueFull:
@@ -300,7 +279,7 @@ async def soc_websocket(
     last_sequence: int | None = Query(default=None, ge=0),
 ) -> None:
     principal = authenticate_soc_socket(socket)
-    if principal is None or not principal.has_permission("events:read") or not origin_allowed(socket):
+    if not origin_allowed(socket):
         await socket.close(code=1008)
         return
     manager = getattr(socket.app.state, "soc_connections", None)

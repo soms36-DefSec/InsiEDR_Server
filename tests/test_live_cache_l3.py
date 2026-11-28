@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from server.api.deps import OperatorPrincipal
+from server.api.deps import DashboardPrincipal
 from server.monitoring.ingestion_metrics import ingestion_metrics
 from server.services import live_query_cache as lqc
 from server.services.event_query_service import EventQueryService
@@ -22,8 +22,8 @@ from tests.test_live_telemetry_l1 import (  # noqa: F401  (l1_env is a fixture)
     l1_env,
 )
 
-ALPHA_OP = OperatorPrincipal(actor="analyst-alpha", roles={"soc_analyst"}, tenant_id=ALPHA)
-BETA_OP = OperatorPrincipal(actor="analyst-beta", roles={"soc_analyst"}, tenant_id=BETA)
+ALPHA_OP = DashboardPrincipal(actor="analyst-alpha", tenant_id=ALPHA)
+BETA_OP = DashboardPrincipal(actor="analyst-beta", tenant_id=BETA)
 
 
 @pytest.fixture(autouse=True)

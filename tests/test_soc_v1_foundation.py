@@ -1,4 +1,4 @@
-"""Comprehensive Phase 1-3 P0 verification tests for v1 SOC API, RBAC, isolation, snapshots, and scheduler."""
+"""Phase 1-3 P0 verification tests for the v1 SOC API: one shared dashboard (F6), tenant isolation, snapshots, scheduler."""
 from __future__ import annotations
 
 import json
@@ -193,6 +193,13 @@ def _seed_event(
     conn.commit()
 
 
+def as_beta(call):
+    """Run one request as if the deployment's tenant were tenant-beta (tenant isolation checks)."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("INSIEDR_DEFAULT_TENANT_ID", "tenant-beta")
+        return call()
+
+
 @pytest.fixture
 def soc_env(monkeypatch, tmp_path):
     api_cache.clear()
@@ -200,15 +207,8 @@ def soc_env(monkeypatch, tmp_path):
     watermark_tracker._inflight.clear()
     watermark_tracker._committed.clear()
     watermark_tracker._watermark.clear()
-    monkeypatch.setenv(
-        "INSIEDR_OPERATOR_ROLES",
-        ";".join([
-            "viewer-alpha:soc_viewer@tenant-alpha",
-            "analyst-alpha:soc_analyst@tenant-alpha",
-            "analyst-beta:soc_analyst@tenant-beta",
-            "admin-alpha:admin@tenant-alpha",
-        ]),
-    )
+    # One shared dashboard (F6): it serves the deployment's default tenant.
+    monkeypatch.setenv("INSIEDR_DEFAULT_TENANT_ID", "tenant-alpha")
     monkeypatch.setenv("INSIEDR_EXPORTS_DIR", str(tmp_path / "exports"))
     storage, conn = _make_soc_storage()
     app = create_app(storage=storage, apply_migrations=False)
@@ -217,7 +217,7 @@ def soc_env(monkeypatch, tmp_path):
     conn.close()
 
 
-def test_strict_auth_and_rbac_enforcement(soc_env):
+def test_one_dashboard_needs_no_credentials_or_roles(soc_env):
     client, _, conn = soc_env
     now_iso = datetime.now(timezone.utc).isoformat()
     _seed_event(
@@ -234,53 +234,24 @@ def test_strict_auth_and_rbac_enforcement(soc_env):
         payload={"process_name": "powershell.exe", "secret_cmd": "whoami"},
     )
 
-    # 1. Unauthenticated access rejected with 401
-    assert client.post("/api/v1/events/search", json={}).status_code == 401
-    assert client.get("/api/v1/events/watermark").status_code == 401
-    assert client.get("/api/v1/saved-views").status_code == 401
-    assert client.get("/api/v1/endpoints").status_code == 401
-    assert client.get("/api/v1/alerts").status_code == 401
-    assert client.get("/api/v1/system/health").status_code == 401
+    # 1. No credentials needed for any dashboard read (F6). Some routes need backends this
+    #    SQLite fixture lacks, so only the absence of an auth rejection is asserted for those.
+    assert client.post("/api/v1/events/search", json={}).status_code == 200
+    assert client.get("/api/v1/saved-views").status_code == 200
+    for route in ("/api/v1/events/watermark", "/api/v1/endpoints", "/api/v1/alerts", "/api/v1/system/health"):
+        assert client.get(route).status_code not in (401, 403), route
 
-    # 2. soc_viewer can read metadata search but NOT search payload, write views, mutate alerts, or export
-    viewer_hdr = {"Authorization": "Bearer viewer-alpha"}
-    ok_search = client.post("/api/v1/events/search", json={"search": "WIN-ALPHA-1"}, headers=viewer_hdr)
+    # 2. Metadata and full-payload search both work for everyone
+    ok_search = client.post("/api/v1/events/search", json={"search": "WIN-ALPHA-1"})
     assert ok_search.status_code == 200
     assert len(ok_search.json()["items"]) == 1
-
-    denied_payload = client.post(
-        "/api/v1/events/search",
-        json={"search": "whoami", "search_scope": "payload"},
-        headers=viewer_hdr,
-    )
-    assert denied_payload.status_code == 403
-
-    denied_view = client.post(
-        "/api/v1/saved-views",
-        json={"view_name": "My View", "filters": {}},
-        headers=viewer_hdr,
-    )
-    assert denied_view.status_code == 403
-
-    denied_alert = client.patch(
-        "/api/v1/alerts/1",
-        json={"status": "triaged"},
-        headers=viewer_hdr,
-    )
-    assert denied_alert.status_code == 403
-
-    denied_export = client.post("/api/v1/exports", json={"format": "csv"}, headers=viewer_hdr)
-    assert denied_export.status_code == 403
-
-    # 3. soc_analyst CAN perform payload search, triage alerts, save views
-    analyst_hdr = {"Authorization": "Bearer analyst-alpha"}
-    ok_payload = client.post(
-        "/api/v1/events/search",
-        json={"search": "whoami", "search_scope": "payload"},
-        headers=analyst_hdr,
-    )
+    ok_payload = client.post("/api/v1/events/search", json={"search": "whoami", "search_scope": "payload"})
     assert ok_payload.status_code == 200
     assert len(ok_payload.json()["items"]) == 1
+
+    # 3. Writes are not role-gated any more
+    saved = client.post("/api/v1/saved-views", json={"view_name": "My View", "filters": {}})
+    assert saved.status_code in (200, 201)
 
 
 def test_strict_multitenant_isolation_and_snapshot_binding(soc_env):
@@ -316,37 +287,32 @@ def test_strict_multitenant_isolation_and_snapshot_binding(soc_env):
         payload={"device_id": "USB-BETA"},
     )
 
-    alpha_hdr = {"Authorization": "Bearer analyst-alpha"}
-    admin_alpha_hdr = {"Authorization": "Bearer admin-alpha"}
-    beta_hdr = {"Authorization": "Bearer analyst-beta"}
-
     # Client-supplied foreign tenant_id rejected 403
     spoof = client.post(
         "/api/v1/events/search",
         json={"tenant_id": normalize_tenant_id("tenant-beta")},
-        headers=alpha_hdr,
     )
     assert spoof.status_code == 403
 
     # Alpha only sees ALPHA-HOST, Beta only sees BETA-HOST
-    res_a = client.post("/api/v1/events/search", json={}, headers=alpha_hdr)
+    res_a = client.post("/api/v1/events/search", json={})
     assert res_a.status_code == 200
     hosts_a = [item["hostname"] for item in res_a.json()["items"]]
     assert hosts_a == ["ALPHA-HOST"]
     alpha_event_id = res_a.json()["items"][0]["event_id"]
     alpha_snap = res_a.json()["pagination"]["snapshot"]
 
-    res_b = client.post("/api/v1/events/search", json={}, headers=beta_hdr)
+    res_b = as_beta(lambda: client.post("/api/v1/events/search", json={}))
     assert res_b.status_code == 200
     hosts_b = [item["hostname"] for item in res_b.json()["items"]]
     assert hosts_b == ["BETA-HOST"]
 
     # Cross-tenant event detail access blocked 403
-    assert client.get(f"/api/v1/events/{alpha_event_id}", headers=beta_hdr).status_code == 403
-    assert client.get(f"/api/v1/events/{alpha_event_id}", headers=alpha_hdr).status_code == 200
+    assert as_beta(lambda: client.get(f"/api/v1/events/{alpha_event_id}")).status_code == 403
+    assert client.get(f"/api/v1/events/{alpha_event_id}").status_code == 200
 
     # Cross-tenant snapshot reuse blocked 403
-    cross_snap = client.post("/api/v1/events/search", json={"snapshot": alpha_snap}, headers=beta_hdr)
+    cross_snap = as_beta(lambda: client.post("/api/v1/events/search", json={"snapshot": alpha_snap}))
     assert cross_snap.status_code == 403
 
 
@@ -368,13 +334,11 @@ def test_snapshot_stability_prevents_page_drift_under_continuous_ingestion(soc_e
             collected_at=ts,
             payload={"file_path": f"C:\\work\\doc{idx}.txt"},
         )
-
-    hdr = {"Authorization": "Bearer analyst-alpha"}
     fixed_range = {
         "start": (base - timedelta(minutes=1)).isoformat(),
         "end": (base + timedelta(minutes=5)).isoformat(),
     }
-    p1 = client.post("/api/v1/events/search", json={"limit": 2, "time_range": fixed_range}, headers=hdr)
+    p1 = client.post("/api/v1/events/search", json={"limit": 2, "time_range": fixed_range})
     assert p1.status_code == 200
     b1 = p1.json()
     assert len(b1["items"]) == 2
@@ -403,7 +367,6 @@ def test_snapshot_stability_prevents_page_drift_under_continuous_ingestion(soc_e
         pn = client.post(
             "/api/v1/events/search",
             json={"limit": 2, "cursor": cur, "snapshot": snap, "time_range": fixed_range},
-            headers=hdr,
         )
         assert pn.status_code == 200
         bn = pn.json()
@@ -438,10 +401,6 @@ def test_saved_views_crud_and_alert_triage_and_export_lifecycle(soc_env):
     )
     conn.commit()
 
-    alpha_hdr = {"Authorization": "Bearer analyst-alpha"}
-    admin_alpha_hdr = {"Authorization": "Bearer admin-alpha"}
-    beta_hdr = {"Authorization": "Bearer analyst-beta"}
-
     # Saved views CRUD & tenant scoping
     create_res = client.post(
         "/api/v1/saved-views",
@@ -451,38 +410,35 @@ def test_saved_views_crud_and_alert_triage_and_export_lifecycle(soc_env):
             "columns": ["event_time", "hostname", "process_name"],
             "is_shared": True,
         },
-        headers=alpha_hdr,
     )
     assert create_res.status_code == 200
     view_id = create_res.json()["view_id"]
 
-    assert len(client.get("/api/v1/saved-views", headers=alpha_hdr).json()["items"]) == 1
-    assert client.get("/api/v1/saved-views", headers=beta_hdr).json()["items"] == []
-    assert client.delete(f"/api/v1/saved-views/{view_id}", headers=beta_hdr).status_code == 404
-    assert client.delete(f"/api/v1/saved-views/{view_id}", headers=alpha_hdr).status_code == 200
+    assert len(client.get("/api/v1/saved-views").json()["items"]) == 1
+    assert as_beta(lambda: client.get("/api/v1/saved-views")).json()["items"] == []
+    assert as_beta(lambda: client.delete(f"/api/v1/saved-views/{view_id}")).status_code == 404
+    assert client.delete(f"/api/v1/saved-views/{view_id}").status_code == 200
 
     # Alerts list + triage
-    alerts_res = client.get("/api/v1/alerts", headers=alpha_hdr)
+    alerts_res = client.get("/api/v1/alerts")
     assert alerts_res.status_code == 200
     assert alerts_res.json()["counts"]["high"] == 1
     alert_id = alerts_res.json()["items"][0]["alert_id"]
     patch_res = client.patch(
         f"/api/v1/alerts/{alert_id}",
         json={"status": "investigating", "note": "Reviewing process tree"},
-        headers=alpha_hdr,
     )
     assert patch_res.status_code == 200
-    assert client.get("/api/v1/alerts", headers=alpha_hdr).json()["items"][0]["status"] == "investigating"
+    assert client.get("/api/v1/alerts").json()["items"][0]["status"] == "investigating"
 
-    # Async export workflow (requires senior_analyst or admin; soc_analyst gets 403)
-    assert client.post("/api/v1/exports", json={"format": "csv", "max_rows": 100}, headers=alpha_hdr).status_code == 403
-    exp_res = client.post("/api/v1/exports", json={"format": "csv", "max_rows": 100}, headers=admin_alpha_hdr)
+    # Async export workflow (open to the shared dashboard)
+    exp_res = client.post("/api/v1/exports", json={"format": "csv", "max_rows": 100})
     assert exp_res.status_code == 202
     export_id = exp_res.json()["export_id"]
 
     status_data = None
     for _ in range(30):
-        st = client.get(f"/api/v1/exports/{export_id}", headers=admin_alpha_hdr)
+        st = client.get(f"/api/v1/exports/{export_id}")
         assert st.status_code == 200
         status_data = st.json()
         if status_data["status"] == "completed":
@@ -491,9 +447,9 @@ def test_saved_views_crud_and_alert_triage_and_export_lifecycle(soc_env):
 
     assert status_data is not None and status_data["status"] == "completed"
     assert status_data["row_count"] == 1
-    assert client.get(f"/api/v1/exports/{export_id}", headers=beta_hdr).status_code == 403
+    assert as_beta(lambda: client.get(f"/api/v1/exports/{export_id}")).status_code == 403
 
-    dl = client.get(status_data["download_url"], headers=admin_alpha_hdr)
+    dl = client.get(status_data["download_url"])
     assert dl.status_code == 200
     assert "WIN-EXP-01" in dl.text
 
@@ -553,11 +509,8 @@ def test_stage5_endpoint_sensor_health_api_and_tenant_scoping(soc_env):
         ]
     )
 
-    alpha_hdr = {"Authorization": "Bearer analyst-alpha"}
-    beta_hdr = {"Authorization": "Bearer analyst-beta"}
-
-    assert client.get("/api/v1/endpoints/ep-s5-ui/sensor-health", headers=beta_hdr).status_code == 404
-    res = client.get("/api/v1/endpoints/ep-s5-ui/sensor-health", headers=alpha_hdr)
+    assert as_beta(lambda: client.get("/api/v1/endpoints/ep-s5-ui/sensor-health")).status_code == 404
+    res = client.get("/api/v1/endpoints/ep-s5-ui/sensor-health")
     assert res.status_code == 200
     body = res.json()
     assert body["endpoint_id"] == "ep-s5-ui"
@@ -569,7 +522,7 @@ def test_stage5_endpoint_sensor_health_api_and_tenant_scoping(soc_env):
     assert by_col["print-monitor"]["status"] == "partial"
 
 
-def test_stage6_case_evidence_retrieval_audit_and_rbac(soc_env):
+def test_stage6_case_evidence_retrieval_and_audit(soc_env):
     client, storage, conn = soc_env
     conn.execute(
         "INSERT INTO agents (agent_id, tenant_id, hostname, status) VALUES (?, ?, ?, ?)",
@@ -577,25 +530,19 @@ def test_stage6_case_evidence_retrieval_audit_and_rbac(soc_env):
     )
     conn.commit()
 
-    viewer_hdr = {"Authorization": "Bearer viewer-alpha"}
-    alpha_hdr = {"Authorization": "Bearer analyst-alpha"}
-    beta_hdr = {"Authorization": "Bearer analyst-beta"}
-
     req_body = {
         "case_id": "CASE-777",
         "evidence_type": "file_metadata_hash",
         "target_path": r"C:\Work\Confidential.docx",
         "ttl_minutes": 45,
     }
-    assert client.post("/api/v1/endpoints/ep-case-1/case-evidence", json=req_body, headers=viewer_hdr).status_code == 403
-    assert client.post("/api/v1/endpoints/ep-case-1/case-evidence", json=req_body, headers=beta_hdr).status_code == 404
+    assert as_beta(lambda: client.post("/api/v1/endpoints/ep-case-1/case-evidence", json=req_body)).status_code == 404
     assert client.post(
         "/api/v1/endpoints/ep-case-1/case-evidence",
         json={"case_id": "", "evidence_type": "diagnostics"},
-        headers=alpha_hdr,
     ).status_code == 422
 
-    ok_res = client.post("/api/v1/endpoints/ep-case-1/case-evidence", json=req_body, headers=alpha_hdr)
+    ok_res = client.post("/api/v1/endpoints/ep-case-1/case-evidence", json=req_body)
     assert ok_res.status_code == 200
     data = ok_res.json()
     assert data["case_id"] == "CASE-777"
@@ -603,10 +550,10 @@ def test_stage6_case_evidence_retrieval_audit_and_rbac(soc_env):
     assert conn.execute("SELECT status FROM agent_tasks WHERE task_id = ?", (data["task_id"],)).fetchone() == ("pending",)
     assert conn.execute("SELECT status FROM command_audit_log WHERE task_id = ?", (data["task_id"],)).fetchone() == ("queued",)
 
-    audit_res = client.get("/api/v1/endpoints/ep-case-1/case-evidence/audit", headers=alpha_hdr)
+    audit_res = client.get("/api/v1/endpoints/ep-case-1/case-evidence/audit")
     assert audit_res.status_code == 200
     items = audit_res.json()["items"]
     assert len(items) == 1
     assert items[0]["case_id"] == "CASE-777"
     assert items[0]["evidence_type"] == "file_metadata_hash"
-    assert client.get("/api/v1/endpoints/ep-case-1/case-evidence/audit", headers=beta_hdr).status_code == 404
+    assert as_beta(lambda: client.get("/api/v1/endpoints/ep-case-1/case-evidence/audit")).status_code == 404

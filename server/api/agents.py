@@ -8,11 +8,11 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 from server.api.deps import (
     get_storage,
-    require_operator,
+    dashboard_principal,
     require_agent,
     verify_agent_identity,
     extract_client_ip,
-    OperatorPrincipal,
+    DashboardPrincipal,
     AgentPrincipal,
 )
 from server.config import config
@@ -70,12 +70,13 @@ async def _queue_task_with_audit(
     agent_id: str,
     command: str,
     params: dict[str, Any],
-    operator: OperatorPrincipal,
+    operator: DashboardPrincipal,
     request: Request,
 ) -> str:
+    # One shared dashboard (F6): the audit row records actor "dashboard" and the real client IP.
     actor_id = operator.actor
-    actor_role = list(operator.roles)[0] if operator.roles else "operator"
-    ip_address = extract_client_ip(request)
+    actor_role = operator.actor
+    ip_address = operator.client_ip or extract_client_ip(request)
     return await anyio.to_thread.run_sync(
         _sync_queue_task,
         storage,
@@ -94,7 +95,7 @@ async def get_agents(
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("endpoints:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """List registered fleet endpoints scoped to the caller's tenant."""
     if storage is None:
@@ -116,7 +117,7 @@ async def get_agents(
 async def get_agent_by_id(
     agent_id: str,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("endpoints:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """Retrieve detailed metadata and health for a single endpoint."""
     if storage is None:
@@ -405,7 +406,7 @@ async def isolate_agent(
     agent_id: str,
     request: Request,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:containment")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """
     Queue an immediate host network isolation task.
@@ -461,7 +462,7 @@ async def unisolate_agent(
     agent_id: str,
     request: Request,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:containment")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """
     Queue task to remove network containment firewall rules and restore normal connectivity.
@@ -503,7 +504,7 @@ async def terminate_agent_process(
     agent_id: str,
     request: Request,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:remediation")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """
     Queue remote malicious process termination by PID.
@@ -556,7 +557,7 @@ async def lock_agent_workstation(
     agent_id: str,
     request: Request,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:remediation")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """
     Queue immediate workstation console lock (Win32 LockWorkStation).
@@ -598,7 +599,7 @@ async def rollback_agent_files(
     agent_id: str,
     request: Request,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:remediation")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """
     Queue VSS snapshot creation or directory rollback against ransomware damage.
@@ -659,7 +660,7 @@ async def get_agent_tasks(
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """
     List historical remote tasks queued or executed for the agent.
@@ -687,7 +688,7 @@ async def get_agent_tasks(
 async def get_tamper_alerts(
     limit: int = Query(50, ge=1, le=500),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """Returns recent risk events where tamper_detector fired."""
     if storage is None:

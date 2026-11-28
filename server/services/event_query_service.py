@@ -11,7 +11,7 @@ from typing import Any
 from uuid import UUID
 
 from server.api.cache import api_cache
-from server.api.deps import OperatorPrincipal
+from server.api.deps import DashboardPrincipal
 from server.api.errors import (
     AnalyticsUnavailableError,
     ForbiddenError,
@@ -278,7 +278,7 @@ class EventQueryService:
     def _cache_key(
         self,
         prefix: str,
-        principal: OperatorPrincipal,
+        principal: DashboardPrincipal,
         plan: dict[str, Any],
         snapshot_seq: int,
         backend: str | None = None,
@@ -286,7 +286,6 @@ class EventQueryService:
         raw = json.dumps(
             {
                 "tenant": principal.tenant_id,
-                "perms": sorted(principal.permissions),
                 "plan": {k: v for k, v in plan.items() if k != "workload"},
                 "seq": snapshot_seq,
                 # The backend chosen for this request, not just the mode: a PostgreSQL result must never answer a
@@ -304,20 +303,19 @@ class EventQueryService:
     def _live_key(
         self,
         prefix: str,
-        principal: OperatorPrincipal,
+        principal: DashboardPrincipal,
         plan: dict[str, Any],
         *,
         backend: str | None = None,
         **extra: Any,
     ) -> str:
-        """Key for the shared live caches: tenant, permissions and normalized filters, never exact timestamps.
+        """Key for the shared live caches: tenant and normalized filters, never exact timestamps.
 
         ``backend`` is the backend routed for this request (L2), so entries never cross PostgreSQL/ClickHouse.
         """
         dropped = {"start_time", "end_time", "cursor", "snapshot", "workload"}
         parts = {
             "tenant": principal.tenant_id,
-            "perms": sorted(principal.permissions),
             "plan": {k: v for k, v in plan.items() if k not in dropped},
             "backend": backend or self.backend,
             "mode": self.mode,
@@ -329,7 +327,7 @@ class EventQueryService:
 
     def search_events(
         self,
-        principal: OperatorPrincipal,
+        principal: DashboardPrincipal,
         req: EventSearchRequest,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
@@ -946,7 +944,7 @@ class EventQueryService:
 
     def tail_events(
         self,
-        principal: OperatorPrincipal,
+        principal: DashboardPrincipal,
         req: EventSearchRequest,
         after_seq: int,
         limit: int = 200,
@@ -1259,7 +1257,7 @@ class EventQueryService:
             )
         return items, has_more, False
 
-    def get_event_detail(self, principal: OperatorPrincipal, event_id: str) -> dict[str, Any]:
+    def get_event_detail(self, principal: DashboardPrincipal, event_id: str) -> dict[str, Any]:
         clean_id = (event_id or "").strip()
         if not clean_id:
             raise ValidationError("event_id is required", status_code=422)
@@ -1371,7 +1369,7 @@ class EventQueryService:
     def _aggregate(
         self,
         prefix: str,
-        principal: OperatorPrincipal,
+        principal: DashboardPrincipal,
         plan: dict[str, Any],
         compute: Any,
     ) -> dict[str, Any]:
@@ -1404,7 +1402,7 @@ class EventQueryService:
         api_cache.set(cache_key, value, ttl=15.0)
         return value
 
-    def get_histogram(self, principal: OperatorPrincipal, req: EventAggregateRequest) -> dict[str, Any]:
+    def get_histogram(self, principal: DashboardPrincipal, req: EventAggregateRequest) -> dict[str, Any]:
         plan = compile_search_plan(principal, req)
         return self._aggregate(
             "histogram", principal, plan, lambda decision, rstatus: self._histogram_routed(plan, decision)
@@ -1665,7 +1663,7 @@ class EventQueryService:
 
     # ------------------------------------------------------------------ facets
 
-    def get_facets(self, principal: OperatorPrincipal, req: EventAggregateRequest) -> dict[str, Any]:
+    def get_facets(self, principal: DashboardPrincipal, req: EventAggregateRequest) -> dict[str, Any]:
         plan = compile_search_plan(principal, req)
         return self._aggregate(
             "facets", principal, plan, lambda decision, rstatus: self._facets_routed(plan, decision)

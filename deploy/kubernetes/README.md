@@ -55,7 +55,7 @@ Provision these Secrets separately with a cloud secret manager and an operator o
 
 | Name | Required keys or fields |
 |---|---|
-| `insiedr-runtime` | `INSIEDR_DATABASE_DSN`, `INSIEDR_REDIS_URL`, `INSIEDR_SECRET_KEY`, `INSIEDR_OPERATOR_ROLES` or `INSIEDR_OPERATOR_API_KEY`, and `INSIEDR_AGENT_TOKENS` or `INSIEDR_AGENT_BEARER_TOKEN`. For managed ClickHouse also set `INSIEDR_CLICKHOUSE_HOST`, `INSIEDR_CLICKHOUSE_PORT`, `INSIEDR_CLICKHOUSE_DB`, `INSIEDR_CLICKHOUSE_USER`, `INSIEDR_CLICKHOUSE_PASSWORD`, and `INSIEDR_CLICKHOUSE_SECURE=true`. |
+| `insiedr-runtime` | `INSIEDR_DATABASE_DSN`, `INSIEDR_REDIS_URL`, `INSIEDR_SECRET_KEY`, and `INSIEDR_AGENT_TOKENS` or `INSIEDR_AGENT_BEARER_TOKEN`. For managed ClickHouse also set `INSIEDR_CLICKHOUSE_HOST`, `INSIEDR_CLICKHOUSE_PORT`, `INSIEDR_CLICKHOUSE_DB`, `INSIEDR_CLICKHOUSE_USER`, `INSIEDR_CLICKHOUSE_PASSWORD`, and `INSIEDR_CLICKHOUSE_SECURE=true`. |
 | `insiedr-aes` | `key` containing the configured AES-256 key in an application-supported file format. |
 | `insiedr-hpke` | One `<key-id>.pem` or `<key-id>.key` per X25519 private key. The file stem identifies the key. |
 | `insiedr-soc-tls`, `insiedr-agent-tls` | `kubernetes.io/tls` Secrets containing the correct server certificate and private key. |

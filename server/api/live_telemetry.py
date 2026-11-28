@@ -8,7 +8,7 @@ import anyio
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
-from server.api.deps import get_storage, require_operator, OperatorPrincipal
+from server.api.deps import get_storage, dashboard_principal, DashboardPrincipal
 from server.api.errors import ServiceUnavailableError, ValidationError
 
 router = APIRouter(prefix='/api', tags=['Real-Time Streaming (SSE)'])
@@ -17,7 +17,7 @@ _clients = threading.BoundedSemaphore(64)
 
 @router.get('/telemetry/storage-health')
 async def storage_health(storage=Depends(get_storage),
-        operator: OperatorPrincipal=Depends(require_operator('operator:read'))):
+        operator: DashboardPrincipal=Depends(dashboard_principal)):
     if getattr(type(storage),'cache_revision',None) is None:
         return {'mode':'legacy','enabled':False}
     status=await anyio.to_thread.run_sync(storage.journal.stats)
@@ -92,7 +92,7 @@ async def bounded_stream(request, cache, cursor):
 
 @router.get('/events/live-telemetry')
 async def live_telemetry(request: Request, storage=Depends(get_storage),
-        operator: OperatorPrincipal=Depends(require_operator('operator:read'))):
+        operator: DashboardPrincipal=Depends(dashboard_principal)):
     cache = getattr(storage,'cache',None)
     if cache is None or cache.client is None:
         raise ServiceUnavailableError('live replay is unavailable; use existing telemetry polling')

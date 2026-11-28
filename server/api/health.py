@@ -6,7 +6,7 @@ from fastapi.responses import JSONResponse
 from server.config import config
 from server.plugin_registry import registry
 from server.api.events import broadcaster
-from server.api.deps import get_storage, get_task_queue, require_operator, OperatorPrincipal
+from server.api.deps import get_storage, get_task_queue, dashboard_principal, DashboardPrincipal
 from server.api.contracts import HealthResponse
 
 router = APIRouter(prefix="/api", tags=["System & Observability"])
@@ -16,7 +16,7 @@ bp = router  # Backward compatibility alias
 @router.get('/operations/health')
 @router.get('/v1/operations/health')
 def operations_health(request: Request, storage=Depends(get_storage),
-                      operator: OperatorPrincipal = Depends(require_operator('operator:read'))):
+                      operator: DashboardPrincipal = Depends(dashboard_principal)):
     from server.storage.operations import operations_snapshot
     import time
     import threading
@@ -158,7 +158,7 @@ def health(
 
 @router.post("/operations/pause-ingestion")
 @router.post("/v1/operations/pause-ingestion")
-def pause_ingestion(operator: OperatorPrincipal = Depends(require_operator("operator:write"))):
+def pause_ingestion(operator: DashboardPrincipal = Depends(dashboard_principal)):
     """Dynamically pause telemetry log ingestion on this server."""
     config.set_ingestion_enabled(False)
     return {
@@ -171,7 +171,7 @@ def pause_ingestion(operator: OperatorPrincipal = Depends(require_operator("oper
 
 @router.post("/operations/resume-ingestion")
 @router.post("/v1/operations/resume-ingestion")
-def resume_ingestion(operator: OperatorPrincipal = Depends(require_operator("operator:write"))):
+def resume_ingestion(operator: DashboardPrincipal = Depends(dashboard_principal)):
     """Dynamically resume telemetry log ingestion on this server."""
     config.set_ingestion_enabled(True)
     return {
@@ -186,7 +186,7 @@ def resume_ingestion(operator: OperatorPrincipal = Depends(require_operator("ope
 @router.get("/queue/metrics")
 def queue_metrics(
     task_queue=Depends(get_task_queue),
-    operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """Inspect status and depth of the task queue."""
     if task_queue is None:

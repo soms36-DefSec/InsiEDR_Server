@@ -1023,9 +1023,8 @@ def play(args):
                                  encoding="utf-8")
 
     with _ReplayHttpClient(timeout=30) as client:
-        operator_key = os.environ["INSIEDR_OPERATOR_API_KEY"]
-        preflight = client.get(base_url + "/api/v1/detection/ml/scenario/hosts",
-                               headers={"X-Operator-Key": operator_key})
+        # One shared dashboard (F6): dashboard routes need no operator key.
+        preflight = client.get(base_url + "/api/v1/detection/ml/scenario/hosts")
         preflight.raise_for_status()
         if preflight.json().get("run_id") != args.run_id:
             raise RuntimeError("Website is not serving the prepared scenario run")
@@ -1090,8 +1089,7 @@ def play(args):
                 time.sleep(args.interval)
             deadline = time.monotonic() + 45
             while True:
-                host_response = client.get(base_url + "/api/v1/detection/ml/scenario/hosts",
-                    headers={"X-Operator-Key": operator_key})
+                host_response = client.get(base_url + "/api/v1/detection/ml/scenario/hosts")
                 if host_response.status_code == 503:
                     if time.monotonic() >= deadline:
                         raise RuntimeError(f"Live ingestion verification stayed busy for {agent} (hosts endpoint)")
@@ -1103,8 +1101,7 @@ def play(args):
                 host = next((entry for entry in host_response.json()["hosts"] if entry["agent_id"] == agent), None)
                 event_at = _utc(host["live_at"]) if host and host.get("live_at") else None
                 explorer_response = client.get(base_url + "/api/v1/telemetry/explorer",
-                    params={"agent_id": agent, "start_time": started_at.isoformat(), "limit": 1},
-                    headers={"X-Operator-Key": operator_key})
+                    params={"agent_id": agent, "start_time": started_at.isoformat(), "limit": 1})
                 if explorer_response.status_code == 503:
                     if time.monotonic() >= deadline:
                         raise RuntimeError(f"Live ingestion verification stayed busy for {agent} (explorer endpoint)")

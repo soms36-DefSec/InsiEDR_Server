@@ -31,7 +31,7 @@ from server.ingestion.decompression import DecompressionError, decompress_bytes_
 from server.ingestion.models import batch_to_internal_payload
 from server.plugin_registry import registry
 from server.proto.codec import telemetry_batch_proto_to_model, wire_envelope_proto_to_dict
-from server.api.deps import authenticate_agent_request, verify_agent_identity
+from server.api.deps import authenticate_agent_request, is_https_request, verify_agent_identity
 from server.api.errors import AuthenticationError, ForbiddenError
 
 
@@ -285,16 +285,8 @@ async def _process_encrypted_request(req) -> tuple[int, dict[str, Any]]:
         except ValueError:
             pass
 
-    is_secure = getattr(req, "is_secure", False)
-    if not is_secure and hasattr(req, "url"):
-        is_secure = (req.url.scheme == "https")
-    # Only trust x-forwarded-proto if coming from a trusted local or internal reverse proxy peer
-    client_host = getattr(getattr(req, "client", None), "host", "") or ""
-    is_trusted_proxy = not client_host or client_host in ("127.0.0.1", "::1", "localhost", "testclient") or client_host.startswith(
-        ("10.", "172.16.", "172.17.", "172.18.", "172.19.", "172.20.", "172.21.", "172.22.", "172.23.", "172.24.", "172.25.", "172.26.", "172.27.", "172.28.", "172.29.", "172.30.", "172.31.", "192.168.")
-    )
-    if not is_secure and is_trusted_proxy and hasattr(req, "headers"):
-        is_secure = (req.headers.get("x-forwarded-proto", "").lower() == "https")
+    # x-forwarded-proto is trusted only from INSIEDR_TRUSTED_PROXIES or loopback (F7).
+    is_secure = is_https_request(req)
     if config.require_https and not is_secure:
         raise IngestError("HTTPS is required for telemetry ingestion", status_code=403)
 

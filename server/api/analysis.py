@@ -6,7 +6,7 @@ import anyio
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
 
-from server.api.deps import OperatorPrincipal, get_storage, require_operator
+from server.api.deps import DashboardPrincipal, get_storage, dashboard_principal
 from server.config import config
 from server.risk.presentation import annotate_risk_event
 from server.security.tenant_scope import DEFAULT_TENANT_ID, normalize_tenant_id
@@ -18,7 +18,7 @@ logger = logging.getLogger("insiedr.api.analysis")
 router = APIRouter(
     prefix="/api",
     tags=["Threat Intelligence & Analysis"],
-    dependencies=[Depends(require_operator("operator:read"))],
+    dependencies=[Depends(dashboard_principal)],
 )
 bp = router  # Backward compatibility alias
 
@@ -161,7 +161,7 @@ async def get_risk_events(
     limit: int = Query(500, ge=1, le=500),
     offset: int = Query(0, ge=0),
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("alerts:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """Returns paginated risk events for historical timeline views."""
     if storage is None:

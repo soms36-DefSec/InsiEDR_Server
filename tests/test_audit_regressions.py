@@ -207,7 +207,7 @@ def test_safe_keys_preserve_health_window_and_coverage_when_store_plaintext_fals
 
 
 def test_sensor_health_supports_collector_capabilities_and_last_etw_event_at(monkeypatch):
-    monkeypatch.setenv("INSIEDR_OPERATOR_ROLES", "analyst-a:soc_analyst@tenant-a")
+    monkeypatch.setenv("INSIEDR_DEFAULT_TENANT_ID", "tenant-a")
     storage, conn = _make_regression_storage()
     try:
         conn.execute(
@@ -258,7 +258,7 @@ def test_sensor_health_supports_collector_capabilities_and_last_etw_event_at(mon
 def test_case_evidence_audit_updates_status_on_agent_task_result(monkeypatch):
     agent_tok = "tok-case-agent-001"
     tid = normalize_tenant_id("tenant-case")
-    monkeypatch.setenv("INSIEDR_OPERATOR_ROLES", "analyst-c:soc_analyst@tenant-case")
+    monkeypatch.setenv("INSIEDR_DEFAULT_TENANT_ID", "tenant-case")
     monkeypatch.setenv("INSIEDR_AGENT_AUTH_ENFORCED", "true")
     monkeypatch.setenv("INSIEDR_AGENT_TOKENS", f"{agent_tok}:ep-case-audit")
     monkeypatch.setenv("INSIEDR_AGENT_TENANTS", "ep-case-audit:tenant-case")
@@ -406,7 +406,7 @@ def test_migrations_have_unique_prefixes_and_021_uses_pg_bigserial():
 
 
 def test_case_evidence_rejects_unknown_endpoint_before_any_db_insert(monkeypatch):
-    monkeypatch.setenv("INSIEDR_OPERATOR_ROLES", "analyst-u:soc_analyst@tenant-u")
+    monkeypatch.setenv("INSIEDR_DEFAULT_TENANT_ID", "tenant-u")
     storage, conn = _make_regression_storage()
     try:
         app = create_app(storage=storage, apply_migrations=False)
@@ -431,7 +431,7 @@ def test_case_evidence_rejects_unknown_endpoint_before_any_db_insert(monkeypatch
 
 def test_case_evidence_rolls_back_atomically_on_mid_transaction_error(monkeypatch):
     tid = normalize_tenant_id("tenant-rb")
-    monkeypatch.setenv("INSIEDR_OPERATOR_ROLES", "analyst-rb:soc_analyst@tenant-rb")
+    monkeypatch.setenv("INSIEDR_DEFAULT_TENANT_ID", "tenant-rb")
     storage, conn = _make_regression_storage()
     try:
         conn.execute(

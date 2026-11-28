@@ -4,7 +4,7 @@ import logging
 from fastapi import APIRouter, Depends, Request
 from server.api.responses import api_error
 from server.api.contracts import DashboardSummaryResponse, StatsResponse
-from server.api.deps import get_storage, require_operator, OperatorPrincipal
+from server.api.deps import get_storage, dashboard_principal, DashboardPrincipal
 from psycopg2.pool import PoolError
 from psycopg2.errors import QueryCanceled, LockNotAvailable
 from server.config import config
@@ -26,7 +26,7 @@ def _fleet_stats(storage, actor="anon"):
 @router.get("/stats", response_model=StatsResponse)
 @router.get("/v1/stats", response_model=StatsResponse)
 def get_stats(request: Request, storage=Depends(get_storage),
-              operator: OperatorPrincipal = Depends(require_operator("operator:read"))):
+              operator: DashboardPrincipal = Depends(dashboard_principal)):
     """Returns aggregated fleet overview stats, served from coordinated 90-second snapshots."""
     if storage is None:
         return api_error(
@@ -42,7 +42,7 @@ def get_stats(request: Request, storage=Depends(get_storage),
 @router.get("/dashboard-summary", response_model=DashboardSummaryResponse)
 @router.get("/v1/dashboard-summary", response_model=DashboardSummaryResponse)
 def dashboard_summary(include_stats: bool = True, storage=Depends(get_storage),
-                      operator: OperatorPrincipal = Depends(require_operator("operator:read"))):
+                      operator: DashboardPrincipal = Depends(dashboard_principal)):
     """Fleet overview with a complete hostname snapshot in pc_status.endpoints.
 
     The separate agents array remains a bounded list of agent registrations;

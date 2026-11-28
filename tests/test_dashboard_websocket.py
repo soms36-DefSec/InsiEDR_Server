@@ -18,24 +18,16 @@ def _soc_app() -> FastAPI:
     return app
 
 
-def test_soc_websocket_requires_operator_auth(monkeypatch):
-    monkeypatch.setenv("INSIEDR_OPERATOR_ROLES", "tok-t1:soc_analyst@tenant-alpha")
+def test_soc_websocket_connects_without_credentials(monkeypatch):
+    """One shared dashboard (F6): /ws/soc needs no token, cookie or role."""
     client = TestClient(_soc_app())
-    with pytest.raises(WebSocketDisconnect) as exc:
-        with client.websocket_connect("/ws/soc"):
-            pass
-    assert exc.value.code == 1008
+    with client.websocket_connect("/ws/soc") as ws:
+        hello = ws.receive_json()
+        assert hello["type"] in ("heartbeat", "resync.required")
 
 
-def test_soc_websocket_cookie_auth_enforces_origin_check(monkeypatch):
-    from server.api.operator_sessions import COOKIE_NAME, issue_session
-
-    monkeypatch.setenv("INSIEDR_SECRET_KEY", "test-ws-secret-key")
-    monkeypatch.setenv("INSIEDR_OPERATOR_ROLES", "tok-t1:soc_analyst@tenant-alpha")
-    token, _ = issue_session("tok-t1")
-
+def test_soc_websocket_rejects_cross_site_origin(monkeypatch):
     client = TestClient(_soc_app())
-    client.cookies.set(COOKIE_NAME, token)
     with pytest.raises(WebSocketDisconnect) as exc:
         with client.websocket_connect("/ws/soc", headers={"Origin": "https://evil.example"}):
             pass
@@ -43,10 +35,10 @@ def test_soc_websocket_cookie_auth_enforces_origin_check(monkeypatch):
 
 
 def test_soc_websocket_heartbeat_tenant_isolation_and_resync(monkeypatch):
-    monkeypatch.setenv("INSIEDR_OPERATOR_ROLES", "tok-alpha:soc_analyst@tenant-alpha;tok-beta:soc_analyst@tenant-beta")
+    monkeypatch.setenv("INSIEDR_DEFAULT_TENANT_ID", "tenant-alpha")
     client = TestClient(_soc_app())
 
-    with client.websocket_connect("/ws/soc", headers={"Authorization": "Bearer tok-alpha"}) as ws:
+    with client.websocket_connect("/ws/soc") as ws:
         hello = ws.receive_json()
         assert hello["type"] in ("heartbeat", "resync.required")
         assert hello["tenant_id"] == "6b92290b-4bb1-5b8d-835b-606fb4e55a40" or hello["tenant_id"]
@@ -73,9 +65,9 @@ def test_soc_websocket_heartbeat_tenant_isolation_and_resync(monkeypatch):
 
 
 def test_soc_websocket_rejects_oversized_or_binary_frames(monkeypatch):
-    monkeypatch.setenv("INSIEDR_OPERATOR_ROLES", "tok-alpha:soc_analyst@tenant-alpha")
+    monkeypatch.setenv("INSIEDR_DEFAULT_TENANT_ID", "tenant-alpha")
     client = TestClient(_soc_app())
-    with client.websocket_connect("/ws/soc", headers={"Authorization": "Bearer tok-alpha"}) as ws:
+    with client.websocket_connect("/ws/soc") as ws:
         ws.receive_json()
         ws.send_text("x" * (soc_ws.MAX_MESSAGE_BYTES + 10))
         with pytest.raises(WebSocketDisconnect) as exc:
@@ -86,22 +78,21 @@ def test_soc_websocket_rejects_oversized_or_binary_frames(monkeypatch):
 def test_soc_websocket_emits_resync_when_sequence_gaps_on_connect(monkeypatch):
     from server.security.tenant_scope import normalize_tenant_id
 
-    monkeypatch.setenv("INSIEDR_OPERATOR_ROLES", "tok-alpha:soc_analyst@tenant-alpha")
+    monkeypatch.setenv("INSIEDR_DEFAULT_TENANT_ID", "tenant-alpha")
     tid = normalize_tenant_id("tenant-alpha")
     cur_seq = notification_service.current_sequence(tid)
     client = TestClient(_soc_app())
 
     # Future last_sequence (> cur_seq) guarantees sequence_gap resync trigger
     with client.websocket_connect(
-        f"/ws/soc?last_sequence={cur_seq + 500}",
-        headers={"Authorization": "Bearer tok-alpha"},
+        f"/ws/soc?last_sequence={cur_seq + 500}"
     ) as ws:
         msg = ws.receive_json()
         assert msg["type"] == "resync.required"
         assert msg["reason"] == "sequence_gap"
 
 def test_soc_log_search_returns_rows_on_requesting_socket(monkeypatch):
-    monkeypatch.setenv("INSIEDR_OPERATOR_ROLES", "tok-alpha:soc_analyst@tenant-alpha")
+    monkeypatch.setenv("INSIEDR_DEFAULT_TENANT_ID", "tenant-alpha")
     client = TestClient(_soc_app())
 
     client.app.state.storage = object()
@@ -112,7 +103,7 @@ def test_soc_log_search_returns_rows_on_requesting_socket(monkeypatch):
         return {"items": [{"event_id": "example-usb"}]}
 
     monkeypatch.setattr(soc_ws.EventQueryService, "search_events", search)
-    with client.websocket_connect("/ws/soc", headers={"Authorization": "Bearer tok-alpha"}) as ws:
+    with client.websocket_connect("/ws/soc") as ws:
         tenant = ws.receive_json()["tenant_id"]
         ws.send_json({"type": "logs.search", "request_id": "42", "body": {"search": "usb"}})
         assert ws.receive_json() == {

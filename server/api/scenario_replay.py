@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException
 from psycopg2.errors import InvalidSchemaName, UndefinedTable
 
-from server.api.deps import OperatorPrincipal, get_storage, require_operator
+from server.api.deps import DashboardPrincipal, get_storage, dashboard_principal
 from server.config import config
 
 router = APIRouter(prefix="/api/v1/detection/ml/scenario", tags=["Scenario Replay"])
@@ -88,7 +88,7 @@ def _evidence_dates(raw: Any) -> list[Any]:
 
 
 @router.get("/hosts")
-def hosts(storage=Depends(get_storage), _operator: OperatorPrincipal = Depends(require_operator("operator:read"))):
+def hosts(storage=Depends(get_storage), _operator: DashboardPrincipal = Depends(dashboard_principal)):
     _enabled()
     with _connection(storage) as conn, conn.cursor() as cur:
         run = _latest_run(cur)
@@ -121,7 +121,7 @@ def hosts(storage=Depends(get_storage), _operator: OperatorPrincipal = Depends(r
 
 
 @router.get("/review-queue")
-def review_queue(storage=Depends(get_storage), _operator: OperatorPrincipal = Depends(require_operator("operator:read"))):
+def review_queue(storage=Depends(get_storage), _operator: DashboardPrincipal = Depends(dashboard_principal)):
     _enabled()
     with _connection(storage) as conn, conn.cursor() as cur:
         run = _latest_run(cur)
@@ -146,7 +146,7 @@ def review_queue(storage=Depends(get_storage), _operator: OperatorPrincipal = De
 
 @router.get("/endpoints/{agent_id}/trajectory")
 def trajectory(agent_id: str, storage=Depends(get_storage),
-               _operator: OperatorPrincipal = Depends(require_operator("operator:read"))):
+               _operator: DashboardPrincipal = Depends(dashboard_principal)):
     _enabled()
     with _connection(storage) as conn, conn.cursor() as cur:
         run = _latest_run(cur)
@@ -170,7 +170,7 @@ def trajectory(agent_id: str, storage=Depends(get_storage),
 
 @router.get("/events/{event_id}/provenance")
 def event_provenance(event_id: str, storage=Depends(get_storage),
-                     _operator: OperatorPrincipal = Depends(require_operator("operator:read"))):
+                     _operator: DashboardPrincipal = Depends(dashboard_principal)):
     _enabled()
     try:
         uuid.UUID(event_id)

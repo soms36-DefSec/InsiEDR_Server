@@ -199,51 +199,18 @@ def test_health_probes():
     assert ready_resp.json()["database"] == "ok"
 
 
-def test_operator_rbac_enforcement(monkeypatch):
-    """Verify operator actions enforce granular permissions (containment vs remediation)."""
+def test_containment_and_remediation_need_no_operator_credentials(monkeypatch):
+    """One shared dashboard (F6): isolate and terminate work without any key or role."""
     storage = HardenedMockStorage()
     app = create_app(storage=storage, apply_migrations=False)
     client = TestClient(app)
-
-    # Configure RBAC roles in config
     monkeypatch.setenv("INSIEDR_AUTH_ENFORCED", "1")
-    monkeypatch.setenv("INSIEDR_OPERATOR_ROLES", "containment-key:operator:containment;remed-key:operator:remediation")
 
-    # 1. Missing credentials fails with 401
-    resp_unauth = client.post("/api/agents/agent-alpha/isolate")
-    assert resp_unauth.status_code == 401
-    assert "type" in resp_unauth.json()  # RFC 7807 formatted
-
-    # 2. Remediation key attempting containment fails with 403
-    resp_forbidden = client.post(
-        "/api/agents/agent-alpha/isolate",
-        headers={"Authorization": "Bearer remed-key"},
-    )
-    assert resp_forbidden.status_code == 403
-
-    # 3. Containment key attempting containment succeeds
-    resp_ok = client.post(
-        "/api/agents/agent-alpha/isolate",
-        headers={"Authorization": "Bearer containment-key"},
-    )
+    resp_ok = client.post("/api/agents/agent-alpha/isolate")
     assert resp_ok.status_code == 200
-    assert resp_ok.json()["ok"] is True
     assert resp_ok.json()["status"] == "queued"
 
-    # 4. Containment key attempting remediation (terminate process) fails with 403
-    resp_term_forbidden = client.post(
-        "/api/agents/agent-alpha/terminate",
-        json={"pid": 1234},
-        headers={"Authorization": "Bearer containment-key"},
-    )
-    assert resp_term_forbidden.status_code == 403
-
-    # 5. Remediation key attempting terminate succeeds
-    resp_term_ok = client.post(
-        "/api/agents/agent-alpha/terminate",
-        json={"pid": 1234},
-        headers={"Authorization": "Bearer remed-key"},
-    )
+    resp_term_ok = client.post("/api/agents/agent-alpha/terminate", json={"pid": 1234})
     assert resp_term_ok.status_code == 200
     assert resp_term_ok.json()["status"] == "queued"
 
@@ -900,7 +867,6 @@ def test_production_auth_readiness_validation(monkeypatch):
     assert "Production readiness validation failed" in str(exc_info.value)
 
     # 3. Supplying valid production credentials allows startup
-    monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "prod-op-token-123")
     monkeypatch.setenv("INSIEDR_AGENT_BEARER_TOKEN", "prod-agent-token-456")
     monkeypatch.setenv("INSIEDR_SECRET_KEY", "prod-secret-key-super-secure")
     monkeypatch.setenv("INSIEDR_CORS_ORIGINS", "https://dashboard.example.com")
@@ -957,11 +923,10 @@ def test_production_hardening_insecure_defaults_rejected(monkeypatch):
     monkeypatch.setenv("INSIEDR_ALLOW_WILDCARD_CORS", "true")
     ServerConfig().validate_production_readiness()
 
-    # 7. Placeholder operator key rejection (e.g. from .env.example)
+    # 7. The dashboard has no operator key any more (F6): an old placeholder value is simply ignored.
     monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "REPLACE_WITH_STRONG_OPERATOR_API_KEY")
-    with pytest.raises(RuntimeError, match="INSIEDR_OPERATOR_API_KEY is set to an insecure placeholder"):
-        ServerConfig().validate_production_readiness()
-    monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "prod-op-token-123")
+    ServerConfig().validate_production_readiness()
+    monkeypatch.delenv("INSIEDR_OPERATOR_API_KEY", raising=False)
 
     # 8. Placeholder agent tokens rejection
     monkeypatch.setenv("INSIEDR_AGENT_TOKENS", "AGENT-001:REPLACE_WITH_AGENT_001_TOKEN")

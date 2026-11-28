@@ -24,9 +24,13 @@ key ID; the server rejects header/envelope mismatches. Payload identity is
 also checked after decryption. Encryption by itself is not sender
 authentication.
 
-Operator APIs use `X-Operator-Key`, `Authorization: Bearer ...`, or `X-API-Key`
-with configured operator credentials and roles. Sensitive reads require
-`operator:read`; containment and remediation use their respective roles.
+Dashboard APIs have no login, operator key or role (F6, owner decision
+2026-11-28): everyone who can reach them gets the same view and actions. They
+are protected at the network level by the nginx `DASHBOARD_ALLOW_CIDRS`
+allow-list, browser cross-site state-changing requests are rejected with 403,
+and every containment or remediation action is written to `command_audit_log`
+with `actor_id="dashboard"` and the real client IP. `/api/auth/session` no
+longer exists.
 
 **Error format:** API exceptions use the RFC 7807-style JSON envelope:
   ```json
@@ -80,8 +84,8 @@ or content are rejected.
 
 ## 3. Telemetry and Fleet APIs
 
-Sensitive analyst routes require operator authentication and the `operator:read`
-role. The principal collection endpoints are:
+These dashboard routes need no credentials (see section 1). The principal
+collection endpoints are:
 
 | Endpoint | Purpose | Bounds / pagination |
 |---|---|---|
@@ -106,7 +110,7 @@ with PostgreSQL rows.
 
 Agent-to-server endpoints include `POST /api/agent/heartbeat`,
 `POST /api/agent/task-result`, and `POST /api/agent/task-ack`. They authenticate
-the agent and bind requests to its configured identity. Operator task and
+the agent and bind requests to its configured identity. Dashboard task and
 containment routes include:
 
 * `GET /api/agents/{agent_id}/tasks`
@@ -114,7 +118,8 @@ containment routes include:
 * `POST /api/agents/{agent_id}/terminate`, `/lock`, and `/rollback`
 * `GET /api/agents/tamper-alerts`
 
-These require the appropriate operator read, containment, or remediation role.
+They need no credentials. The dashboard asks for confirmation before each
+action, and the server records it in `command_audit_log` with the client IP.
 
 ## 5. Streaming and Exports
 
@@ -140,6 +145,5 @@ XLSX is built as a workbook and has higher memory cost than streaming CSV/JSONL.
 * `GET /api/crypto/public-keys` publishes configured encryption key metadata.
 * OpenAPI and rendered docs are served at `/openapi.json`, `/docs`, and `/redoc`.
 
-Model review routes are under `/api/v1/detection/ml/` and require analyst or
-operator roles. Staging scenario-replay routes are conditional on deployment
+Model review routes are under `/api/v1/detection/ml/` and need no credentials. Staging scenario-replay routes are conditional on deployment
 configuration and are not part of the normal production API surface.

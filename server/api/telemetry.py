@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from server.api.errors import AnalyticsUnavailableError
-from server.api.deps import get_storage, require_operator, OperatorPrincipal
+from server.api.deps import get_storage, dashboard_principal, DashboardPrincipal
 from server.api.contracts import TelemetryExplorerResponse
 from server.storage.archive_objects import ArchiveUnavailable
 
@@ -31,7 +31,7 @@ async def get_telemetry_explorer(
     end_time: datetime | None = None,
     agent_id: str | None = None,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """
     Split-View Telemetry Explorer List Endpoint (Industrial CQRS Read Engine).
@@ -145,7 +145,7 @@ async def get_telemetry_explorer(
 async def get_telemetry_event_detail(
     event_id: str,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """
     On-Demand Deep Forensic Telemetry Drawer Endpoint.
@@ -210,7 +210,7 @@ async def get_telemetry_histogram(
     start_time: datetime | None = None,
     end_time: datetime | None = None,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     """Timestamped histogram snapshot; one bounded refresh across API workers."""
     from server.api.snapshots import snapshot

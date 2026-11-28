@@ -208,74 +208,16 @@ class ServerConfig:
         return normalize_tenant_id(os.environ.get("INSIEDR_DEFAULT_TENANT_ID"))
 
     @property
-    def operator_api_key(self) -> str | None:
-        return os.environ.get("INSIEDR_OPERATOR_API_KEY") or os.environ.get("OPERATOR_API_KEY")
+    def trusted_proxies(self) -> list[str]:
+        """CIDRs of reverse proxies whose X-Real-IP / X-Forwarded-For headers are trusted (F7).
 
-    @property
-    def operator_roles(self) -> dict[str, set[str]]:
+        Defaults to the Docker bridge networks only. It deliberately excludes the rest of
+        172.16.0.0/12 because the lab agents live on 172.16.x.
         """
-        Parses INSIEDR_OPERATOR_ROLES string formatted as
-        'token:role1,role2[@tenant_id];token2:role3[@tenant_id]'.
-        Defaults primary operator_api_key to {'admin'}.
-        """
-        roles_map: dict[str, set[str]] = {}
-        if self.operator_api_key:
-            roles_map[self.operator_api_key] = {"admin"}
-        raw = os.environ.get("INSIEDR_OPERATOR_ROLES", "")
-        if raw.strip():
-            for entry in raw.split(";"):
-                if ":" in entry:
-                    tok, rlist = entry.split(":", 1)
-                    tok = tok.strip()
-                    if "@" in rlist:
-                        rlist, _tenant = rlist.rsplit("@", 1)
-                    if tok:
-                        roles = {r.strip() for r in rlist.split(",") if r.strip()}
-                        roles_map[tok] = roles
-        return roles_map
-
-    @property
-    def operator_tenants(self) -> dict[str, str]:
-        """Map operator tokens to canonical tenant UUIDs."""
-        from server.security.tenant_scope import normalize_tenant_id
-
-        tenants_map: dict[str, str] = {}
-        default_tid = self.default_tenant_id
-        if self.operator_api_key:
-            tenants_map[self.operator_api_key] = default_tid
-
-        raw_roles = os.environ.get("INSIEDR_OPERATOR_ROLES", "")
-        if raw_roles.strip():
-            for entry in raw_roles.split(";"):
-                if ":" in entry:
-                    tok, rlist = entry.split(":", 1)
-                    tok = tok.strip()
-                    if tok:
-                        if "@" in rlist:
-                            _roles, tenant_part = rlist.rsplit("@", 1)
-                            tenants_map[tok] = normalize_tenant_id(tenant_part)
-                        else:
-                            tenants_map.setdefault(tok, default_tid)
-
-        raw_tenants = os.environ.get("INSIEDR_OPERATOR_TENANTS", "").strip()
-        if raw_tenants:
-            if raw_tenants.startswith("{") and raw_tenants.endswith("}"):
-                try:
-                    import json
-
-                    parsed = json.loads(raw_tenants)
-                    for tok, tid in parsed.items():
-                        if str(tok).strip():
-                            tenants_map[str(tok).strip()] = normalize_tenant_id(str(tid))
-                except Exception:
-                    pass
-            else:
-                for entry in raw_tenants.split(";"):
-                    if ":" in entry:
-                        tok, tid = entry.split(":", 1)
-                        if tok.strip():
-                            tenants_map[tok.strip()] = normalize_tenant_id(tid)
-        return tenants_map
+        raw = os.environ.get("INSIEDR_TRUSTED_PROXIES")
+        if raw is None or not raw.strip():
+            return ["172.17.0.0/16", "172.18.0.0/16", "172.19.0.0/16", "172.20.0.0/14"]
+        return [x.strip() for x in raw.split(",") if x.strip()]
 
     @property
     def agent_tenants(self) -> dict[str, str]:
@@ -322,19 +264,9 @@ class ServerConfig:
         """
         Whether strict authentication is enforced.
         Always True in production to eliminate permissive bypasses (audit finding I01).
-        In non-production, defaults to True for operator RBAC or when credentials are configured,
+        In non-production, defaults to True for agent authentication,
         unless explicitly disabled via INSIEDR_AUTH_ENFORCED=false.
         """
-        if self.is_production:
-            return True
-        raw = os.environ.get("INSIEDR_AUTH_ENFORCED")
-        if raw is not None:
-            return raw.lower() in ("1", "true", "yes", "on")
-        return True
-
-    @property
-    def operator_auth_enforced(self) -> bool:
-        """Whether operator/analyst dashboard authentication is enforced."""
         if self.is_production:
             return True
         raw = os.environ.get("INSIEDR_AUTH_ENFORCED")
@@ -413,15 +345,6 @@ class ServerConfig:
 
         if self.secret_key and is_placeholder(self.secret_key):
             errors.append("INSIEDR_SECRET_KEY is set to an insecure placeholder value")
-
-        if self.operator_api_key and is_placeholder(self.operator_api_key):
-            errors.append("INSIEDR_OPERATOR_API_KEY is set to an insecure placeholder value")
-
-        if self.operator_roles:
-            for tok in self.operator_roles:
-                if is_placeholder(tok):
-                    errors.append("INSIEDR_OPERATOR_ROLES contains an insecure placeholder token")
-                    break
 
         if self.agent_bearer_token and is_placeholder(self.agent_bearer_token):
             errors.append("INSIEDR_AGENT_BEARER_TOKEN is set to an insecure placeholder value")

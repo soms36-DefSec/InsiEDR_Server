@@ -206,13 +206,13 @@ def test_capacity_and_query_timeouts_are_retryable(failure, monkeypatch):
     ('/api/v1/endpoints', 'GET'),
     ('/api/v1/system/health', 'GET'),
 ])
-def test_dashboard_reads_require_existing_operator_auth(monkeypatch, route, method):
+def test_dashboard_reads_need_no_credentials(monkeypatch, route, method):
+    # One shared dashboard (F6): no login, even with agent auth enforced.
     monkeypatch.setenv('INSIEDR_AUTH_ENFORCED', 'true')
-    monkeypatch.setenv('INSIEDR_OPERATOR_ROLES', 'reader:soc_viewer')
     app = FastAPI()
     app.include_router(events_v1.router)
     app.include_router(endpoints_v1.router)
     app.include_router(system_v1.router)
     register_error_handlers(app)
     response = TestClient(app).request(method, route)
-    assert response.status_code == 401
+    assert response.status_code not in (401, 403)

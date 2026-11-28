@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from server.api.deps import OperatorPrincipal, extract_client_ip, get_storage, require_operator
+from server.api.deps import DashboardPrincipal, extract_client_ip, get_storage, dashboard_principal
 from server.api.errors import NotFoundError, ServiceUnavailableError
 from server.config import config
 from server.security.audit import record_audit_event
@@ -44,7 +44,7 @@ class ExportCreateRequest(BaseModel):
 def _run_export_job(
     export_id: str,
     storage: Any,
-    principal: OperatorPrincipal,
+    principal: DashboardPrincipal,
     req: ExportCreateRequest,
 ) -> None:
     pg = getattr(storage, "pg", storage)
@@ -139,7 +139,7 @@ async def start_export(
     body: ExportCreateRequest,
     request: Request,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("exports:create")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         raise ServiceUnavailableError("Storage is unavailable", status_code=503)
@@ -171,7 +171,6 @@ async def start_export(
         storage,
         tenant_id=operator.tenant_id,
         actor=operator.actor,
-        roles=operator.roles,
         action="export.create",
         resource_type="export",
         resource_id=export_id,
@@ -200,7 +199,7 @@ async def start_export(
 async def get_export_status(
     export_id: str,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("exports:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         raise ServiceUnavailableError("Storage is unavailable", status_code=503)
@@ -247,7 +246,7 @@ async def download_export(
     export_id: str,
     request: Request,
     storage=Depends(get_storage),
-    operator: OperatorPrincipal = Depends(require_operator("exports:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     if storage is None:
         raise ServiceUnavailableError("Storage is unavailable", status_code=503)
@@ -282,7 +281,6 @@ async def download_export(
         storage,
         tenant_id=operator.tenant_id,
         actor=operator.actor,
-        roles=operator.roles,
         action="export.download",
         resource_type="export",
         resource_id=export_id,

@@ -320,12 +320,15 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
     from fastapi.middleware.gzip import GZipMiddleware
     app.add_middleware(GZipMiddleware, minimum_size=1000)
 
+    # One shared dashboard with no login (F6): reject browser cross-site state-changing requests.
+    from server.security.same_origin import SameOriginMiddleware
+    app.add_middleware(SameOriginMiddleware)
+
     # Register centralized RFC 7807 JSON error handlers
     register_error_handlers(app)
 
     # Register API routers (v1 SOC APIs, WS /ws/soc, Agent Ingestion, Auth, Docs, Dashboard)
     from server.api.ingestion import admission_controller, router as ingestion_bp, ws_ingest_router
-    from server.api.auth import router as operator_auth_router
     from server.api.v1.websocket import SOCConnectionManager
     from server.api.model_review import router as model_review_router
     from server.api.endpoint_events import router as endpoint_events_router
@@ -339,7 +342,6 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
     app.include_router(ws_ingest_router)
     app.include_router(metrics_router)
     app.include_router(health_bp)
-    app.include_router(operator_auth_router)
     app.include_router(events_v1_router)
     app.include_router(endpoints_v1_router)
     app.include_router(alerts_v1_router)

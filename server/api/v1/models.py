@@ -4,7 +4,7 @@ from __future__ import annotations
 import anyio
 from fastapi import APIRouter, Depends
 
-from server.api.deps import OperatorPrincipal, get_storage, require_operator
+from server.api.deps import DashboardPrincipal, get_storage, dashboard_principal
 from server.models.registry import get_active_model, list_registered
 
 router = APIRouter(prefix="/api/v1/models", tags=["Model Registry v1"])
@@ -23,7 +23,7 @@ def _active_payload(storage) -> dict:
 @router.get("")
 async def list_models(
     storage=Depends(get_storage),
-    _operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    _operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     def _gather() -> dict:
         rows = list_registered(storage)
@@ -40,7 +40,7 @@ async def list_models(
 @router.get("/active")
 async def active_model(
     storage=Depends(get_storage),
-    _operator: OperatorPrincipal = Depends(require_operator("operator:read")),
+    _operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     model = await anyio.to_thread.run_sync(_active_payload, storage)
     return {"ok": True, "model": model}

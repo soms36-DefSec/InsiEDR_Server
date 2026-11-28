@@ -11,7 +11,7 @@ from typing import Any
 import anyio
 from fastapi import APIRouter, Depends, Request
 
-from server.api.deps import OperatorPrincipal, get_storage, get_task_queue, require_operator
+from server.api.deps import DashboardPrincipal, get_storage, get_task_queue, dashboard_principal
 from server.config import config
 from server.monitoring.ingestion_metrics import ingestion_metrics
 from server.services.query_scheduler import query_scheduler
@@ -100,7 +100,7 @@ async def system_health(
     request: Request,
     storage=Depends(get_storage),
     task_queue=Depends(get_task_queue),
-    operator: OperatorPrincipal = Depends(require_operator("health:read")),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     def _gather() -> dict[str, Any]:
         snap: dict[str, Any] = {}

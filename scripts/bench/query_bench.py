@@ -41,7 +41,7 @@ from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from server.api.deps import OperatorPrincipal  # noqa: E402
+from server.api.deps import DashboardPrincipal  # noqa: E402
 from server.api.errors import QueryBusyError  # noqa: E402
 from server.security.tenant_scope import normalize_tenant_id  # noqa: E402
 from server.services.event_query_service import EventQueryService, _collector_results_schema  # noqa: E402
@@ -245,7 +245,7 @@ def run_postgres(dsn: str, iterations: int, seed: int, clients: int = 0, refresh
 
 
 def _run_suite(storage: _Storage, iterations: int) -> dict[str, Any]:
-    principal = OperatorPrincipal(actor="bench", roles={"admin"}, tenant_id=normalize_tenant_id(TENANT))
+    principal = DashboardPrincipal(actor="bench", tenant_id=normalize_tenant_id(TENANT))
     svc = EventQueryService(storage)
     now = datetime.now(timezone.utc)
     window = {"start": now - timedelta(minutes=15), "end": now + timedelta(minutes=1)}
@@ -279,7 +279,7 @@ def _run_suite(storage: _Storage, iterations: int) -> dict[str, Any]:
 
 def _run_fan_out(storage: _Storage, clients: int, refreshes: int) -> dict[str, Any]:
     """N dashboards refresh at once after each announced commit; count database queries and request latency."""
-    principal = OperatorPrincipal(actor="bench", roles={"admin"}, tenant_id=normalize_tenant_id(TENANT))
+    principal = DashboardPrincipal(actor="bench", tenant_id=normalize_tenant_id(TENANT))
     tid = normalize_tenant_id(TENANT)
     svc = EventQueryService(storage)
     counter = {"n": 0}

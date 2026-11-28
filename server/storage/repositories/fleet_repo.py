@@ -812,6 +812,7 @@ class FleetRepository:
         signature: str | None,
         requested_at: str,
         expires_at: str,
+        ip_address: str | None = None,
     ) -> None:
         """Atomically persist dispatch task, command audit log, and case_evidence_audit in ONE transaction."""
         with self.pg.connection() as conn:
@@ -830,7 +831,7 @@ class FleetRepository:
                         task_id=task_id,
                         actor=operator_id,
                         role=actor_role,
-                        ip_address=None,
+                        ip_address=ip_address,
                         ensure_agent_exists=False,
                     )
                     cur.execute(

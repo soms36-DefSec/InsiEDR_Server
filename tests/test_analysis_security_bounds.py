@@ -7,10 +7,10 @@ from fastapi import Request
 from fastapi.routing import APIRoute
 
 from server.api.analysis import router
-from server.api.errors import AuthenticationError
+from server.api.deps import DashboardPrincipal
 
 
-def test_analysis_router_requires_operator_authentication(monkeypatch):
+def test_analysis_router_uses_the_shared_dashboard_principal(monkeypatch):
     monkeypatch.setenv("INSIEDR_AUTH_ENFORCED", "true")
     dependency = router.dependencies[0].dependency
     auth_routes = [route for route in router.routes if isinstance(route, APIRoute)]
@@ -23,8 +23,9 @@ def test_analysis_router_requires_operator_authentication(monkeypatch):
         "type": "http", "method": "GET", "path": "/api/analysis",
         "headers": [], "query_string": b"",
     })
-    with pytest.raises(AuthenticationError):
-        dependency(request)
+    principal = dependency(request)
+    assert isinstance(principal, DashboardPrincipal)
+    assert principal.actor == "dashboard"
 
 
 def _route_limit(route: APIRoute) -> int | None:
