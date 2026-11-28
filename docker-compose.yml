@@ -297,6 +297,9 @@ services:
       - ./nginx/certs:/etc/nginx/certs
       - ./nginx/entrypoint.sh:/entrypoint.sh:ro
     entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    environment:
+      # F6: CIDRs allowed to open the dashboard (no login). Unset = everyone, with a warning.
+      DASHBOARD_ALLOW_CIDRS: ${DASHBOARD_ALLOW_CIDRS:-}
     networks: [edge]
     depends_on:
       backend:
