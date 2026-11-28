@@ -18,19 +18,19 @@ Java (Elasticsearch, Spark, Flink) is out. Heavy jobs run at night. Storage on t
 
 ### RAM budget (container limits)
 
-| Service | Today | After this plan |
+| Service | Before E1 | Set in compose (E1/E2) |
 |---|---|---|
-| PostgreSQL | 2.0 GB | 2.0 GB |
-| ClickHouse | 3.5 GB | 3.5 GB |
-| Redis | 1.5 GB | 1.0 GB (maxmemory is 512 MB; 1 GB limit is enough) |
-| Backend (FastAPI) | 1.8 GB | 1.8 GB |
-| nginx | 0.25 GB | 0.25 GB |
-| Kafka (overlay) | 1.0 GB | 1.0 GB |
-| Prometheus + Grafana + exporters | n/a | 1.0 GB |
-| MinIO (cold storage) | n/a | 0.5 GB |
-| Auto-heal watcher + scheduler | n/a | 0.1 GB |
-| Model worker (nightly only, ~01:00 UTC) | n/a | 2.0 GB peak, 0 the rest of the day |
-| **Total** | **≈ 10 GB** | **≈ 11.2 GB steady, ≈ 13.2 GB nightly peak** |
+| PostgreSQL | 2.0 GB | 2048 MiB |
+| ClickHouse | 3.5 GB | 3584 MiB |
+| Redis | 1.5 GB | 1024 MiB (maxmemory 512 MB; E1 lowered the limit) |
+| Backend (FastAPI) | 1.8 GB | 1792 MiB |
+| nginx | 0.25 GB | 256 MiB |
+| Kafka (overlay) | 1.0 GB | 1024 MiB (+ `kafka-init` one-shot 256 MiB) |
+| Monitoring overlay | n/a | 992 MiB: Prometheus 384, Grafana 256, cAdvisor 160, node-exporter 64, postgres-exporter 64, redis-exporter 32, blackbox-exporter 32 |
+| MinIO (sds profile) | n/a | 512 MiB (+ `minio-init` one-shot 128 MiB) |
+| Auto-heal watcher | n/a | 64 MiB (scheduler not added yet, F3) |
+| Model worker (nightly only, ~01:00 UTC) | n/a | not added yet (2.0 GB peak planned) |
+| **Total** | **≈ 10 GB** | **8768 MiB base; 10784 MiB (≈ 10.5 GiB) with Kafka + monitoring; 11296 MiB (≈ 11.0 GiB) with MinIO too. ≈ 13 GiB nightly peak once the model worker lands** |
 
 This leaves about 2.5–3 GB of headroom for the OS and page cache. Rule: no new always-on service is added
 without updating this table. Every service must have `mem_limit`, a healthcheck and log rotation.
@@ -355,6 +355,14 @@ Each item is sized for one chat session.
   Add the `model-worker` and scheduler services. Document the overlay order
   (`-f docker-compose.yml -f docker-compose.kafka.yml [-f docker-compose.sds.yml]`).
 
+> **Status: done in 16654ce + 43129d6** (compose part). Removed the backend bind mounts of `./server/dashboard/dist` and
+> `./server/storage/telemetry_queries.py`. The image is the source of truth: Dockerfile stage 1 builds the current
+> frontend from `frontend/` alone (checked with Node 24 + `npm ci && npm run build`), so `docker compose up -d --build`
+> is the whole deploy, and the L1/L2/L3/L4 deploy notes are updated. `Dockerfile.backend` and `Dockerfile.frontend`
+> are **kept**: the CI `images` job builds `Dockerfile.$COMPONENT` and pushes them for `deploy/kubernetes` (E8), and
+> `tests/test_protobuf_ingest.py` checks `Dockerfile.backend`. The overlay order is documented at the top of
+> `docker-compose.yml`. The model-worker and scheduler services stay with F3.
+
 ### F18 (P2): Architecture documentation does not match the code
 - **Where:** `docs/ARCHITECTURE.md` §2 claims "8x ML background workers" via `task_queue.py`. The task queue
   handles only `webhook_alert`, and `app.state.ml_executor` is always `None`. The ML boundary description also omits the
@@ -390,6 +398,20 @@ These come after the core pipeline fixes. Each is sized for one chat and checked
 - **Accept when:** killing the backend process or making its health endpoint fail causes a restart within 60 s,
   and the stack comes back after a VM reboot.
 
+> **Status: done in 16654ce + 43129d6.** `autoheal` (`willfarrell/autoheal:1.2.0`, 64 MiB, `network_mode: none`, read-only
+> socket mount) restarts containers labelled `autoheal=true` when they turn unhealthy. It checks every 10 s and
+> waits 120 s after its own start, and `autoheal.stop.timeout` matches each service's grace period. Every long-running
+> service in the base, Kafka, SDS and monitoring files has a healthcheck, `mem_limit`, `restart` and json-file
+> rotation. One-shot jobs (`kafka-init`, `minio-init`) use `restart: "no"` and `healthcheck: disable`. The backend
+> healthcheck is now `/api/health/live` every 15 s with 3 retries, so a blocked event loop is restarted in about 60 s.
+> A database outage fails readiness only, which raises an alert instead of a restart loop. PostgreSQL and ClickHouse
+> `start_period` values were raised to 600 s and 300 s so crash recovery on the HDD is never interrupted. Also added:
+> `deploy/systemd/insiedr.service` (boot), `insiedr-backup.{service,timer}` (03:00) with install steps in
+> `deploy/systemd/README.md`, `scripts/ops/backup.sh` (`pg_dump -Fc` verified with `pg_restore --list`, ClickHouse
+> `BACKUP DATABASE ... TO File('/backups/...')` through `deploy/clickhouse/backups.xml`, and config/keys, each
+> keeping the newest `KEEP` copies), and the runbook `scripts/ops/restore.md`. Set `INSIEDR_BACKUP_DIR` in `.env`
+> to a directory on another disk. Not run here: no Docker on the dev PC.
+
 ### E2: Monitoring with Prometheus and Grafana (about 1 GB)
 - **Plan:**
   1. Add Prometheus (15-day retention, 30 s scrape interval) and Grafana to compose on an internal network.
@@ -401,6 +423,21 @@ These come after the core pipeline fixes. Each is sized for one chat and checked
   4. Add alert rules for: container RAM above 90% of its limit, disk above 80%, outbox older than 5 min, any Kafka
      partition paused longer than 2 min, no telemetry from any agent for 15 min, and the nightly model job failing.
 - **Accept when:** every panel shows data, and stopping ClickHouse fires an alert.
+
+> **Status: done in 16654ce + 43129d6.** `docker-compose.monitoring.yml` adds Prometheus v3.1.0 (15 d / 5 GB retention, 30 s
+> scrape), Grafana 11.4.0, node-exporter, a trimmed cAdvisor (CPU, memory and OOM metrics only), postgres-exporter
+> (with `deploy/monitoring/postgres-exporter/queries.yaml` for outbox backlog, oldest-row age, quarantine rows, risk
+> events per hour and agent last-seen), redis-exporter and blackbox-exporter (readiness and liveness probes). The
+> monitoring network is internal and only nginx, backend and ClickHouse join it. ClickHouse :9363 is enabled by
+> `deploy/clickhouse/prometheus.xml`, mounted by the overlay. nginx returns 404 for `/internal/` and proxies
+> `/grafana/` behind `dashboard-allow.conf`. Grafana has anonymous access off, its admin password comes from
+> `GRAFANA_ADMIN_PASSWORD` in `.env`, and its datasource and dashboards are provisioned from `deploy/monitoring/grafana/`
+> ("InsiEDR Pipeline" and "InsiEDR Host and Containers"). Alerts are in `deploy/monitoring/prometheus/alerts.yml`.
+> New additive metrics: `kafka_paused_partitions` and `kafka_paused_max_seconds`, plus
+> `insiedr_event_query_duration_seconds{kind,backend}` (L2). Gaps: Kafka consumer lag isn't exported (F11).
+> There is no Alertmanager, so alerts show in Prometheus and Grafana but notify nobody. The nightly-model-job alert
+> waits for F3. Start with `docker compose -f docker-compose.yml [-f docker-compose.kafka.yml]
+> -f docker-compose.monitoring.yml up -d`. Not run here: no Docker or promtool on the dev PC.
 
 ### E3: ClickHouse storage tuning
 - **Plan:**
@@ -611,8 +648,7 @@ efficiently on the 16 GB HDD host. The model is out of scope here.
 > migration on ClickHouse 24.3 (`ADD PROJECTION IF NOT EXISTS`, codec changes), that `EXPLAIN indexes = 1` picks
 > `p_tenant_time` for the search, and PostgreSQL p95.
 > **Deploy (SASTRA VM):**
-> 1. Rebuild the dashboard on the host (`cd frontend && npm ci && npm run build && cd ..`), then
->    `docker compose up -d --build`. Migration 003 runs when the backend connects to ClickHouse; every statement is
+> 1. `docker compose up -d --build` (since F17 the image builds the dashboard; no host build). Migration 003 runs when the backend connects to ClickHouse; every statement is
 >    metadata-only and should finish in seconds. Check: `docker compose exec clickhouse clickhouse-client -q
 >    "SELECT name FROM insiedr_analytics.ch_schema_migrations"` lists `003_telemetry_events_time_order.sql`.
 > 2. Optional, when the HDD is quiet: build the projection for existing data one month at a time (each is a
@@ -665,8 +701,8 @@ efficiently on the 16 GB HDD host. The model is out of scope here.
 > **PostgreSQL numbers are unmeasured** (no PostgreSQL in the dev environment).
 > **Deploy:** no migration and no new service. Optional settings in `.env.example` (`INSIEDR_LIVE_CACHE_SECONDS=1`,
 > `INSIEDR_LIVE_AGGREGATE_CACHE_SECONDS=15`, `INSIEDR_LIVE_CACHE_MAX_ENTRIES=64`,
-> `INSIEDR_WATERMARK_REFRESH_SECONDS=3`). Rebuild the dashboard on the host as for L5
-> (`cd frontend && npm ci && npm run build`), then `docker compose up -d --build`. The caches are per process; if the
+> `INSIEDR_WATERMARK_REFRESH_SECONDS=3`). Run `docker compose up -d --build` (since F17 the image builds the
+> dashboard; no host build). The caches are per process; if the
 > backend ever runs more than one uvicorn worker, each worker coalesces only its own requests.
 - Single-flight plus a 1 s shared cache for the **live first page and tail per tenant and filter**, so 10 open
   dashboards cause one query instead of ten.
@@ -706,8 +742,7 @@ efficiently on the 16 GB HDD host. The model is out of scope here.
 > ClickHouse 24.3 accepts the two-rule `TTL ... WHERE` on `risk_events`/`anomalies`, and that `system.tables` shows the
 > new TTLs.
 > **Deploy (SASTRA VM):**
-> 1. Rebuild the dashboard on the host (`cd frontend && npm ci && npm run build && cd ..`), then
->    `docker compose up -d --build`. PostgreSQL migration 024 runs at backend start: `DROP INDEX` on the partitioned
+> 1. `docker compose up -d --build` (since F17 the image builds the dashboard; no host build). PostgreSQL migration 024 runs at backend start: `DROP INDEX` on the partitioned
 >    index takes `ACCESS EXCLUSIVE` on `collector_results` and all its partitions until commit; the drop itself only
 >    unlinks files (well under a second), but it must wait for running queries on the table. `lock_timeout = 5s`
 >    makes it fail fast instead of blocking ingest behind a long query; the backend then fails its startup migration
@@ -749,9 +784,7 @@ efficiently on the 16 GB HDD host. The model is out of scope here.
 > `useLiveEvents.test.tsx`. The 2 s end-to-end check needs the running stack.
 >
 > **Deploy steps for L1 + L5 (SASTRA VM):**
-> 1. Build the dashboard on the host. `docker-compose.yml` bind-mounts the host's `./server/dashboard/dist` over
->    the image's built dashboard (F17), so the image build alone does not update it:
->    `cd frontend && npm ci && npm run build && cd ..`
+> 1. ~~Build the dashboard on the host~~ (since F17 the image builds the dashboard; this step is no longer needed).
 > 2. `docker compose up -d --build`. Migration 023 runs at backend startup. Adding the columns is metadata-only,
 >    but the two `CREATE INDEX` statements on the partitioned parent block inserts into `collector_results` while
 >    they build (seconds to minutes at lab scale). For a much larger table, first run
@@ -873,8 +906,8 @@ prepares inputs, runs the model in isolation, validates outputs, stores them and
 
 **Phase C: reliability and operations**
 8. **F10 + F11**: harden the event loop and Kafka
-9. **E1 + F17**: auto-heal, healthchecks, boot unit, backups and compose cleanup
-10. **E2**: Prometheus and Grafana
+9. ~~**E1 + F17**~~: auto-heal, healthchecks, boot unit, backups and compose cleanup (done: 16654ce + 43129d6)
+10. ~~**E2**~~: Prometheus and Grafana (done: 16654ce + 43129d6)
 
 **Phase D: model and storage**
 11. **Phase M (M1–M7)**: model integration layer, server side only. Split into M1+M2+M7, then M3+M4, then M5+M6.
