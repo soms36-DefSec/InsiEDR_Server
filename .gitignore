@@ -66,3 +66,6 @@ desktop.ini
 
 # Large raw datasets
 model/INPUT_LOGS/
+
+# E1 local backup target (default INSIEDR_BACKUP_DIR)
+/backups/

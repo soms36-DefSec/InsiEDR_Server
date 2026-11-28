@@ -29,6 +29,7 @@ from server.services.filter_compiler import (
     collector_names_for_event_type,
     compile_search_plan,
 )
+from server.monitoring.ingestion_metrics import ingestion_metrics
 from server.services.query_scheduler import query_scheduler
 from server.services.snapshot_service import issue_snapshot_token, verify_snapshot_token
 from server.services import telemetry_router as router
@@ -481,6 +482,7 @@ class EventQueryService:
 
         snapshot_token = plan["snapshot"] or issue_snapshot_token(tenant_id, snapshot_seq)
         elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
+        ingestion_metrics.observe_query("search", backend, elapsed_ms / 1000.0)  # E2 / L2 latency by backend
         lag_ms = max(0, (latest_seq - snapshot_seq) * 50)
         if items:
             try:
