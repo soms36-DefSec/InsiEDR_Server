@@ -365,9 +365,19 @@ class ClickHouseStorage:
                               'telemetry_events', 'process_events', 'network_events'):
                     self._client.command(
                         f'ALTER TABLE {table} MODIFY SETTING non_replicated_deduplication_window = 10000')
-                if os.environ.get("INSIEDR_CH_ENDPOINT_EVENTS_ENABLED", "false").lower() in ("1", "true", "yes"):
-                    from server.storage.clickhouse_migrations import apply_clickhouse_migrations
-                    apply_clickhouse_migrations(self._client, database=self.database)
+                # Numbered migrations (003+: telemetry_events projection, codecs and hourly rollup, audit L2/E3)
+                # always run; the endpoint_events ones stay opt-in.
+                from server.storage.clickhouse_migrations import (
+                    ENDPOINT_EVENTS_MIGRATIONS,
+                    apply_clickhouse_migrations,
+                )
+                ee_enabled = os.environ.get("INSIEDR_CH_ENDPOINT_EVENTS_ENABLED", "false").lower() in ("1", "true", "yes")
+                applied = apply_clickhouse_migrations(
+                    self._client, database=self.database,
+                    skip=None if ee_enabled else ENDPOINT_EVENTS_MIGRATIONS,
+                )
+                if applied:
+                    logger.info("Applied ClickHouse migrations: %s", ", ".join(applied))
                 logger.info("ClickHouse schema verified and up to date in '%s'.", self.database)
 
                 # Automatic backfill of historical collector_results into telemetry_events
@@ -617,6 +627,7 @@ class ClickHouseStorage:
         network_event_rows = []
 
         from server.storage.clickhouse_telemetry_queries import extract_summary_preview
+        from server.storage.telemetry_projection import project_collector_row
 
         collector_seen_counts: Dict[str, int] = {}
         risk_seen_counts: Dict[str, int] = {}
@@ -648,6 +659,17 @@ class ClickHouseStorage:
                 col_id = str(uuid.uuid5(uuid.NAMESPACE_OID, col_suffix))
             preview = extract_summary_preview(collector_name, payload_data)
             soc_fields = extract_soc_fields(collector_name, status, payload_data, payload_id=str(payload_id))
+            # Same projection as PostgreSQL collector_results (migration 023), so both stores show identical rows.
+            projection = project_collector_row(
+                collector_name, status, payload_data,
+                collector_collected_at=cr.get("collected_at"),
+                payload_collected_at=decrypted_payload.get("collected_at"),
+                received_at=now_dt,
+                username=username_val,
+                payload_id=str(payload_id),
+                ingested_at=now_dt,
+            )
+            event_dt = _format_dt(projection["event_time"]) or col_collected_dt
 
             col_row = {
                 "id": col_id,
@@ -677,22 +699,25 @@ class ClickHouseStorage:
                 "payload_id": str(payload_id),
                 "agent_id": str(agent_id or ""),
                 "collector_name": collector_name,
-                "timestamp": col_collected_dt,
+                # timestamp (sort/partition key) and event_time (projection key) are always equal.
+                "timestamp": event_dt,
+                "event_time": event_dt,
                 "ingest_time": now_dt,
+                "ingested_at": _format_dt(projection["ingested_at"]) or now_dt,
                 "ingest_seq": effective_seq,
                 "hostname": hostname_val,
-                "username": username_val,
+                "username": projection["username"],
                 "status": status,
-                "event_action": soc_fields["event_action"],
-                "severity": soc_fields["severity"],
-                "process_name": soc_fields["process_name"],
-                "file_path": soc_fields["file_path"],
-                "dest_ip": soc_fields["dest_ip"],
-                "file_hash": soc_fields["file_hash"],
-                "process_guid": soc_fields["process_guid"],
-                "usb_device_id": soc_fields["usb_device_id"],
+                "event_action": projection["event_action"],
+                "severity": projection["severity"],
+                "process_name": projection["process_name"],
+                "file_path": projection["file_path"] or "",
+                "dest_ip": projection["dest_ip"] or "",
+                "file_hash": projection["file_hash"] or "",
+                "process_guid": projection["process_guid"] or "",
+                "usb_device_id": projection["usb_device_id"] or "",
                 "correlation_id": soc_fields["correlation_id"],
-                "summary_preview": preview,
+                "summary_preview": projection["summary_preview"],
                 "raw_payload_json": _json_str(payload_data),
                 "tenant_id": effective_tenant,
             }

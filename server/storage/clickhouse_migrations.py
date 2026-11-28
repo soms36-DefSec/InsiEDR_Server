@@ -10,6 +10,8 @@ from typing import Any
 from server.storage.migration_runner import split_sql_statements
 
 DEFAULT_CH_MIGRATIONS_DIR = Path(__file__).resolve().parent / "clickhouse_migrations"
+#: Migrations for the opt-in endpoint_events schema; applied only when INSIEDR_CH_ENDPOINT_EVENTS_ENABLED is set.
+ENDPOINT_EVENTS_MIGRATIONS = frozenset({"001_endpoint_events.sql", "002_events_hourly_mv.sql"})
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
 
@@ -32,14 +34,20 @@ def apply_clickhouse_migrations(
     migrations_dir: str | Path = DEFAULT_CH_MIGRATIONS_DIR,
     *,
     dry_run: bool = False,
+    skip: frozenset[str] | set[str] | None = None,
 ) -> list[str]:
-    """Apply pending *.sql migrations to ClickHouse in deterministic filename order."""
+    """Apply pending *.sql migrations to ClickHouse in deterministic filename order.
+
+    Files named in ``skip`` are left pending (not recorded), so they apply on a later run without the skip.
+    """
     db_name = validate_identifier(database)
     dirp = Path(migrations_dir)
     if not dirp.exists() or not dirp.is_dir():
         return []
 
-    files = sorted(p for p in dirp.iterdir() if p.is_file() and p.suffix == ".sql")
+    files = sorted(
+        p for p in dirp.iterdir() if p.is_file() and p.suffix == ".sql" and p.name not in (skip or ())
+    )
     if not files:
         return []
 

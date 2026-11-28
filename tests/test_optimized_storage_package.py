@@ -102,6 +102,12 @@ def test_clickhouse_migrations_are_idempotent_and_safe():
             inserted_names.append(data[0][0])
 
     client = FakeCH()
+    # endpoint_events migrations stay pending (unrecorded) while the opt-in is off.
+    from server.storage.clickhouse_migrations import ENDPOINT_EVENTS_MIGRATIONS
+
+    skipped = apply_clickhouse_migrations(client, database="insiedr_analytics", skip=ENDPOINT_EVENTS_MIGRATIONS)
+    assert skipped == ["003_telemetry_events_time_order.sql"]
+    assert not any("endpoint_events" in s for s in executed)
     first = apply_clickhouse_migrations(client, database="insiedr_analytics")
     assert first == ["001_endpoint_events.sql", "002_events_hourly_mv.sql"]
     assert any("CREATE TABLE IF NOT EXISTS endpoint_events" in s for s in executed)
