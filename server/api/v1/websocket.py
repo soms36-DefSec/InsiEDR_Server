@@ -1,4 +1,4 @@
-"""Authenticated notification-only SOC WebSocket transport at WS /ws/soc."""
+"""Authenticated SOC notifications and log queries at WS /ws/soc."""
 from __future__ import annotations
 
 import asyncio
@@ -13,10 +13,12 @@ from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from server.api import events
-from server.api.deps import OperatorPrincipal, _extract_token, resolve_operator_token
+from server.api.deps import OperatorPrincipal, get_storage, _extract_token, resolve_operator_token
 from server.api.operator_sessions import COOKIE_NAME, resolve_session
 from server.config import config
 from server.security.tenant_scope import deterministic_analyst_id
+from server.services.event_query_service import EventQueryService
+from server.services.filter_compiler import EventSearchRequest
 from server.services.notification_service import notification_service
 from server.storage.watermark import read_tenant_watermark
 
@@ -51,7 +53,13 @@ class SubscribeAck(ClientFrame):
     last_sequence: int | None = Field(default=None, ge=0)
 
 
-client_frame_adapter = TypeAdapter(HeartbeatAck | SubscribeAck)
+class LogSearch(ClientFrame):
+    type: str = Field(pattern="^logs.search$")
+    request_id: str = Field(min_length=1, max_length=64)
+    body: EventSearchRequest
+
+
+client_frame_adapter = TypeAdapter(HeartbeatAck | SubscribeAck | LogSearch)
 
 
 def origin_allowed(socket: WebSocket) -> bool:
@@ -144,6 +152,24 @@ class SOCConnection:
                 continue
             await self.send(envelope)
 
+    searches: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=1))
+
+    async def serve_searches(self) -> None:
+        while True:
+            query = await self.searches.get()
+            if authenticate_soc_socket(self.socket) != self.principal:
+                raise SocketClosed(1008)
+            try:
+                service = EventQueryService(get_storage(self.socket))
+                page = await asyncio.to_thread(service.search_events, self.principal, query.body)
+            except Exception as exc:
+                await self.send({"type": "logs.error", "request_id": query.request_id,
+                                 "status": getattr(exc, "status_code", 500)})
+                continue
+            if authenticate_soc_socket(self.socket) != self.principal:
+                raise SocketClosed(1008)
+            await self.send({"type": "logs.page", "request_id": query.request_id, "page": page})
+
     async def receive_frames(self) -> None:
         window_start = asyncio.get_running_loop().time()
         count = 0
@@ -166,7 +192,14 @@ class SOCConnection:
                 parsed = client_frame_adapter.validate_json(raw)
             except ValidationError:
                 continue
-            if isinstance(parsed, HeartbeatAck):
+            if isinstance(parsed, LogSearch):
+                if authenticate_soc_socket(self.socket) != self.principal or not self.principal.has_permission("events:read"):
+                    raise SocketClosed(1008)
+                try:
+                    self.searches.put_nowait(parsed)
+                except asyncio.QueueFull:
+                    await self.send({"type": "logs.error", "request_id": parsed.request_id, "status": 429})
+            elif isinstance(parsed, HeartbeatAck):
                 if parsed.nonce == self.nonce:
                     self.nonce = None
             elif isinstance(parsed, SubscribeAck) and parsed.last_sequence is not None:
@@ -231,6 +264,7 @@ class SOCConnectionManager:
                 asyncio.create_task(connection.heartbeat()),
                 asyncio.create_task(connection.forward_notifications(subscriber)),
                 asyncio.create_task(connection.receive_frames()),
+                asyncio.create_task(connection.serve_searches()),
             ]
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in pending:

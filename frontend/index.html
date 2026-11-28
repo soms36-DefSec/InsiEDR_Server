@@ -2,47 +2,23 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>InsiEDR - Insider Threat Detection</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com" crossorigin />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'" />
-    <noscript>
-      <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" />
-    </noscript>
+    <title>InsiEDR — Security Operations Center</title>
   </head>
-  <body>
-    <div id="root"></div>
-    <div id="app-skeleton">
-      <div style="min-height:100vh;background:#f8fafc;font-family:system-ui,-apple-system,sans-serif;color:#0f172a;display:flex;flex-direction:column;">
-        <header style="height:56px;background:#ffffff;border-bottom:1px solid #e2e8f0;padding:0 24px;display:flex;align-items:center;justify-content:space-between;">
-          <div style="display:flex;align-items:center;gap:12px;">
-            <div style="width:28px;height:28px;border-radius:6px;background:#0f172a;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:11px;letter-spacing:-0.5px;">IE</div>
-            <div>
-              <div style="font-size:13px;font-weight:600;color:#0f172a;letter-spacing:-0.2px;">InsiEDR</div>
-              <div style="font-size:10px;color:#64748b;text-transform:uppercase;letter-spacing:0.5px;">Insider Threat Analytics</div>
-            </div>
-          </div>
+  <body style="margin:0;background:#ffffff;color:#000000;font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
+    <div id="root">
+      <div id="app-skeleton" style="min-height:100vh;background:#ffffff;display:flex;flex-direction:column;">
+        <header style="height:48px;background:#ffffff;border-bottom:1px solid #e5e5e5;display:flex;align-items:center;padding:0 24px;gap:10px;">
+          <div style="width:24px;height:24px;border-radius:4px;background:#000000;color:#ffffff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:11px;letter-spacing:-0.02em;">IE</div>
+          <span style="font-weight:600;font-size:14px;color:#000000;">InsiEDR</span>
+          <span style="font-size:12px;color:#525252;">Security Operations Center</span>
         </header>
-        <main style="flex:1;padding:24px 32px;max-width:1700px;margin:0 auto;width:100%;box-sizing:border-box;">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:24px;flex-wrap:wrap;gap:16px;">
-            <div>
-              <div style="font-size:22px;font-weight:600;color:#0f172a;letter-spacing:-0.3px;">Insider EDR - Dashboard</div>
-              <div style="font-size:13px;color:#64748b;margin-top:2px;">Real-time threat evaluation, heuristic risk scoring, and fleet posture</div>
-            </div>
-          </div>
-          <div style="background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:32px;min-height:360px;display:flex;align-items:center;justify-content:center;">
-            <div style="text-align:center;color:#64748b;font-size:13px;">
-              <div style="width:22px;height:22px;border:2px solid #cbd5e1;border-top-color:#0f172a;border-radius:50%;animation:insiedr-spin 0.8s linear infinite;margin:0 auto 12px auto;"></div>
-              Initializing Insider EDR - Dashboard...
-            </div>
+        <main style="padding:24px;max-width:1680px;width:100%;margin:0 auto;box-sizing:border-box;">
+          <div style="background:#ffffff;border:1px solid #e5e5e5;border-radius:6px;padding:16px 20px;display:flex;align-items:center;gap:12px;">
+            <span style="font-size:13px;font-weight:500;color:#000000;">Initializing analyst workspace…</span>
           </div>
         </main>
       </div>
-      <style>
-        @keyframes insiedr-spin { to { transform: rotate(360deg); } }
-      </style>
     </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

@@ -46,7 +46,7 @@ export function formatDateTime(dateStr: string | null | undefined): string {
   if (Number.isNaN(date.getTime())) return String(dateStr);
   return date.toLocaleString('en-US', {
     month: 'short',
-    day: 'numeric',
+    day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',

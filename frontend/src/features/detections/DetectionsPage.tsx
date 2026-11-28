@@ -3,7 +3,9 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import { ExternalLink, ShieldAlert } from 'lucide-react';
 import { Badge } from '../../components/ui/Badge';
+import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
+import { Select } from '../../components/ui/Input';
 import {
   fetchAlerts,
   fetchMlReviewQueue,
@@ -11,6 +13,7 @@ import {
   updateMlReviewTriage,
 } from '../../services/api.client';
 import { useSessionStore } from '../../stores/session.store';
+import { FOCUS_RING_CLASS } from '../../styles/monochrome';
 import { formatDateTime } from '../../utils/formatters';
 
 type AlertStatus = 'open' | 'triaged' | 'investigating' | 'resolved' | 'false_positive' | 'suppressed';
@@ -34,31 +37,31 @@ export const DetectionsPage: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState('');
 
   const alertsQuery = useQuery({
-    queryKey: ['alerts', { severityFilter, statusFilter }],
+    queryKey: ['detections-alerts', severityFilter, statusFilter],
     queryFn: ({ signal }) =>
       fetchAlerts(
         {
           severity: severityFilter || undefined,
           status: statusFilter || undefined,
-          limit: 150,
+          limit: 100,
         },
         signal,
       ),
-    staleTime: 15_000,
+    refetchInterval: 20_000,
   });
 
   const mlQueueQuery = useQuery({
     queryKey: ['ml-review-queue'],
-    enabled: tab === 'ml',
     queryFn: ({ signal }) => fetchMlReviewQueue(signal),
-    staleTime: 30_000,
+    enabled: tab === 'ml',
   });
 
   const triageMutation = useMutation({
     mutationFn: ({ alertId, status }: { alertId: string; status: AlertStatus }) =>
       updateAlertTriage(alertId, { status }),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['alerts'] });
+      void qc.invalidateQueries({ queryKey: ['detections-alerts'] });
+      void qc.invalidateQueries({ queryKey: ['alerts-nav'] });
     },
   });
 
@@ -70,7 +73,11 @@ export const DetectionsPage: React.FC = () => {
     }: {
       asOf: string;
       agentId: string;
-      analyst_status: 'needs_investigation' | 'benign_context' | 'confirmed_incident' | 'acknowledged_suppressed';
+      analyst_status:
+        | 'needs_investigation'
+        | 'benign_context'
+        | 'confirmed_incident'
+        | 'acknowledged_suppressed';
     }) => updateMlReviewTriage(asOf, agentId, { analyst_status }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['ml-review-queue'] });
@@ -82,28 +89,34 @@ export const DetectionsPage: React.FC = () => {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-lg font-semibold tracking-tight text-slate-900">Detection Center</h1>
-          <p className="text-xs text-slate-500">
-            Correlated threat detections, alert triage workflow, and Model V3 daily shadow review
+        <div className="flex flex-wrap items-baseline gap-2.5">
+          <h1 className="text-base font-semibold tracking-tight text-black">Detection Center</h1>
+          <p className="text-xs text-neutral-600">
+            Alert triage queue and Model V3 daily behavioral review candidates
           </p>
         </div>
 
-        <div className="inline-flex rounded-md border border-slate-200 bg-white p-0.5 text-xs">
+        <div className="inline-flex rounded border border-neutral-300 bg-white p-0.5 text-xs">
           <button
             type="button"
             onClick={() => setTab('alerts')}
-            className={`rounded px-3 py-1.5 font-medium cursor-pointer ${
-              tab === 'alerts' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+            aria-pressed={tab === 'alerts'}
+            className={`rounded px-3 py-1.5 font-medium transition-colors cursor-pointer ${FOCUS_RING_CLASS} ${
+              tab === 'alerts'
+                ? 'bg-black text-white'
+                : 'text-neutral-700 hover:bg-neutral-100 hover:text-black'
             }`}
           >
-            Alert Queue ({counts?.open ?? 0} open)
+            Alerts &amp; Triage
           </button>
           <button
             type="button"
             onClick={() => setTab('ml')}
-            className={`rounded px-3 py-1.5 font-medium cursor-pointer ${
-              tab === 'ml' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+            aria-pressed={tab === 'ml'}
+            className={`rounded px-3 py-1.5 font-medium transition-colors cursor-pointer ${FOCUS_RING_CLASS} ${
+              tab === 'ml'
+                ? 'bg-black text-white'
+                : 'text-neutral-700 hover:bg-neutral-100 hover:text-black'
             }`}
           >
             ML Model V3 Queue
@@ -121,23 +134,21 @@ export const DetectionsPage: React.FC = () => {
           }
           action={
             <div className="flex flex-wrap items-center gap-2 text-xs">
-              <select
+              <Select
                 value={severityFilter}
                 onChange={(e) => setSeverityFilter(e.target.value)}
                 aria-label="Filter by severity"
-                className="rounded border border-slate-300 bg-white px-2 py-1"
               >
                 <option value="">All severities</option>
                 <option value="critical">Critical</option>
                 <option value="high">High</option>
                 <option value="medium">Medium</option>
                 <option value="low">Low</option>
-              </select>
-              <select
+              </Select>
+              <Select
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value)}
                 aria-label="Filter by status"
-                className="rounded border border-slate-300 bg-white px-2 py-1"
               >
                 <option value="">All statuses</option>
                 {ALERT_STATUSES.map((st) => (
@@ -145,37 +156,42 @@ export const DetectionsPage: React.FC = () => {
                     {st}
                   </option>
                 ))}
-              </select>
+              </Select>
             </div>
           }
           noPadding
         >
-          <div className="divide-y divide-slate-100">
+          <div className="divide-y divide-neutral-200">
             {alertsQuery.isLoading ? (
-              <p className="p-4 text-xs text-slate-500">Loading detections…</p>
+              <p className="p-4 text-xs text-neutral-600">Loading detections…</p>
             ) : (alertsQuery.data?.items || []).length === 0 ? (
-              <p className="p-6 text-center text-xs text-slate-500">No alerts match the selected filters.</p>
+              <p className="p-6 text-center text-xs text-neutral-600">
+                No alerts match the selected filters.
+              </p>
             ) : (
               (alertsQuery.data?.items || []).map((alert) => (
                 <div
                   key={alert.alert_id}
-                  className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5 text-xs hover:bg-slate-50/60"
+                  className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5 text-xs hover:bg-neutral-50"
                 >
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <ShieldAlert className="h-3.5 w-3.5 text-amber-600" />
-                      <Badge variant="risk" level={alert.severity} size="sm">
-                        {alert.severity} ({alert.risk_score.toFixed(1)})
-                      </Badge>
-                      <span className="font-mono font-semibold text-slate-900">{alert.hostname}</span>
-                      <span className="text-slate-500">{alert.user_name || 'system'}</span>
-                      <span className="font-mono text-slate-400">{formatDateTime(alert.created_at)}</span>
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-black" aria-hidden="true" />
+                      <Badge variant="risk" level={alert.severity} size="sm" />
+                      <span className="font-mono text-neutral-700 tabular-nums">
+                        {alert.risk_score.toFixed(1)}
+                      </span>
+                      <span className="font-mono font-semibold text-black">{alert.hostname}</span>
+                      <span className="text-neutral-600">{alert.user_name || 'system'}</span>
+                      <span className="font-mono text-neutral-600 tabular-nums">
+                        {formatDateTime(alert.created_at)}
+                      </span>
                     </div>
-                    <p className="text-slate-700">{alert.summary || 'Correlated detection trigger'}</p>
+                    <p className="text-neutral-800">{alert.summary || 'Correlated detection trigger'}</p>
                   </div>
 
                   <div className="flex items-center gap-2">
-                    <select
+                    <Select
                       value={alert.status}
                       disabled={!canWriteAlerts || triageMutation.isPending}
                       onChange={(e) =>
@@ -185,27 +201,27 @@ export const DetectionsPage: React.FC = () => {
                         })
                       }
                       aria-label={`Status for alert ${alert.alert_id}`}
-                      className="rounded border border-slate-300 bg-white px-2 py-1 text-xs disabled:opacity-50"
                     >
                       {ALERT_STATUSES.map((st) => (
                         <option key={st} value={st}>
                           {st}
                         </option>
                       ))}
-                    </select>
+                    </Select>
 
-                    <button
+                    <Button
                       type="button"
+                      size="sm"
+                      variant="secondary"
                       onClick={() =>
                         navigate(
                           `/log-explorer?hostname=${encodeURIComponent(alert.hostname)}&time=24h`,
                         )
                       }
-                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-50 cursor-pointer"
                     >
-                      Logs
-                      <ExternalLink className="h-3 w-3" />
-                    </button>
+                      <span>Logs</span>
+                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                    </Button>
                   </div>
                 </div>
               ))
@@ -214,28 +230,32 @@ export const DetectionsPage: React.FC = () => {
         </Card>
       ) : (
         <Card title="Model V3 Behavior Review Queue" noPadding>
-          <div className="divide-y divide-slate-100">
+          <div className="divide-y divide-neutral-200">
             {mlQueueQuery.isLoading ? (
-              <p className="p-4 text-xs text-slate-500">Loading ML review queue…</p>
+              <p className="p-4 text-xs text-neutral-600">Loading ML review queue…</p>
             ) : (mlQueueQuery.data?.queue || []).length === 0 ? (
-              <p className="p-6 text-center text-xs text-slate-500">No Model V3 review candidates available.</p>
+              <p className="p-6 text-center text-xs text-neutral-600">
+                No Model V3 review candidates available.
+              </p>
             ) : (
               (mlQueueQuery.data?.queue || []).map((row) => (
                 <div
                   key={`${row.as_of_date}-${row.agent_id}`}
-                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-xs"
+                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-xs hover:bg-neutral-50"
                 >
                   <div>
-                    <div className="font-mono font-semibold text-slate-900">
+                    <div className="font-mono font-semibold text-black">
                       {row.agent_id} {row.username ? `(${row.username})` : ''}
                     </div>
-                    <div className="text-slate-500">
+                    <div className="text-neutral-600 tabular-nums">
                       As of {row.as_of_date} · Threat prob:{' '}
-                      {row.threat_probability != null ? `${(row.threat_probability * 100).toFixed(1)}%` : '—'}
+                      {row.threat_probability != null
+                        ? `${(row.threat_probability * 100).toFixed(1)}%`
+                        : '—'}
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
-                    <select
+                    <Select
                       value={row.analyst_status || 'needs_investigation'}
                       disabled={!canWriteAlerts || mlTriageMutation.isPending}
                       onChange={(e) =>
@@ -249,13 +269,13 @@ export const DetectionsPage: React.FC = () => {
                             | 'acknowledged_suppressed',
                         })
                       }
-                      className="rounded border border-slate-300 bg-white px-2 py-1 text-xs disabled:opacity-50"
+                      aria-label={`Triage status for ${row.agent_id}`}
                     >
                       <option value="needs_investigation">needs_investigation</option>
                       <option value="benign_context">benign_context</option>
                       <option value="confirmed_incident">confirmed_incident</option>
                       <option value="acknowledged_suppressed">acknowledged_suppressed</option>
-                    </select>
+                    </Select>
                   </div>
                 </div>
               ))

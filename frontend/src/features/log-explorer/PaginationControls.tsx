@@ -1,18 +1,15 @@
 import React from 'react';
-import { ArrowUp, ChevronDown, Database, AlertTriangle } from 'lucide-react';
+import { ArrowUp, ChevronDown } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
 
 export interface PaginationControlsProps {
   loadedCount: number;
   hasMore: boolean;
   isFetchingNextPage: boolean;
-  isAtTop: boolean;
   queryTimeMs?: number;
   dataLagMs?: number;
-  snapshotSeq?: number;
-  watermark?: string;
-  backend?: string;
   partial?: boolean;
+  backend?: string;
   onLoadMore: () => void;
   onScrollToTop: () => void;
 }
@@ -21,81 +18,65 @@ export const PaginationControls: React.FC<PaginationControlsProps> = ({
   loadedCount,
   hasMore,
   isFetchingNextPage,
-  isAtTop,
   queryTimeMs,
   dataLagMs,
-  snapshotSeq,
-  watermark,
-  backend,
   partial,
+  backend,
   onLoadMore,
   onScrollToTop,
 }) => {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50/90 px-4 py-2.5 text-xs text-slate-600">
-      <div className="flex flex-wrap items-center gap-4">
-        <span className="font-medium text-slate-800" data-testid="loaded-event-count">
-          {loadedCount.toLocaleString()} events loaded
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-neutral-200 bg-white px-4 py-2 text-xs text-neutral-700">
+      <div className="flex flex-wrap items-center gap-3 tabular-nums">
+        <span>
+          Showing <strong className="font-mono font-semibold text-black">{loadedCount.toLocaleString()}</strong> events
         </span>
-
+        {queryTimeMs !== undefined && (
+          <span className="font-mono text-[11px] text-neutral-600">
+            Query: {queryTimeMs}ms
+          </span>
+        )}
+        {dataLagMs !== undefined && (
+          <span className="font-mono text-[11px] text-neutral-600">
+            Lag: {(dataLagMs / 1000).toFixed(1)}s
+          </span>
+        )}
         {backend && (
-          <span className="inline-flex items-center gap-1 font-mono text-slate-500">
-            <Database className="h-3.5 w-3.5" />
+          <span className="rounded border border-neutral-300 bg-white px-1.5 py-0.5 font-mono text-[11px] text-black">
             {backend}
           </span>
         )}
-
-        {snapshotSeq !== undefined && snapshotSeq > 0 && (
-          <span className="font-mono text-slate-500" title={watermark || undefined}>
-            snapshot seq #{snapshotSeq.toLocaleString()}
-          </span>
-        )}
-
-        {queryTimeMs !== undefined && (
-          <span className="font-mono text-slate-500">{queryTimeMs} ms</span>
-        )}
-
-        {dataLagMs !== undefined && (
-          <span className="font-mono text-slate-500">
-            lag {(dataLagMs / 1000).toFixed(1)}s
-          </span>
-        )}
-
         {partial && (
-          <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-2 py-0.5 font-medium text-amber-800">
-            <AlertTriangle className="h-3 w-3" />
-            Partial snapshot results
+          <span className="rounded border border-black bg-neutral-100 px-2 py-0.5 text-[11px] font-medium text-black">
+            Partial backend results
           </span>
         )}
       </div>
 
       <div className="flex items-center gap-2">
-        {!isAtTop && (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={onScrollToTop}
-            icon={<ArrowUp className="h-3.5 w-3.5" />}
-          >
-            Top
-          </Button>
-        )}
+        <Button
+          type="button"
+          size="sm"
+          variant="secondary"
+          onClick={onScrollToTop}
+          icon={<ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />}
+        >
+          Top
+        </Button>
 
         {hasMore ? (
           <Button
             type="button"
-            variant="secondary"
             size="sm"
+            variant="secondary"
             onClick={onLoadMore}
             isLoading={isFetchingNextPage}
-            icon={<ChevronDown className="h-3.5 w-3.5" />}
-            data-testid="load-more-events-btn"
+            icon={<ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />}
           >
             Load older events
           </Button>
         ) : (
-          <span className="text-slate-400">End of matching snapshot</span>
+          <span className="px-2 text-[11px] text-neutral-500">End of window</span>
         )}
       </div>
     </div>

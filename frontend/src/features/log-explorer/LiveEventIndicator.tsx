@@ -1,6 +1,17 @@
 import React from 'react';
-import { ArrowUp, Pause, Play, Radio, RefreshCw } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowUp,
+  History,
+  Pause,
+  PauseCircle,
+  Play,
+  Radio,
+  RefreshCw,
+  WifiOff,
+} from 'lucide-react';
 import type { ExplorerMode, WSConnectionState } from '../../types/soc';
+import { FOCUS_RING_CLASS } from '../../styles/monochrome';
 
 export interface LiveEventIndicatorProps {
   mode: ExplorerMode;
@@ -11,41 +22,47 @@ export interface LiveEventIndicatorProps {
   onJumpToLatest: () => void;
 }
 
-const WS_BADGE_MAP: Record<WSConnectionState, { label: string; dotClass: string; badgeClass: string }> = {
+interface WsBadgeMeta {
+  label: string;
+  className: string;
+  Icon: React.ComponentType<{ className?: string }>;
+}
+
+const WS_BADGE_MAP: Record<WSConnectionState, WsBadgeMeta> = {
   connected: {
-    label: 'Stream live',
-    dotClass: 'bg-emerald-500 animate-pulse',
-    badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+    label: 'Live',
+    className: 'border-black bg-white text-black font-medium',
+    Icon: Radio,
   },
   connecting: {
     label: 'Connecting',
-    dotClass: 'bg-sky-500 animate-pulse',
-    badgeClass: 'bg-sky-50 text-sky-800 border-sky-200',
+    className: 'border-neutral-400 bg-neutral-50 text-neutral-800',
+    Icon: RefreshCw,
   },
   reconnecting: {
     label: 'Reconnecting',
-    dotClass: 'bg-amber-500 animate-pulse',
-    badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
+    className: 'border-neutral-600 bg-neutral-100 text-black font-medium',
+    Icon: RefreshCw,
   },
   resyncing: {
-    label: 'Resyncing watermark',
-    dotClass: 'bg-amber-500 animate-spin',
-    badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
+    label: 'Syncing',
+    className: 'border-neutral-600 bg-neutral-100 text-black font-medium',
+    Icon: RefreshCw,
   },
   degraded: {
     label: 'Degraded',
-    dotClass: 'bg-orange-500',
-    badgeClass: 'bg-orange-50 text-orange-800 border-orange-200',
+    className: 'border-black bg-neutral-100 text-black font-semibold',
+    Icon: AlertTriangle,
   },
   disconnected: {
-    label: 'Offline',
-    dotClass: 'bg-slate-400',
-    badgeClass: 'bg-slate-100 text-slate-600 border-slate-200',
+    label: 'Disconnected',
+    className: 'border-black bg-black text-white font-semibold',
+    Icon: WifiOff,
   },
   failed: {
-    label: 'Auth/Stream failed',
-    dotClass: 'bg-red-500',
-    badgeClass: 'bg-red-50 text-red-700 border-red-200',
+    label: 'Disconnected',
+    className: 'border-black bg-black text-white font-semibold',
+    Icon: WifiOff,
   },
 };
 
@@ -58,64 +75,58 @@ export const LiveEventIndicator: React.FC<LiveEventIndicatorProps> = ({
   onJumpToLatest,
 }) => {
   const wsMeta = WS_BADGE_MAP[wsStatus];
+  const WsIcon = wsMeta.Icon;
 
   return (
-    <div className="flex flex-wrap items-center gap-2" role="status" aria-live="polite">
+    <div className="flex flex-wrap items-center gap-2">
       <span
-        className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium ${wsMeta.badgeClass}`}
-        title={lastWatermark ? `Watermark: ${lastWatermark}` : 'Notification WebSocket status'}
+        data-testid="ws-status-indicator"
+        className={`inline-flex h-8 items-center gap-1.5 rounded border px-2.5 text-xs ${wsMeta.className}`}
+        title={lastWatermark ? `Watermark: ${lastWatermark}` : 'Notification channel status'}
       >
-        <span className={`h-2 w-2 rounded-full ${wsMeta.dotClass}`} />
-        {wsMeta.label}
+        <WsIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span>{wsMeta.label}</span>
       </span>
 
       <button
         type="button"
         onClick={onToggleLivePause}
         data-testid="live-pause-toggle"
-        className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+        className={`inline-flex h-8 items-center gap-1.5 rounded border px-3 text-xs font-medium transition-colors cursor-pointer ${FOCUS_RING_CLASS} ${
           mode === 'live'
-            ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
-            : mode === 'historical'
-              ? 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200'
-              : 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
+            ? 'border-black bg-black text-white hover:bg-neutral-800'
+            : 'border-neutral-300 bg-white text-black hover:border-black hover:bg-neutral-100'
         }`}
       >
         {mode === 'live' ? (
           <>
-            <Pause className="h-3.5 w-3.5" />
-            Pause
+            <Pause className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>Stream live · Pause</span>
           </>
-        ) : mode === 'historical' ? (
+        ) : mode === 'paused' ? (
           <>
-            <Radio className="h-3.5 w-3.5" />
-            Historical · Go Live
+            <PauseCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>Paused · Resume</span>
           </>
         ) : (
           <>
-            <Play className="h-3.5 w-3.5" />
-            Resume Live
+            <History className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>Historical · Resume</span>
           </>
         )}
       </button>
 
-      {pendingEvents > 0 && (
+      {pendingEvents > 0 && mode !== 'live' && (
         <button
           type="button"
           onClick={onJumpToLatest}
           data-testid="jump-to-latest-btn"
-          className="inline-flex items-center gap-1.5 rounded-md border border-blue-300 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100 transition-colors cursor-pointer"
+          className={`inline-flex h-8 items-center gap-1.5 rounded border border-black bg-white px-3 text-xs font-semibold text-black hover:bg-neutral-100 cursor-pointer tabular-nums ${FOCUS_RING_CLASS}`}
         >
-          <ArrowUp className="h-3.5 w-3.5" />
-          {pendingEvents.toLocaleString()} new events · Jump to latest
+          <Play className="h-3 w-3 shrink-0" aria-hidden="true" />
+          <ArrowUp className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>Jump to latest (+{pendingEvents})</span>
         </button>
-      )}
-
-      {wsStatus === 'resyncing' && (
-        <span className="inline-flex items-center gap-1 text-xs text-amber-700">
-          <RefreshCw className="h-3 w-3 animate-spin" />
-          Reconciling sequence
-        </span>
       )}
     </div>
   );

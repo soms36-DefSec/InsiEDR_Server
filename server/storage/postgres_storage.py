@@ -837,6 +837,7 @@ class PostgresStorage(BaseStorage):
                             for c in decrypted_payload.get("collectors", []):
                                 if isinstance(c, dict):
                                     stripped_collectors.append({
+                                        "id": c.get("id"),
                                         "collector": c.get("collector"),
                                         "collected_at": c.get("collected_at"),
                                         "hostname": c.get("hostname") or decrypted_payload.get("hostname"),

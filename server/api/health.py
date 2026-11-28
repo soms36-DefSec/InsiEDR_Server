@@ -46,6 +46,7 @@ async def liveness(request: Request):
 @router.get("/health/ready")
 @router.get("/v1/health/ready")
 def readiness(
+    request: Request,
     storage=Depends(get_storage),
     task_queue=Depends(get_task_queue),
 ):
@@ -74,6 +75,9 @@ def readiness(
     if not db_ok:
         return JSONResponse({"status": "not_ready", "ok": False, "database": "error"}, status_code=503)
 
+    kafka = getattr(request.app.state, "kafka_buffer", None)
+    if kafka is not None and not kafka.ready():
+        return JSONResponse({"status": "not_ready", "ok": False, "database": "ok", "kafka": "unavailable"}, status_code=503)
     return {"status": "ready", "ok": True, "database": "ok"}
 
 

@@ -99,3 +99,22 @@ def test_soc_websocket_emits_resync_when_sequence_gaps_on_connect(monkeypatch):
         msg = ws.receive_json()
         assert msg["type"] == "resync.required"
         assert msg["reason"] == "sequence_gap"
+
+def test_soc_log_search_returns_rows_on_requesting_socket(monkeypatch):
+    monkeypatch.setenv("INSIEDR_OPERATOR_ROLES", "tok-alpha:soc_analyst@tenant-alpha")
+    client = TestClient(_soc_app())
+
+    client.app.state.storage = object()
+
+    def search(service, principal, body):
+        assert principal.tenant_id == tenant
+        assert body.search == "usb"
+        return {"items": [{"event_id": "example-usb"}]}
+
+    monkeypatch.setattr(soc_ws.EventQueryService, "search_events", search)
+    with client.websocket_connect("/ws/soc", headers={"Authorization": "Bearer tok-alpha"}) as ws:
+        tenant = ws.receive_json()["tenant_id"]
+        ws.send_json({"type": "logs.search", "request_id": "42", "body": {"search": "usb"}})
+        assert ws.receive_json() == {
+            "type": "logs.page", "request_id": "42", "page": {"items": [{"event_id": "example-usb"}]},
+        }

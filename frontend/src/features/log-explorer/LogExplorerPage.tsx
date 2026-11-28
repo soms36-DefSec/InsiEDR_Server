@@ -1,16 +1,8 @@
 import React, { useCallback, useMemo, useRef, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
-import { AlertTriangle, RotateCw } from 'lucide-react';
+import { useSearchParams } from 'react-router-dom';
+import { AlertTriangle } from 'lucide-react';
 import { ApiError } from '../../services/api.client';
 import { useWorkspaceStore } from '../../stores/workspace.store';
-import { Button } from '../../components/ui/Button';
-import { EventDetailsDrawer } from './EventDetailsDrawer';
-import { EventTable } from './EventTable';
-import { EventTimeline } from './EventTimeline';
-import { FilterBuilder } from './FilterBuilder';
-import { LiveEventIndicator } from './LiveEventIndicator';
-import { LogToolbar } from './LogToolbar';
-import { PaginationControls } from './PaginationControls';
 import type { EventQueryState, SavedView, SecurityEvent, TimePreset } from './event.types';
 import {
   DEFAULT_QUERY_STATE,
@@ -24,41 +16,35 @@ import {
   useEventSearchQuery,
 } from './useEventQuery';
 import { useLiveEvents } from './useLiveEvents';
+import { LogToolbar } from './LogToolbar';
+import { FilterBuilder } from './FilterBuilder';
+import { EventTimeline } from './EventTimeline';
+import { EventTable } from './EventTable';
+import { PaginationControls } from './PaginationControls';
+import { EventDetailsDrawer } from './EventDetailsDrawer';
+import { LiveEventIndicator } from './LiveEventIndicator';
 
 export const LogExplorerPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
-  const navigate = useNavigate();
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-
   const [isAtTop, setIsAtTop] = useState(true);
+  const [showTimeline, setShowTimeline] = useState(true);
 
-  const queryState = useMemo(
-    () => parseQueryStateFromSearchParams(searchParams),
-    [searchParams],
-  );
+  const selectedEventId = useWorkspaceStore((s) => s.selectedEventId);
+  const setSelectedEventId = useWorkspaceStore((s) => s.setSelectedEventId);
+  const columnOrder = useWorkspaceStore((s) => s.columnOrder);
+  const columnVisibility = useWorkspaceStore((s) => s.columnVisibility);
+  const lastWatermark = useWorkspaceStore((s) => s.lastWatermark);
+
+  const queryState = useMemo(() => parseQueryStateFromSearchParams(searchParams), [searchParams]);
 
   const updateQueryState = useCallback(
     (updater: (prev: EventQueryState) => EventQueryState) => {
-      const next = updater(parseQueryStateFromSearchParams(searchParams));
+      const next = updater(queryState);
       setSearchParams(serializeQueryStateToSearchParams(next), { replace: true });
     },
-    [searchParams, setSearchParams],
+    [queryState, setSearchParams],
   );
-
-  const selectedEventId = useWorkspaceStore((s) => s.selectedEventId);
-  const lastWatermark = useWorkspaceStore((s) => s.lastWatermark);
-  const columnOrder = useWorkspaceStore((s) => s.columnOrder);
-  const columnVisibility = useWorkspaceStore((s) => s.columnVisibility);
-
-  const searchQuery = useEventSearchQuery(queryState);
-  const histogramQuery = useEventHistogram(queryState);
-  const facetsQuery = useEventFacets(queryState);
-  const { refetch: refetchSearch } = searchQuery;
-
-  const events = useMemo(() => flattenEventPages(searchQuery.data), [searchQuery.data]);
-  const loadedPagesCount = searchQuery.data?.pages.length ?? 0;
-  const firstPage = searchQuery.data?.pages[0];
-  const latestPage = searchQuery.data?.pages[loadedPagesCount - 1];
 
   const handleScrollToTop = useCallback(() => {
     if (scrollContainerRef.current) {
@@ -67,13 +53,22 @@ export const LogExplorerPage: React.FC = () => {
     setIsAtTop(true);
   }, []);
 
+  const searchQuery = useEventSearchQuery(queryState);
+  const rowsReady = searchQuery.isSuccess && !searchQuery.isPlaceholderData;
+  const histogramQuery = useEventHistogram(queryState, rowsReady);
+  const facetsQuery = useEventFacets(queryState, rowsReady);
+  const { refetch: refetchSearch } = searchQuery;
+
+  const pages = searchQuery.data?.pages;
+  const loadedPagesCount = pages?.length ?? 0;
+  const firstPage = pages?.[0];
+  const lastPage = pages && pages.length > 0 ? pages[pages.length - 1] : undefined;
+
+  const events = useMemo(() => flattenEventPages(searchQuery.data), [searchQuery.data]);
+
   const triggerLiveRefresh = useCallback(() => {
     void refetchSearch();
   }, [refetchSearch]);
-
-  const handleViewportReady = useCallback((node: HTMLDivElement | null) => {
-    scrollContainerRef.current = node;
-  }, []);
 
   const live = useLiveEvents({
     isAtTop,
@@ -90,13 +85,12 @@ export const LogExplorerPage: React.FC = () => {
     }
   }, []);
 
-  const handleSelectEvent = useCallback((ev: SecurityEvent) => {
-    useWorkspaceStore.getState().setSelectedEventId(ev.event_id);
-  }, []);
-
-  const handleCloseDrawer = useCallback(() => {
-    useWorkspaceStore.getState().setSelectedEventId(null);
-  }, []);
+  const handleSelectEvent = useCallback(
+    (ev: SecurityEvent) => {
+      setSelectedEventId(ev.event_id);
+    },
+    [setSelectedEventId],
+  );
 
   const handleChangeTimePreset = useCallback(
     (preset: TimePreset, start?: string | null, end?: string | null) => {
@@ -170,12 +164,13 @@ export const LogExplorerPage: React.FC = () => {
       : null;
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-lg font-semibold tracking-tight text-slate-900">Log Explorer</h1>
-          <p className="text-xs text-slate-500">
-            Cursor-paginated, snapshot-consistent telemetry investigation workspace
+    <div className="space-y-3">
+      {/* Compact Workspace Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-baseline gap-2.5">
+          <h1 className="text-base font-semibold tracking-tight text-black">Log Explorer</h1>
+          <p className="text-xs text-neutral-600">
+            Snapshot-consistent endpoint telemetry investigation
           </p>
         </div>
 
@@ -189,115 +184,129 @@ export const LogExplorerPage: React.FC = () => {
         />
       </div>
 
-      <LogToolbar
-        queryState={queryState}
-        columnsPayload={columnsPayload}
-        onChangeTimePreset={handleChangeTimePreset}
-        onToggleSort={() =>
-          updateQueryState((prev) => ({
-            ...prev,
-            sort: prev.sort === 'event_time_desc' ? 'event_time_asc' : 'event_time_desc',
-          }))
-        }
-        onApplySavedView={handleApplySavedView}
-        onRefreshNow={() => {
-          triggerLiveRefresh();
-          void histogramQuery.refetch();
-        }}
-        isFetching={searchQuery.isFetching}
-      />
+      {/* Unified Query & Filter Controls directly adjacent to results */}
+      <div className="divide-y divide-neutral-200 overflow-visible rounded-md border border-neutral-200 bg-white">
+        <LogToolbar
+          queryState={queryState}
+          columnsPayload={columnsPayload}
+          onChangeTimePreset={handleChangeTimePreset}
+          onToggleSort={() =>
+            updateQueryState((prev) => ({
+              ...prev,
+              sort: prev.sort === 'event_time_desc' ? 'event_time_asc' : 'event_time_desc',
+            }))
+          }
+          onApplySavedView={handleApplySavedView}
+          onRefreshNow={triggerLiveRefresh}
+          isFetching={searchQuery.isFetching}
+          showTimeline={showTimeline}
+          onToggleTimeline={() => setShowTimeline((s) => !s)}
+        />
 
-      <FilterBuilder
-        queryState={queryState}
-        facets={facetsQuery.data}
-        onUpdateState={updateQueryState}
-        onResetFilters={() => {
-          setSearchParams(serializeQueryStateToSearchParams(DEFAULT_QUERY_STATE), { replace: true });
-        }}
-      />
+        <FilterBuilder
+          queryState={queryState}
+          facets={facetsQuery.data}
+          onPatchFilters={(patch) =>
+            updateQueryState((prev) => ({
+              ...prev,
+              filters: { ...prev.filters, ...patch },
+            }))
+          }
+          onChangeSearch={(search) =>
+            updateQueryState((prev) => ({
+              ...prev,
+              search,
+            }))
+          }
+          onChangeScope={(searchScope) =>
+            updateQueryState((prev) => ({
+              ...prev,
+              searchScope,
+            }))
+          }
+          onReset={() => setSearchParams(serializeQueryStateToSearchParams(DEFAULT_QUERY_STATE), { replace: true })}
+        />
+      </div>
+
+      {showTimeline && (
+        <EventTimeline
+          histogram={histogramQuery.data}
+          isLoading={histogramQuery.isFetching}
+          error={histogramQuery.error}
+          onSelectBucketRange={(start, end) => handleChangeTimePreset('custom', start, end)}
+        />
+      )}
 
       {searchQuery.isError && (
         <div
           role="alert"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-900"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-black bg-white px-4 py-2.5 text-xs text-black"
         >
-          <div className="flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
+          <div className="flex items-center gap-2 font-medium">
+            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>
               {busyError
-                ? `Server query budget reached (HTTP 429). Existing events remain preserved${
-                    busyError.retryAfterSeconds ? ` — retry in ${busyError.retryAfterSeconds}s` : ''
-                  }.`
-                : `Query error: ${searchQuery.error.message}. Previously loaded events remain visible.`}
+                ? `Telemetry storage busy (HTTP 429). ${
+                    busyError.retryAfterSeconds ? `Retry in ${busyError.retryAfterSeconds}s.` : 'Please wait a moment.'
+                  }`
+                : `Search failed: ${searchQuery.error.message}`}
             </span>
           </div>
-          <Button
+          <button
             type="button"
-            size="sm"
-            variant="secondary"
-            icon={<RotateCw className="h-3.5 w-3.5" />}
             onClick={() => void searchQuery.refetch()}
+            className="rounded border border-black bg-white px-2.5 py-1 text-xs font-medium text-black hover:bg-neutral-100 cursor-pointer"
           >
-            Retry query
-          </Button>
+            Retry now
+          </button>
         </div>
       )}
 
-      <EventTimeline
-        histogram={histogramQuery.data}
-        isLoading={histogramQuery.isLoading}
-        error={histogramQuery.error}
+      <EventTable
+        events={events}
+        selectedEventId={selectedEventId}
+        isLoading={searchQuery.isLoading}
+        searchFailed={searchQuery.isError}
+        onSelectEvent={handleSelectEvent}
+        onScrollPositionChange={handleScrollPositionChange}
+        onViewportReady={(el) => {
+          scrollContainerRef.current = el;
+        }}
+        onNearBottom={() => {
+          if (searchQuery.hasNextPage && !searchQuery.isFetchingNextPage) {
+            void searchQuery.fetchNextPage();
+          }
+        }}
       />
 
-      <div>
-        <EventTable
-          events={events}
-          selectedEventId={selectedEventId}
-          isLoading={searchQuery.isLoading}
-          onSelectEvent={handleSelectEvent}
-          onScrollPositionChange={handleScrollPositionChange}
-          onViewportReady={handleViewportReady}
-        />
-
-        <PaginationControls
-          loadedCount={events.length}
-          hasMore={Boolean(latestPage?.pagination.has_more)}
-          isFetchingNextPage={searchQuery.isFetchingNextPage}
-          isAtTop={isAtTop}
-          queryTimeMs={latestPage?.meta.query_time_ms}
-          dataLagMs={latestPage?.meta.data_lag_ms}
-          snapshotSeq={firstPage?.meta.snapshot_seq}
-          watermark={firstPage?.meta.watermark}
-          backend={firstPage?.meta.backend}
-          partial={latestPage?.meta.partial}
-          onLoadMore={() => {
-            useWorkspaceStore.getState().pauseForInvestigation();
+      <PaginationControls
+        loadedCount={events.length}
+        hasMore={Boolean(searchQuery.hasNextPage)}
+        isFetchingNextPage={searchQuery.isFetchingNextPage}
+        queryTimeMs={lastPage?.meta.query_time_ms}
+        dataLagMs={lastPage?.meta.data_lag_ms}
+        partial={lastPage?.meta.partial}
+        backend={lastPage?.meta.backend}
+        onLoadMore={() => {
+          if (searchQuery.hasNextPage) {
             void searchQuery.fetchNextPage();
-          }}
-          onScrollToTop={handleScrollToTop}
-        />
-      </div>
+          }
+        }}
+        onScrollToTop={handleScrollToTop}
+      />
 
       <EventDetailsDrawer
         selectedEventId={selectedEventId}
         previewEvent={previewEvent}
-        onClose={handleCloseDrawer}
-        onSelectRelatedEvent={(eid) => useWorkspaceStore.getState().setSelectedEventId(eid)}
-        onPivotFilter={(pivot) => {
+        onClose={() => setSelectedEventId(null)}
+        onSelectRelatedEvent={(eventId) => setSelectedEventId(eventId)}
+        onPivotFilter={(patch) => {
           updateQueryState((prev) => ({
             ...prev,
-            filters: {
-              ...prev.filters,
-              ...(pivot.hostname !== undefined ? { hostname: pivot.hostname } : {}),
-              ...(pivot.user_name !== undefined ? { user_name: pivot.user_name } : {}),
-              ...(pivot.process_name !== undefined ? { process_name: pivot.process_name } : {}),
-            },
+            filters: { ...prev.filters, ...patch },
           }));
-          useWorkspaceStore.getState().setSelectedEventId(null);
-        }}
-        onOpenEndpointTimeline={(endpointId) => {
-          useWorkspaceStore.getState().setSelectedEventId(null);
-          navigate(`/endpoints?selected=${encodeURIComponent(endpointId)}`);
+          setSelectedEventId(null);
+          handleScrollToTop();
         }}
       />
     </div>

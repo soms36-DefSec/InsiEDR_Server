@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import inspect
+import logging
 import os
 import threading
 from datetime import datetime, timezone, timedelta
@@ -15,6 +16,7 @@ from shared.protocol import (
     HEADER_PAYLOAD_ID,
     HEADER_KEY_ID,
     INGEST_CONTENT_TYPE,
+    INGEST_PROTOBUF_CONTENT_TYPE,
     PROTOCOL_VERSION,
     TELEMETRY_SCHEMA,
     CRYPTO_SCHEME_AESGCM,
@@ -25,7 +27,10 @@ from shared.protocol import (
 )
 
 from server.config import config
+from server.ingestion.decompression import DecompressionError, decompress_bytes_bounded
+from server.ingestion.models import batch_to_internal_payload
 from server.plugin_registry import registry
+from server.proto.codec import telemetry_batch_proto_to_model, wire_envelope_proto_to_dict
 from server.api.deps import authenticate_agent_request, verify_agent_identity
 from server.api.errors import AuthenticationError, ForbiddenError
 
@@ -218,13 +223,8 @@ async def process_encrypted_request(req) -> tuple[int, dict[str, Any]]:
             _ingest_slots.release()
 
 
-async def _read_bounded_request_body(req: Any, max_bytes: int) -> dict[str, Any]:
-    """
-    Read incoming request stream bounded by max_bytes.
-    Protects against memory exhaustion from unannounced or chunked payloads.
-    """
-    raw_bytes: bytes | None = None
-
+async def _read_bounded_raw_bytes(req: Any, max_bytes: int) -> bytes | None:
+    """Read incoming request stream bounded by max_bytes without parsing JSON."""
     if hasattr(req, "stream") and callable(req.stream):
         total_bytes = 0
         chunks: list[bytes] = []
@@ -237,25 +237,32 @@ async def _read_bounded_request_body(req: Any, max_bytes: int) -> dict[str, Any]
             raw_bytes = b"".join(chunks)
             if hasattr(req, "_body"):
                 req._body = raw_bytes
+            return raw_bytes
         except IngestError:
             raise
         except Exception as exc:
-            # Stream reading failed; fail-closed rather than falling back to an unmetered read.
             raise IngestError("error reading request body stream", status_code=400) from exc
-    elif hasattr(req, "body") and callable(req.body):
-        if inspect.iscoroutinefunction(req.body):
-            raw_bytes = await req.body()
-        else:
-            raw_bytes = req.body()
+    if hasattr(req, "body") and callable(req.body):
+        raw_bytes = await req.body() if inspect.iscoroutinefunction(req.body) else req.body()
         if len(raw_bytes) > max_bytes:
             raise IngestError(f"request size exceeds limit of {max_bytes} bytes", status_code=413)
-    elif hasattr(req, "json") and callable(req.json):
-        if inspect.iscoroutinefunction(req.json):
-            return await req.json()
-        return req.json()
-    elif hasattr(req, "get_json") and callable(req.get_json):
-        return req.get_json(force=True)
-    else:
+        return raw_bytes
+    return None
+
+
+async def _read_bounded_request_body(req: Any, max_bytes: int) -> dict[str, Any]:
+    """
+    Read incoming request stream bounded by max_bytes.
+    Protects against memory exhaustion from unannounced or chunked payloads.
+    """
+    raw_bytes = await _read_bounded_raw_bytes(req, max_bytes)
+    if raw_bytes is None:
+        if hasattr(req, "json") and callable(req.json):
+            if inspect.iscoroutinefunction(req.json):
+                return await req.json()
+            return req.json()
+        if hasattr(req, "get_json") and callable(req.get_json):
+            return req.get_json(force=True)
         raise IngestError("unable to parse request JSON body")
 
     try:
@@ -291,10 +298,12 @@ async def _process_encrypted_request(req) -> tuple[int, dict[str, Any]]:
     if config.require_https and not is_secure:
         raise IngestError("HTTPS is required for telemetry ingestion", status_code=403)
 
-    # Basic header validation
-    content_type = getattr(req, "content_type", req.headers.get("content-type", ""))
-    if not (content_type or "").startswith(INGEST_CONTENT_TYPE):
-        raise IngestError("invalid content type")
+    # Basic header validation + Content-Type negotiation (Protobuf or JSON)
+    raw_ct = getattr(req, "content_type", req.headers.get("content-type", "")) or ""
+    norm_ct = raw_ct.split(";", 1)[0].strip().lower()
+    is_protobuf = norm_ct == INGEST_PROTOBUF_CONTENT_TYPE
+    if not (norm_ct == INGEST_CONTENT_TYPE or is_protobuf):
+        raise IngestError("invalid content type", status_code=415)
     headers = req.headers
     scheme = headers.get(HEADER_CRYPTO_SCHEME)
     proto = headers.get(HEADER_PROTOCOL_VERSION)
@@ -315,7 +324,17 @@ async def _process_encrypted_request(req) -> tuple[int, dict[str, Any]]:
         raise IngestError(str(getattr(e, "detail", str(e))), status_code=403)
 
     # 3. Bounded Request Body Read (Protects against chunked memory exhaustion)
-    body = await _read_bounded_request_body(req, config.max_request_bytes)
+    content_format = "json"
+    if is_protobuf:
+        raw_bytes = await _read_bounded_raw_bytes(req, config.max_request_bytes)
+        if raw_bytes is None:
+            raise IngestError("unable to read protobuf request body")
+        try:
+            body, content_format = wire_envelope_proto_to_dict(raw_bytes)
+        except Exception as exc:
+            raise IngestError("invalid protobuf envelope") from exc
+    else:
+        body = await _read_bounded_request_body(req, config.max_request_bytes)
 
     envelope = validate_envelope_shape(body)
     _validate_age(envelope.get("created_at"), "envelope.created_at")
@@ -345,10 +364,24 @@ async def _process_encrypted_request(req) -> tuple[int, dict[str, Any]]:
     except Exception as exc:
         raise IngestError("decryption failed") from exc
 
-    try:
-        payload = parse_json_bytes(plaintext_bytes)
-    except Exception as exc:
-        raise IngestError("decrypted payload JSON invalid") from exc
+    inner_encoding = envelope.get("compression") or headers.get("X-PAYLOAD-COMPRESSION")
+    if inner_encoding:
+        try:
+            plaintext_bytes = decompress_bytes_bounded(plaintext_bytes, str(inner_encoding), config.max_request_bytes)
+        except DecompressionError as exc:
+            raise IngestError(str(exc), status_code=exc.status_code) from exc
+
+    if is_protobuf and content_format == "protobuf":
+        try:
+            batch = telemetry_batch_proto_to_model(plaintext_bytes)
+            payload = batch_to_internal_payload(batch)
+        except Exception as exc:
+            raise IngestError(f"decrypted protobuf payload invalid: {exc}") from exc
+    else:
+        try:
+            payload = parse_json_bytes(plaintext_bytes)
+        except Exception as exc:
+            raise IngestError("decrypted payload JSON invalid") from exc
 
     # validate decrypted telemetry
     try:
@@ -368,101 +401,32 @@ async def _process_encrypted_request(req) -> tuple[int, dict[str, Any]]:
         raise ValidationError("telemetry schema mismatch")
     _validate_age(payload.get("collected_at"), "payload.collected_at")
 
-    # Resolve storage and task queue from app.state (FastAPI) or app.extensions (legacy)
+    from server.security.tenant_scope import reject_supplied_tenant
+
+    try:
+        tenant_id = reject_supplied_tenant(payload.get("tenant_id"), agent_principal.tenant_id)
+    except ForbiddenError as exc:
+        raise IngestError(str(exc), status_code=403) from exc
+    if not payload.get("tenant_id") and tenant_id != config.agent_tenants.get(agent_id, config.default_tenant_id):
+        payload["tenant_id"] = tenant_id
+
+    # Resolve storage from app.state (FastAPI) or app.extensions (legacy)
     app = getattr(req, "app", None)
     storage = getattr(app.state, "storage", None) if app and hasattr(app, "state") else None
-    task_queue = getattr(app.state, "task_queue", None) if app and hasattr(app, "state") else None
-    ml_executor = getattr(app.state, "ml_executor", None) if app and hasattr(app, "state") else None
 
     if storage is None and app and hasattr(app, "extensions"):
         storage = app.extensions.get("insiedr_storage")
-        task_queue = app.extensions.get("task_queue")
-        ml_executor = app.extensions.get("ml_executor")
 
     if storage is None:
         raise StorageUnavailableError("storage is not configured")
 
     try:
         import anyio
+        from server.ingestion.kafka_buffer import submit_telemetry
 
-        def _persist():
-            # The durable storage transaction owns idempotency. The RAM replay
-            # adapter has an additional live-event projection to repair on retry,
-            # so it retains the pre-read needed by ensure_live().
-            ensure_live = getattr(storage, "ensure_live", None)
-            atomic_dedup = getattr(storage, "atomic_payload_deduplication", False)
-            if callable(ensure_live) or not atomic_dedup:
-                if _check_duplicate_policy(storage, envelope, payload):
-                    if callable(ensure_live):
-                        ensure_live(str(payload_id))
-                    return False
-            inserted = storage.store_raw_payload(envelope, payload)
-            # Read caches expire on short TTLs. Scanning/deleting Redis keys for
-            # every envelope destroys caching and adds synchronous disk work.
-            return inserted is not False
-
-        persisted = await anyio.to_thread.run_sync(_persist)
-        if not persisted:
-            return 202, {"ok": True, "payload_id": payload_id, "status": "accepted"}
-
-        # Dispatch coalesced tenant-scoped real-time notifications (no raw telemetry payloads)
-        try:
-            from server.api.events import dispatch_agent_event, dispatch_telemetry_event
-            from server.services.notification_service import notification_service
-            from server.storage.watermark import watermark_tracker
-
-            dispatch_telemetry_event(str(payload_id))
-            dispatch_agent_event({
-                "agent_id": payload.get("agent_id"),
-                "hostname": payload.get("hostname"),
-                "username": payload.get("username"),
-                "status": "active",
-                "collected_at": payload.get("collected_at"),
-                "tenant_id": agent_principal.tenant_id,
-            })
-            wm_seq = watermark_tracker.current(agent_principal.tenant_id)
-            notification_service.notify_telemetry_committed(
-                tenant_id=agent_principal.tenant_id,
-                committed_events=max(1, len(payload.get("collectors") or [])),
-                watermark=f"commit-{wm_seq}",
-            )
-            notification_service.publish_notification(
-                "endpoint.status",
-                tenant_id=agent_principal.tenant_id,
-                payload={
-                    "endpoint_id": payload.get("agent_id"),
-                    "hostname": payload.get("hostname"),
-                    "status": "online",
-                    "last_seen_at": payload.get("collected_at"),
-                },
-            )
-        except Exception:
-            pass
-
-        # Evaluate heuristics and risk scoring asynchronously (only if detection pipeline is enabled)
-        if config.enable_detection_pipeline:
-            try:
-                from server.risk.pipeline import process_telemetry_risk
-                from server.services.notification_service import notification_service
-
-                if not getattr(type(storage), 'risk_in_replay', False):
-                    risk_result = await anyio.to_thread.run_sync(process_telemetry_risk, storage, payload)
-                    if isinstance(risk_result, dict) and (risk_result.get("risk_score", 0) >= 40 or risk_result.get("alert_created")):
-                        notification_service.publish_notification(
-                            "alert.created",
-                            tenant_id=agent_principal.tenant_id,
-                            payload={
-                                "endpoint_id": payload.get("agent_id"),
-                                "hostname": payload.get("hostname"),
-                                "risk_score": risk_result.get("risk_score"),
-                                "risk_level": risk_result.get("risk_level"),
-                            },
-                        )
-            except Exception as risk_err:
-                logging.getLogger("insiedr.api.ingest").warning("Risk evaluation non-fatal notice: %s", risk_err)
-
-
-
+        await anyio.to_thread.run_sync(
+            submit_telemetry, getattr(app, "state", None), storage, "legacy", envelope, payload, agent_principal.tenant_id,
+        )
     except Exception as exc:
         import traceback
         traceback.print_exc()
@@ -471,3 +435,82 @@ async def _process_encrypted_request(req) -> tuple[int, dict[str, Any]]:
         raise StorageUnavailableError("storage persistence failed") from exc
 
     return 202, {"ok": True, "payload_id": payload_id, "status": "accepted"}
+
+
+def _store_legacy(storage, envelope, payload):
+    # The durable storage transaction owns idempotency. The RAM replay
+    # adapter has an additional live-event projection to repair on retry,
+    # so it retains the pre-read needed by ensure_live().
+    ensure_live = getattr(storage, "ensure_live", None)
+    atomic_dedup = getattr(storage, "atomic_payload_deduplication", False)
+    if callable(ensure_live) or not atomic_dedup:
+        if _check_duplicate_policy(storage, envelope, payload):
+            if callable(ensure_live):
+                ensure_live(str(payload["payload_id"]))
+            return False
+    inserted = storage.store_raw_payload(envelope, payload)
+    # Read caches expire on short TTLs. Scanning/deleting Redis keys for
+    # every envelope destroys caching and adds synchronous disk work.
+    return inserted is not False
+
+
+def persist_legacy(storage, envelope, payload, tenant_id) -> bool:
+    if not _store_legacy(storage, envelope, payload):
+        return False
+    payload_id = payload["payload_id"]
+    # Dispatch coalesced tenant-scoped real-time notifications (no raw telemetry payloads)
+    try:
+        from server.api.events import dispatch_agent_event, dispatch_telemetry_event
+        from server.services.notification_service import notification_service
+        from server.storage.watermark import watermark_tracker
+
+        dispatch_telemetry_event(str(payload_id))
+        dispatch_agent_event({
+            "agent_id": payload.get("agent_id"),
+            "hostname": payload.get("hostname"),
+            "username": payload.get("username"),
+            "status": "active",
+            "collected_at": payload.get("collected_at"),
+            "tenant_id": tenant_id,
+        })
+        wm_seq = watermark_tracker.current(tenant_id)
+        notification_service.notify_telemetry_committed(
+            tenant_id=tenant_id,
+            committed_events=max(1, len(payload.get("collectors") or [])),
+            watermark=f"commit-{wm_seq}",
+        )
+        notification_service.publish_notification(
+            "endpoint.status",
+            tenant_id=tenant_id,
+            payload={
+                "endpoint_id": payload.get("agent_id"),
+                "hostname": payload.get("hostname"),
+                "status": "online",
+                "last_seen_at": payload.get("collected_at"),
+            },
+        )
+    except Exception:
+        pass
+
+    # Evaluate heuristics and risk scoring asynchronously (only if detection pipeline is enabled)
+    if config.enable_detection_pipeline:
+        try:
+            from server.risk.pipeline import process_telemetry_risk
+            from server.services.notification_service import notification_service
+
+            if not getattr(type(storage), 'risk_in_replay', False):
+                risk_result = process_telemetry_risk(storage, payload)
+                if isinstance(risk_result, dict) and (risk_result.get("risk_score", 0) >= 40 or risk_result.get("alert_created")):
+                    notification_service.publish_notification(
+                        "alert.created",
+                        tenant_id=tenant_id,
+                        payload={
+                            "endpoint_id": payload.get("agent_id"),
+                            "hostname": payload.get("hostname"),
+                            "risk_score": risk_result.get("risk_score"),
+                            "risk_level": risk_result.get("risk_level"),
+                        },
+                    )
+        except Exception as risk_err:
+            logging.getLogger("insiedr.api.ingest").warning("Risk evaluation non-fatal notice: %s", risk_err)
+    return True

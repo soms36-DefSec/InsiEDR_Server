@@ -397,7 +397,11 @@ def batch_app(tmp_path, monkeypatch):
         archive_pg.db.close()
 
 
-def test_agent_enrollment_batch_ingest_zstd_aesgcm_idempotency_and_status(batch_app):
+def test_agent_enrollment_batch_ingest_zstd_aesgcm_idempotency_and_status(batch_app, monkeypatch):
+    from server.services.notification_service import notification_service
+
+    notices = []
+    monkeypatch.setattr(notification_service, "notify_telemetry_committed", lambda **kw: notices.append(kw))
     client, aes_key, ram = batch_app
 
     # Unauthenticated batch request fails closed (401)
@@ -491,7 +495,10 @@ def test_agent_enrollment_batch_ingest_zstd_aesgcm_idempotency_and_status(batch_
     )
 
     # Flush replay and verify batch status + Prometheus metrics
+    assert not notices
     ram.replay_once()
+    assert sum(n["committed_events"] for n in notices) == 4
+    assert all(n["tenant_id"] for n in notices)
     st = client.get(
         f"/api/v1/ingest/status/{b1['batch_id']}",
         headers={"Authorization": f"Bearer {token}"},

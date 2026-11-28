@@ -2,6 +2,8 @@
 
 For the current replication guarantees, scheduled retention, monitoring, and rollout gates, see [Reliability rollout](docs/RELIABILITY_ROLLOUT.md). Capacity on the target HDD requires measured validation.
 
+For Kafka-buffered agent ingestion, broker configuration, recovery and rollback, see [Kafka ingestion](docs/KAFKA_INGESTION.md).
+
 For the isolated Model V3 dataset replay and website presentation workflow, see [Model V3 dataset replay](docs/MODEL_V3_DATASET_REPLAY.md).
 
 [![Backend](https://img.shields.io/badge/Backend-FastAPI%20ASGI-009688.svg?style=flat&logo=fastapi)](https://fastapi.tiangolo.com)

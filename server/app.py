@@ -21,6 +21,7 @@ Architecture & Responsibilities:
 from __future__ import annotations
 
 import os
+import anyio
 import logging
 import threading
 from contextlib import asynccontextmanager
@@ -212,7 +213,17 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
             app.state.operations_monitor = OperationsMonitor(storage, app.state)
             app.state.operations_monitor.start()
 
-        yield
+        from server.ingestion.kafka_buffer import KafkaBuffer
+        kafka = KafkaBuffer.from_environment(storage)
+        app.state.kafka_buffer = kafka
+        try:
+            if kafka is not None:
+                kafka.start()
+            yield
+        finally:
+            if kafka is not None:
+                await anyio.to_thread.run_sync(kafka.close)
+            app.state.kafka_buffer = None
 
         # Shutdown phase
         app.state.shutting_down = True
@@ -287,7 +298,7 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
     register_error_handlers(app)
 
     # Register API routers (v1 SOC APIs, WS /ws/soc, Agent Ingestion, Auth, Docs, Dashboard)
-    from server.api.ingestion import admission_controller, router as ingestion_bp
+    from server.api.ingestion import admission_controller, router as ingestion_bp, ws_ingest_router
     from server.api.auth import router as operator_auth_router
     from server.api.v1.websocket import SOCConnectionManager
     from server.api.model_review import router as model_review_router
@@ -299,6 +310,7 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
     app.include_router(analysis_bp)
     app.include_router(logs_bp)
     app.include_router(ingestion_bp)
+    app.include_router(ws_ingest_router)
     app.include_router(metrics_router)
     app.include_router(health_bp)
     app.include_router(operator_auth_router)
@@ -331,5 +343,7 @@ app = create_app()
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("server.app:app", host="0.0.0.0", port=5000, reload=True)
+    from server.tls import uvicorn_tls13_kwargs
+
+    uvicorn.run("server.app:app", host="0.0.0.0", port=5000, reload=True, **uvicorn_tls13_kwargs())
 

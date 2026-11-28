@@ -3,10 +3,16 @@ import { useQuery } from '@tanstack/react-query';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { ExternalLink, Monitor, Search } from 'lucide-react';
 import { Badge } from '../../components/ui/Badge';
+import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
-import { fetchEndpointSensorHealth, fetchEndpoints, fetchEndpointTimeline } from '../../services/api.client';
+import { Input } from '../../components/ui/Input';
+import {
+  fetchEndpointSensorHealth,
+  fetchEndpoints,
+  fetchEndpointTimeline,
+} from '../../services/api.client';
+import { FOCUS_RING_CLASS } from '../../styles/monochrome';
 import { formatDateTime } from '../../utils/formatters';
-import { severityBadgeClass, severityLabel } from '../log-explorer/event.types';
 
 export const EndpointsPage: React.FC = () => {
   const navigate = useNavigate();
@@ -18,21 +24,19 @@ export const EndpointsPage: React.FC = () => {
   const endpointsQuery = useQuery({
     queryKey: ['endpoints'],
     queryFn: ({ signal }) => fetchEndpoints(signal),
-    staleTime: 15_000,
+    refetchInterval: 20_000,
   });
 
   const timelineQuery = useQuery({
     queryKey: ['endpoint-timeline', selectedId],
-    enabled: Boolean(selectedId),
     queryFn: ({ signal }) => fetchEndpointTimeline(selectedId!, { hours: 24, limit: 100 }, signal),
-    staleTime: 15_000,
+    enabled: Boolean(selectedId),
   });
 
   const sensorHealthQuery = useQuery({
     queryKey: ['endpoint-sensor-health', selectedId],
-    enabled: Boolean(selectedId),
     queryFn: ({ signal }) => fetchEndpointSensorHealth(selectedId!, signal),
-    staleTime: 15_000,
+    enabled: Boolean(selectedId),
   });
 
   const filteredEndpoints = useMemo(() => {
@@ -42,89 +46,87 @@ export const EndpointsPage: React.FC = () => {
     return items.filter(
       (ep) =>
         ep.hostname.toLowerCase().includes(q) ||
-        ep.endpoint_id.toLowerCase().includes(q) ||
-        ep.user_name.toLowerCase().includes(q),
+        ep.user_name.toLowerCase().includes(q) ||
+        ep.endpoint_id.toLowerCase().includes(q),
     );
-  }, [endpointsQuery.data?.items, filterText]);
+  }, [endpointsQuery.data, filterText]);
 
   const summary = endpointsQuery.data?.summary;
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-lg font-semibold tracking-tight text-slate-900">Endpoints</h1>
-          <p className="text-xs text-slate-500">
-            Enrolled Windows hosts, liveness presence, active risk posture, and per-host timeline
+        <div className="flex flex-wrap items-baseline gap-2.5">
+          <h1 className="text-base font-semibold tracking-tight text-black">Endpoint Management</h1>
+          <p className="text-xs text-neutral-600 tabular-nums">
+            {summary
+              ? `${summary.online} online · ${summary.offline} offline · ${summary.total} enrolled`
+              : 'Loading endpoint inventory…'}
           </p>
         </div>
 
-        <div className="flex items-center gap-3 text-xs text-slate-600">
-          <span>
-            Online: <strong className="font-mono text-emerald-700">{summary?.online ?? 0}</strong>
-          </span>
-          <span>
-            Offline: <strong className="font-mono text-slate-700">{summary?.offline ?? 0}</strong>
-          </span>
-          <span>
-            Total: <strong className="font-mono text-slate-900">{summary?.total ?? 0}</strong>
-          </span>
+        <div className="relative w-full sm:w-72">
+          <Search
+            className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-500"
+            aria-hidden="true"
+          />
+          <Input
+            type="text"
+            value={filterText}
+            onChange={(e) => setFilterText(e.target.value)}
+            placeholder="Search host, agent ID, or user..."
+            aria-label="Filter endpoints"
+            className="w-full pl-8"
+          />
         </div>
       </div>
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         <div className="lg:col-span-6">
-          <Card
-            title="Enrolled Fleet"
-            action={
-              <div className="relative">
-                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
-                <input
-                  type="search"
-                  value={filterText}
-                  onChange={(e) => setFilterText(e.target.value)}
-                  placeholder="Filter host or user..."
-                  className="rounded border border-slate-300 py-1 pl-8 pr-2.5 text-xs text-slate-900"
-                />
-              </div>
-            }
-            noPadding
-          >
-            <div className="max-h-[580px] divide-y divide-slate-100 overflow-y-auto">
+          <Card title="Enrolled Fleet" subtitle="Select an endpoint to view its 24h timeline" noPadding>
+            <div className="max-h-[600px] divide-y divide-neutral-200 overflow-y-auto">
               {endpointsQuery.isLoading ? (
-                <p className="p-4 text-xs text-slate-500">Loading endpoints…</p>
+                <p className="p-4 text-xs text-neutral-600">Loading endpoints…</p>
               ) : filteredEndpoints.length === 0 ? (
-                <p className="p-4 text-xs text-slate-500">No endpoints match this filter.</p>
+                <p className="p-6 text-center text-xs text-neutral-600">
+                  No endpoints match your filter.
+                </p>
               ) : (
                 filteredEndpoints.map((ep) => {
                   const isSelected = ep.endpoint_id === selectedId;
                   return (
                     <div
                       key={ep.endpoint_id}
+                      role="button"
+                      tabIndex={0}
                       onClick={() => setSearchParams({ selected: ep.endpoint_id }, { replace: true })}
-                      className={`flex cursor-pointer items-center justify-between gap-3 px-4 py-3 text-xs transition-colors ${
-                        isSelected ? 'bg-blue-50/90' : 'hover:bg-slate-50'
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSearchParams({ selected: ep.endpoint_id }, { replace: true });
+                        }
+                      }}
+                      className={`flex cursor-pointer items-center justify-between gap-3 px-4 py-3 text-xs transition-colors ${FOCUS_RING_CLASS} ${
+                        isSelected
+                          ? 'bg-neutral-100 ring-1 ring-inset ring-black font-medium'
+                          : 'bg-white hover:bg-neutral-50'
                       }`}
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <Monitor className="h-3.5 w-3.5 shrink-0 text-slate-500" />
-                          <span className="font-mono font-semibold text-slate-900 truncate">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Monitor className="h-3.5 w-3.5 shrink-0 text-black" aria-hidden="true" />
+                          <span className="truncate font-mono font-semibold text-black">
                             {ep.hostname}
                           </span>
-                          <Badge variant="status" level={ep.status} size="sm">
-                            {ep.status}
-                          </Badge>
+                          <Badge variant="status" level={ep.status} size="sm" />
                         </div>
-                        <div className="mt-1 text-slate-500 truncate">
+                        <div className="mt-1 truncate text-neutral-600 tabular-nums">
                           User: {ep.user_name || '—'} · Seen {formatDateTime(ep.last_seen_at)}
                         </div>
                       </div>
 
                       <div className="flex shrink-0 items-center gap-2">
-                        <Badge variant="risk" level={ep.risk_level} size="sm">
-                          {ep.risk_level}
-                        </Badge>
+                        <Badge variant="risk" level={ep.risk_level} size="sm" />
                         <button
                           type="button"
                           onClick={(e) => {
@@ -133,10 +135,11 @@ export const EndpointsPage: React.FC = () => {
                               `/log-explorer?endpoint_id=${encodeURIComponent(ep.endpoint_id)}&time=24h`,
                             );
                           }}
-                          className="rounded border border-slate-200 bg-white p-1.5 text-blue-700 hover:bg-blue-50 cursor-pointer"
+                          className={`rounded border border-neutral-300 bg-white p-1.5 text-black hover:border-black hover:bg-neutral-100 cursor-pointer ${FOCUS_RING_CLASS}`}
                           title="Open in Log Explorer"
+                          aria-label={`Open ${ep.hostname} in Log Explorer`}
                         >
-                          <ExternalLink className="h-3.5 w-3.5" />
+                          <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                       </div>
                     </div>
@@ -147,56 +150,64 @@ export const EndpointsPage: React.FC = () => {
           </Card>
         </div>
 
-        <div className="lg:col-span-6">
+        <div className="space-y-4 lg:col-span-6">
           <Card
             title={selectedId ? `Endpoint Timeline · ${selectedId}` : 'Endpoint Timeline'}
-            subtitle={selectedId ? 'Last 24 hours from /api/v1/endpoints/{id}/timeline' : 'Select an endpoint on the left'}
+            subtitle={
+              selectedId
+                ? 'Last 24 hours from /api/v1/endpoints/{id}/timeline'
+                : 'Select an endpoint on the left'
+            }
             action={
               selectedId ? (
-                <button
+                <Button
                   type="button"
+                  size="sm"
+                  variant="secondary"
                   onClick={() =>
                     navigate(`/log-explorer?endpoint_id=${encodeURIComponent(selectedId)}&time=24h`)
                   }
-                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-blue-700 hover:bg-blue-50 cursor-pointer"
                 >
-                  Open in Log Explorer
-                  <ExternalLink className="h-3 w-3" />
-                </button>
+                  <span>Open in Log Explorer</span>
+                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                </Button>
               ) : null
             }
           >
             {!selectedId ? (
-              <p className="py-12 text-center text-xs text-slate-500">
+              <p className="py-12 text-center text-xs text-neutral-600">
                 Choose an endpoint to inspect its investigation timeline.
               </p>
             ) : timelineQuery.isLoading ? (
-              <p className="py-12 text-center text-xs text-slate-500">Loading endpoint timeline…</p>
+              <p className="py-12 text-center text-xs text-neutral-600">Loading endpoint timeline…</p>
             ) : timelineQuery.isError ? (
-              <p role="alert" className="text-xs text-red-700">
+              <p role="alert" className="text-xs font-medium text-black">
                 {timelineQuery.error.message}
               </p>
             ) : (timelineQuery.data?.items || []).length === 0 ? (
-              <p className="py-12 text-center text-xs text-slate-500">No events in the last 24h.</p>
+              <p className="py-12 text-center text-xs text-neutral-600">No events in the last 24h.</p>
             ) : (
-              <div className="max-h-[520px] divide-y divide-slate-100 overflow-y-auto">
+              <div className="max-h-[420px] divide-y divide-neutral-200 overflow-y-auto">
                 {(timelineQuery.data?.items || []).map((ev) => (
                   <div key={ev.event_id} className="flex items-start justify-between gap-2 py-2.5 text-xs">
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-slate-500">{formatDateTime(ev.event_time)}</span>
-                        <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-medium text-slate-800">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-neutral-600 tabular-nums">
+                          {formatDateTime(ev.event_time)}
+                        </span>
+                        <span className="rounded border border-neutral-300 bg-white px-1.5 py-0.5 font-mono text-[11px] font-medium text-black">
                           {ev.event_type}
                         </span>
-                        <span className="text-slate-700">{ev.event_action}</span>
+                        <span className="text-neutral-800">{ev.event_action}</span>
                       </div>
-                      <p className="mt-1 font-mono text-slate-600 truncate">
+                      <p
+                        className="mt-1 truncate font-mono text-neutral-700"
+                        title={ev.file_path || ev.process_name || ev.summary_preview || ''}
+                      >
                         {ev.file_path || ev.process_name || ev.summary_preview || '—'}
                       </p>
                     </div>
-                    <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${severityBadgeClass(ev.severity)}`}>
-                      {severityLabel(ev.severity)}
-                    </span>
+                    <Badge variant="risk" level={ev.severity} size="sm" />
                   </div>
                 ))}
               </div>
@@ -204,66 +215,61 @@ export const EndpointsPage: React.FC = () => {
           </Card>
 
           {selectedId ? (
-            <div className="mt-4">
-              <Card
-                title={`Sensor Health Matrix · ${selectedId}`}
-                subtitle="Collector capability status, ETW drops, and coverage gaps"
-              >
-                {sensorHealthQuery.isLoading ? (
-                  <p className="py-4 text-xs text-slate-500">Loading sensor health…</p>
-                ) : sensorHealthQuery.isError ? (
-                  <p role="alert" className="text-xs text-red-700">
-                    {sensorHealthQuery.error.message}
-                  </p>
-                ) : (
-                  <div className="space-y-3 text-xs">
-                    <div className="flex flex-wrap items-center gap-3">
-                      <Badge variant="status" level={sensorHealthQuery.data?.etw_active ? 'online' : 'offline'} size="sm">
-                        ETW {sensorHealthQuery.data?.etw_active ? 'Active' : 'Inactive'}
-                      </Badge>
-                      <span className="text-slate-600">
-                        Drops: <strong className="font-mono text-slate-900">{sensorHealthQuery.data?.dropped_events ?? 0}</strong>
-                      </span>
-                      <span className="text-slate-600">
-                        Coverage Gap:{' '}
-                        <strong className="font-mono text-slate-900">
-                          {sensorHealthQuery.data?.coverage_gap ? sensorHealthQuery.data?.last_gap_reason || 'yes' : 'none'}
-                        </strong>
-                      </span>
-                    </div>
-                    {(sensorHealthQuery.data?.collectors || []).length === 0 ? (
-                      <p className="text-slate-500">No collector heartbeats stored yet.</p>
-                    ) : (
-                      <div className="max-h-[240px] divide-y divide-slate-100 overflow-y-auto rounded border border-slate-100">
-                        {(sensorHealthQuery.data?.collectors || []).map((c) => (
-                          <div key={c.collector} className="flex items-center justify-between gap-2 px-3 py-1.5">
-                            <div className="min-w-0 flex-1">
-                              <span className="font-mono font-medium text-slate-900">{c.collector}</span>
-                              {c.error_message ? (
-                                <p className="truncate text-[11px] text-slate-500">{c.error_message}</p>
-                              ) : null}
-                            </div>
-                            <span
-                              className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                                c.status === 'healthy'
-                                  ? 'bg-emerald-50 text-emerald-700'
-                                  : c.status === 'partial'
-                                    ? 'bg-amber-50 text-amber-700'
-                                    : c.status === 'unavailable'
-                                      ? 'bg-slate-100 text-slate-600'
-                                      : 'bg-red-50 text-red-700'
-                              }`}
-                            >
-                              {c.status}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
+            <Card
+              title={`Sensor Health Matrix · ${selectedId}`}
+              subtitle="Collector capability status, ETW drops, and coverage gaps"
+            >
+              {sensorHealthQuery.isLoading ? (
+                <p className="py-4 text-xs text-neutral-600">Loading sensor health…</p>
+              ) : sensorHealthQuery.isError ? (
+                <p role="alert" className="text-xs font-medium text-black">
+                  {sensorHealthQuery.error.message}
+                </p>
+              ) : (
+                <div className="space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-3 tabular-nums">
+                    <Badge
+                      variant="status"
+                      level={sensorHealthQuery.data?.etw_active ? 'online' : 'offline'}
+                      size="sm"
+                    >
+                      ETW {sensorHealthQuery.data?.etw_active ? 'Active' : 'Inactive'}
+                    </Badge>
+                    <span className="text-neutral-700">
+                      Drops:{' '}
+                      <strong className="font-mono text-black">
+                        {sensorHealthQuery.data?.dropped_events ?? 0}
+                      </strong>
+                    </span>
+                    <span className="text-neutral-700">
+                      Coverage Gap:{' '}
+                      <strong className="font-mono text-black">
+                        {sensorHealthQuery.data?.coverage_gap
+                          ? sensorHealthQuery.data?.last_gap_reason || 'yes'
+                          : 'none'}
+                      </strong>
+                    </span>
                   </div>
-                )}
-              </Card>
-            </div>
+                  {(sensorHealthQuery.data?.collectors || []).length === 0 ? (
+                    <p className="text-neutral-600">No collector heartbeats stored yet.</p>
+                  ) : (
+                    <div className="max-h-[240px] divide-y divide-neutral-200 overflow-y-auto rounded border border-neutral-200">
+                      {(sensorHealthQuery.data?.collectors || []).map((c) => (
+                        <div key={c.collector} className="flex items-center justify-between gap-2 px-3 py-1.5">
+                          <div className="min-w-0 flex-1">
+                            <span className="font-mono font-medium text-black">{c.collector}</span>
+                            {c.error_message ? (
+                              <p className="truncate text-[11px] text-neutral-600">{c.error_message}</p>
+                            ) : null}
+                          </div>
+                          <Badge variant="status" level={c.status} size="sm" />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </Card>
           ) : null}
         </div>
       </div>

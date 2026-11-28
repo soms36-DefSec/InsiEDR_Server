@@ -1,48 +1,42 @@
-/**
- * InsiEDR Surface Card Container
- * ==============================
- *
- * Architectural Role:
- *   Structural visual container providing consistent borders, subtle drop shadows,
- *   optional header title/subtitle/actions zones, and customizable padding for
- *   dashboard widgets and plugin viewports.
- */
-
 import React from 'react';
 
 export interface CardProps {
-  title?: React.ReactNode;
-  subtitle?: React.ReactNode;
-  action?: React.ReactNode;
   children: React.ReactNode;
+  title?: string;
+  subtitle?: string;
+  action?: React.ReactNode;
   className?: string;
-  bodyClassName?: string;
   noPadding?: boolean;
 }
 
 export const Card: React.FC<CardProps> = ({
+  children,
   title,
   subtitle,
   action,
-  children,
   className = '',
-  bodyClassName = '',
   noPadding = false,
 }) => {
-  const hasHeader = title || action;
-
   return (
-    <div className={`bg-white border border-slate-200/90 rounded-lg shadow-[0_1px_2px_rgba(0,0,0,0.03)] overflow-hidden ${className}`}>
-      {hasHeader && (
-        <div className="px-5 py-3.5 border-b border-slate-200/80 flex items-center justify-between gap-4 bg-white">
-          <div>
-            {title && <h3 className="text-sm font-semibold text-slate-900 tracking-tight">{title}</h3>}
-            {subtitle && <p className="text-xs text-slate-500 mt-0.5">{subtitle}</p>}
+    <section
+      className={`overflow-hidden rounded-md border border-neutral-200 bg-white ${className}`}
+    >
+      {(title || subtitle || action) && (
+        <div className="flex items-center justify-between gap-3 border-b border-neutral-200 bg-neutral-50 px-4 py-3">
+          <div className="min-w-0">
+            {title && (
+              <h3 className="truncate text-sm font-semibold tracking-tight text-black">
+                {title}
+              </h3>
+            )}
+            {subtitle && (
+              <p className="mt-0.5 truncate text-xs text-neutral-600">{subtitle}</p>
+            )}
           </div>
-          {action && <div className="flex items-center gap-2">{action}</div>}
+          {action && <div className="shrink-0">{action}</div>}
         </div>
       )}
-      <div className={noPadding ? bodyClassName : `p-5 ${bodyClassName}`}>{children}</div>
-    </div>
+      <div className={noPadding ? '' : 'p-4'}>{children}</div>
+    </section>
   );
 };

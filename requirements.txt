@@ -5,6 +5,8 @@ fastapi>=0.110.0
 uvicorn[standard]>=0.28.0
 httpx>=0.27.0
 redis>=5.0.0
+confluent-kafka>=2.8,<3
+backports.zstd>=1,<2; python_version < "3.14"
 clickhouse-connect>=0.7.0
 boto3>=1.36,<2
 pydantic>=2.0
@@ -20,6 +22,7 @@ pywin32>=306; platform_system=="Windows"
 # Data Processing & Export
 numpy>=1.24.0
 pandas>=2.0.0
+protobuf>=7.35.0,<8
 
 # Testing
 pytest>=7.0

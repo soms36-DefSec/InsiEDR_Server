@@ -257,7 +257,8 @@ test('WS /ws/soc answers heartbeat, coalesces telemetry bursts, reconnects with 
   try {
     await page.goto(base);
     await page.getByText('LIVE-HOST-V1', { exact: true }).waitFor();
-    await page.getByText('Stream live', { exact: true }).waitFor();
+    await page.getByTestId('ws-status-indicator').filter({ hasText: 'Live' }).waitFor();
+    await page.getByTestId('live-pause-toggle').filter({ hasText: 'Stream live · Pause' }).waitFor();
 
     // Heartbeat ACK verified
     await page.waitForTimeout(50);
@@ -583,6 +584,247 @@ test('investigation pause, safe EventDetailsDrawer XSS immunity, pivots, and 401
     await page.getByRole('heading', { name: 'Session Expired — Re-authenticate' }).waitFor();
     // Loaded rows remain preserved underneath modal!
     await page.getByText('USB-HOST-1', { exact: true }).first().waitFor();
+
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('monochrome workspace, long values, empty state, keyboard navigation, SOC Matrix, desktop & narrow viewports', async () => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+
+  const longFilePath =
+    'C:\\Users\\alice.johnson\\AppData\\Local\\Temp\\Staging\\VeryLongDirectorySegmentAlphaBetaGammaDelta\\sensitive_customer_export_archive_2026_final_v2.xlsx';
+  const longProcessName = 'custom_enterprise_telemetry_forwarder_worker_service_x64.exe';
+  let emptyMode = false;
+
+  await page.routeWebSocket('**/ws/soc*', (route) => {
+    route.send(
+      JSON.stringify({
+        version: 1,
+        type: 'heartbeat',
+        sequence: 1,
+        scope: 'tenant',
+        tenant_id: DEFAULT_SESSION.tenant_id,
+        server_time: new Date().toISOString(),
+      }),
+    );
+  });
+
+  await page.route('**/api/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/auth/session') {
+      await route.fulfill({ json: DEFAULT_SESSION });
+    } else if (url.pathname === '/api/v1/system/health') {
+      await route.fulfill({ json: makeSystemHealth() });
+    } else if (url.pathname === '/api/v1/events/search') {
+      await route.fulfill({
+        json: {
+          items: emptyMode
+            ? []
+            : [
+                {
+                  event_id: 'evt-long-1',
+                  payload_id: 'pid-long-1',
+                  event_time: '2026-11-25T10:15:30.000Z',
+                  ingest_time: '2026-11-25T10:15:31.000Z',
+                  ingest_seq: 777,
+                  endpoint_id: 'ep-long',
+                  hostname: 'WIN-FINANCE-09',
+                  user_name: 'alice',
+                  event_type: 'file',
+                  event_action: 'file_copied',
+                  severity: 88,
+                  process_name: longProcessName,
+                  file_path: longFilePath,
+                  status: 'warning',
+                  summary_preview: longFilePath,
+                },
+              ],
+          pagination: { next_cursor: null, has_more: false, snapshot: 'snap-long' },
+          meta: {
+            query_time_ms: 11,
+            partial: false,
+            data_lag_ms: 350,
+            snapshot_seq: 777,
+            latest_seq: 777,
+            watermark: 'commit-777',
+            backend: 'clickhouse',
+          },
+        },
+      });
+    } else if (url.pathname === '/api/v1/events/evt-long-1') {
+      await route.fulfill({
+        json: {
+          event_id: 'evt-long-1',
+          payload_id: 'pid-long-1',
+          event_time: '2026-11-25T10:15:30.000Z',
+          ingest_time: '2026-11-25T10:15:31.000Z',
+          ingest_seq: 777,
+          endpoint_id: 'ep-long',
+          hostname: 'WIN-FINANCE-09',
+          user_name: 'alice',
+          event_type: 'file',
+          event_action: 'file_copied',
+          severity: 88,
+          process_name: longProcessName,
+          file_path: longFilePath,
+          status: 'warning',
+          summary_preview: longFilePath,
+          payload: { full_path: longFilePath },
+          features: {},
+          risk: {},
+          related_events: [],
+        },
+      });
+    } else if (url.pathname === '/api/v1/events/histogram') {
+      await route.fulfill({ json: { interval: '1m', start: '', end: '', total_events: emptyMode ? 0 : 1, buckets: [] } });
+    } else if (url.pathname === '/api/v1/events/facets') {
+      await route.fulfill({ json: { event_types: [], hostnames: [], users: [], statuses: [], processes: [] } });
+    } else if (url.pathname === '/api/v1/alerts') {
+      await route.fulfill({ json: { items: [], counts: { critical: 0, high: 0, medium: 0, low: 0, open: 0 } } });
+    } else if (url.pathname === '/api/v1/endpoints') {
+      await route.fulfill({
+        json: {
+          items: [
+            {
+              endpoint_id: 'ep-long',
+              agent_id: 'ep-long',
+              hostname: 'WIN-FINANCE-09',
+              user_name: 'alice',
+              status: 'online',
+              raw_status: 'active',
+              risk_level: 'CRITICAL',
+              risk_score: 94,
+              last_seen_at: new Date().toISOString(),
+            },
+          ],
+          summary: { total: 1, online: 1, offline: 0 },
+        },
+      });
+    } else if (url.pathname === '/api/risk-events') {
+      await route.fulfill({
+        json: {
+          ok: true,
+          risk_events: [
+            {
+              id: 1,
+              agent_id: 'ep-long',
+              hostname: 'WIN-FINANCE-09',
+              username: 'alice',
+              risk_score: 94,
+              created_at: new Date().toISOString(),
+              correlated_signals_json: {
+                cert_scenarios: [{ id: 'CERT-EXFIL', description: 'Bulk archive staging' }],
+                heuristics: {
+                  detections: [
+                    {
+                      scenario: 'Sensitive File Staging',
+                      severity: 'CRITICAL',
+                      score: 94,
+                      reasons: ['High volume read/write pattern'],
+                    },
+                  ],
+                  domain_scores: { LOGON: 20, FILE: 92, DEVICE: 40, HTTP: 15 },
+                },
+              },
+            },
+          ],
+        },
+      });
+    } else if (url.pathname.startsWith('/api/v1/detection/ml/endpoints/')) {
+      await route.fulfill({
+        json: {
+          ok: true,
+          agent_id: 'ep-long',
+          as_of: '2026-11-25',
+          model_state: 'available',
+          freshness_days: 0,
+          consecutive_complete_days: 24,
+          forecast_ready: true,
+          review_eligible: true,
+          prediction: {
+            agent_id: 'ep-long',
+            review_date: '2026-11-25',
+            threat_probability: 0.91,
+            fused_risk: 0.89,
+            if_risk: 0.78,
+            forecasted_risk: 0.85,
+            drift_error: 0.0912,
+            predicted_scenario: 'exfiltration',
+            selection_status: 'selected',
+            observation_complete: true,
+          },
+        },
+      });
+    } else {
+      await route.fulfill({ json: { items: [] } });
+    }
+  });
+
+  try {
+    await page.goto(base);
+    await page.getByText('WIN-FINANCE-09', { exact: true }).waitFor();
+
+    // Verify pure white body surface & no desktop horizontal page overflow
+    const desktopMetrics = await page.evaluate(() => ({
+      bg: getComputedStyle(document.body).backgroundColor,
+      overflowX: document.documentElement.scrollWidth - window.innerWidth,
+    }));
+    assert.equal(desktopMetrics.bg, 'rgb(255, 255, 255)');
+    assert.ok(desktopMetrics.overflowX <= 1, `Desktop overflowX=${desktopMetrics.overflowX}`);
+
+    // Explicit severity label & keyboard full-value dialog
+    await page.getByRole('row').filter({ hasText: 'WIN-FINANCE-09' }).getByText('Critical', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'View full target value for evt-long-1' }).click();
+    await page.getByRole('dialog').getByText(longFilePath, { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+
+    // Keyboard Enter opens Event Evidence Drawer with full untruncated path
+    const row = page.getByRole('row').filter({ hasText: 'WIN-FINANCE-09' });
+    await row.focus();
+    await row.press('Enter');
+    await page.getByText('Event Evidence Drawer', { exact: true }).waitFor();
+    await page.getByRole('dialog').getByText(longFilePath, { exact: false }).first().waitFor();
+    await page.keyboard.press('Escape');
+
+    // Empty state distinct message
+    emptyMode = true;
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await page.getByText('No events match the selected time range and filters.', { exact: true }).waitFor();
+
+    // Restored SOC Matrix workflow + DrillDownDrawer
+    emptyMode = false;
+    await page.getByRole('link', { name: 'SOC Matrix', exact: true }).click();
+    await page.getByText('Endpoint & User Risk Matrix', { exact: true }).waitFor();
+    await page.getByText('Attack Surface & Domain Vectors', { exact: true }).waitFor();
+    const matrixRow = page.getByRole('row').filter({ hasText: 'WIN-FINANCE-09' });
+    await matrixRow.click();
+    await page.getByRole('dialog').getByText('SOC Action Protocol', { exact: true }).waitFor();
+    await page.getByRole('dialog').getByText('Sensitive File Staging', { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+
+    // Narrow viewport (390px) check: zero page overflow & working mobile menu
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(100);
+    const mobileOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    assert.ok(mobileOverflow <= 1, `Mobile overflowX=${mobileOverflow}`);
+
+    await page.getByRole('button', { name: 'Open navigation menu' }).click();
+    await page.getByRole('navigation', { name: 'Mobile SOC Modules' }).getByRole('link', { name: 'Log Explorer' }).click();
+    await page.getByRole('heading', { name: 'Log Explorer' }).waitFor();
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await page.getByTestId('event-table-viewport').getByText('WIN-FINANCE-09', { exact: true }).waitFor();
+
+    const postNavMobileOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    assert.ok(postNavMobileOverflow <= 1, `Log Explorer mobile overflowX=${postNavMobileOverflow}`);
 
     assert.deepEqual(errors, []);
   } finally {

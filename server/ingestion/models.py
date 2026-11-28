@@ -170,10 +170,10 @@ class AgentPolicyResponse(BaseModel):
 def batch_to_internal_payload(batch: TelemetryBatch, *, received_at: datetime | None = None) -> dict[str, Any]:
     """Adapt a TelemetryBatch into the internal collector-compatible payload shape.
 
-    Preserves each event's stable UUID as `id` so ClickHouse deduplication and
-    replacing merges remain deterministic across retries.
+    Preserves each event's stable UUID as `id` and avoids injecting wall-clock
+    timestamps so `payload_registry` decrypted payload hashes remain identical
+    across idempotent retries.
     """
-    now_iso = (received_at or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(timespec="milliseconds")
     latest_event_time = max(ev.event_time for ev in batch.events)
     if latest_event_time.tzinfo is None:
         latest_event_time = latest_event_time.replace(tzinfo=timezone.utc)
@@ -219,7 +219,7 @@ def batch_to_internal_payload(batch: TelemetryBatch, *, received_at: datetime | 
             entry["error"] = ev.error
         collectors.append(entry)
 
-    return {
+    out: dict[str, Any] = {
         "protocol_version": "2.0",
         "schema": "insiedr.agent.telemetry.v1",
         "payload_id": str(batch.batch_id),
@@ -231,7 +231,6 @@ def batch_to_internal_payload(batch: TelemetryBatch, *, received_at: datetime | 
         "hostname": hostname,
         "username": username,
         "collected_at": collected_iso,
-        "received_at": now_iso,
         "summary": {
             "collector_count": len(collectors),
             "success_count": success_count,
@@ -239,3 +238,6 @@ def batch_to_internal_payload(batch: TelemetryBatch, *, received_at: datetime | 
         },
         "collectors": collectors,
     }
+    if received_at is not None:
+        out["received_at"] = received_at.astimezone(timezone.utc).isoformat(timespec="milliseconds")
+    return out

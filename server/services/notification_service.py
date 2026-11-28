@@ -133,3 +133,15 @@ class SOCNotificationService:
 
 
 notification_service = SOCNotificationService()
+
+
+def notify_searchable_batch(tenant_id: str, count: int) -> None:
+    from server.storage.watermark import watermark_tracker
+
+    try:
+        notification_service.notify_telemetry_committed(
+            tenant_id=tenant_id, committed_events=count,
+            watermark=f"commit-{watermark_tracker.current(tenant_id)}",
+        )
+    except Exception:
+        logger.exception("Unable to notify dashboard of searchable batch")

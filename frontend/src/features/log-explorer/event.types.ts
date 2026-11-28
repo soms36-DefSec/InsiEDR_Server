@@ -109,11 +109,11 @@ export function severityLabel(severity: number): 'Critical' | 'High' | 'Medium' 
 }
 
 export function severityBadgeClass(severity: number): string {
-  if (severity >= 90) return 'bg-red-50 text-red-700 border-red-200';
-  if (severity >= 70) return 'bg-orange-50 text-orange-700 border-orange-200';
-  if (severity >= 40) return 'bg-amber-50 text-amber-700 border-amber-200';
-  if (severity >= 20) return 'bg-sky-50 text-sky-700 border-sky-200';
-  return 'bg-slate-100 text-slate-600 border-slate-200';
+  if (severity >= 80) return 'bg-black text-white border-black font-semibold';
+  if (severity >= 60) return 'bg-white text-black border-black border-[1.5px] font-semibold';
+  if (severity >= 40) return 'bg-neutral-100 text-black border-neutral-600 font-medium';
+  if (severity >= 20) return 'bg-white text-neutral-800 border-neutral-300 font-medium';
+  return 'bg-white text-neutral-600 border-neutral-200 font-normal';
 }
 
 export function timePresetToRange(preset: TimePreset, customStart?: string | null, customEnd?: string | null): { start?: string; end?: string } {

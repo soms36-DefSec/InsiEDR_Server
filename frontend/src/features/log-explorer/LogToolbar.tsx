@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
+  BarChart3,
   Bookmark,
   Check,
   Clock,
@@ -10,8 +11,10 @@ import {
   Trash2,
 } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
+import { Input } from '../../components/ui/Input';
 import { fetchExportStatus } from '../../services/api.client';
 import { useSessionStore } from '../../stores/session.store';
+import { FOCUS_RING_CLASS } from '../../styles/monochrome';
 import type { EventQueryState, SavedView, TimePreset } from './event.types';
 import { useDeleteViewMutation, useSavedViews, useSaveViewMutation, useStartExportMutation } from './useEventQuery';
 import { buildEventSearchBody } from './filterParams';
@@ -24,13 +27,15 @@ export interface LogToolbarProps {
   onApplySavedView: (view: SavedView) => void;
   onRefreshNow: () => void;
   isFetching: boolean;
+  showTimeline?: boolean;
+  onToggleTimeline?: () => void;
 }
 
 const TIME_PRESETS: Array<{ value: TimePreset; label: string }> = [
-  { value: '15m', label: '15 minutes' },
-  { value: '1h', label: '1 hour' },
-  { value: '24h', label: '24 hours' },
-  { value: '7d', label: '7 days' },
+  { value: '15m', label: '15m' },
+  { value: '1h', label: '1h' },
+  { value: '24h', label: '24h' },
+  { value: '7d', label: '7d' },
   { value: 'custom', label: 'Custom' },
 ];
 
@@ -42,6 +47,8 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
   onApplySavedView,
   onRefreshNow,
   isFetching,
+  showTimeline = true,
+  onToggleTimeline,
 }) => {
   const hasPermission = useSessionStore((s) => s.hasPermission);
   const canSaveViews = hasPermission('saved_views:write');
@@ -54,7 +61,12 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
   const [customStart, setCustomStart] = useState(queryState.startTime || '');
   const [customEnd, setCustomEnd] = useState(queryState.endTime || '');
 
-  const [exportJob, setExportJob] = useState<{ id: string; status: string; downloadUrl?: string | null; error?: string | null } | null>(null);
+  const [exportJob, setExportJob] = useState<{
+    id: string;
+    status: string;
+    downloadUrl?: string | null;
+    error?: string | null;
+  } | null>(null);
 
   const savedViewsQuery = useSavedViews(viewsOpen || hasPermission('saved_views:read'));
   const saveViewMutation = useSaveViewMutation();
@@ -115,13 +127,13 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
   };
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-4 py-2.5 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
+    <div className="flex flex-wrap items-center justify-between gap-2 bg-white px-4 py-2">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="inline-flex items-center gap-1 text-xs font-semibold uppercase tracking-wide text-slate-500">
-          <Clock className="h-3.5 w-3.5" />
+        <span className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-neutral-600">
+          <Clock className="h-3.5 w-3.5" aria-hidden="true" />
           Window
         </span>
-        <div className="inline-flex rounded-md border border-slate-200 bg-slate-50 p-0.5">
+        <div className="inline-flex rounded border border-neutral-300 bg-white p-0.5">
           {TIME_PRESETS.map((preset) => {
             const active = queryState.timePreset === preset.value;
             return (
@@ -130,10 +142,11 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
                 type="button"
                 onClick={() => onChangeTimePreset(preset.value)}
                 data-testid={`time-preset-${preset.value}`}
-                className={`rounded px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                aria-pressed={active}
+                className={`rounded px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${FOCUS_RING_CLASS} ${
                   active
-                    ? 'bg-white text-blue-700 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-black text-white'
+                    : 'text-neutral-700 hover:bg-neutral-100 hover:text-black'
                 }`}
               >
                 {preset.label}
@@ -144,20 +157,18 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
 
         {queryState.timePreset === 'custom' && (
           <div className="flex flex-wrap items-center gap-1.5">
-            <input
+            <Input
               type="datetime-local"
               value={customStart ? customStart.slice(0, 16) : ''}
               onChange={(e) => setCustomStart(e.target.value ? new Date(e.target.value).toISOString() : '')}
               aria-label="Custom start time"
-              className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800"
             />
-            <span className="text-xs text-slate-400">to</span>
-            <input
+            <span className="text-xs text-neutral-500">to</span>
+            <Input
               type="datetime-local"
               value={customEnd ? customEnd.slice(0, 16) : ''}
               onChange={(e) => setCustomEnd(e.target.value ? new Date(e.target.value).toISOString() : '')}
               aria-label="Custom end time"
-              className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800"
             />
             <Button
               type="button"
@@ -171,7 +182,20 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
         )}
       </div>
 
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {onToggleTimeline && (
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            onClick={onToggleTimeline}
+            aria-pressed={showTimeline}
+            icon={<BarChart3 className="h-3.5 w-3.5" aria-hidden="true" />}
+          >
+            {showTimeline ? 'Hide histogram' : 'Histogram'}
+          </Button>
+        )}
+
         <Button
           type="button"
           size="sm"
@@ -179,9 +203,9 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
           onClick={onToggleSort}
           icon={
             queryState.sort === 'event_time_desc' ? (
-              <ArrowDownWideNarrow className="h-3.5 w-3.5" />
+              <ArrowDownWideNarrow className="h-3.5 w-3.5" aria-hidden="true" />
             ) : (
-              <ArrowUpNarrowWide className="h-3.5 w-3.5" />
+              <ArrowUpNarrowWide className="h-3.5 w-3.5" aria-hidden="true" />
             )
           }
         >
@@ -194,7 +218,7 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
           variant="secondary"
           onClick={onRefreshNow}
           isLoading={isFetching}
-          icon={<RefreshCw className="h-3.5 w-3.5" />}
+          icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
         >
           Refresh
         </Button>
@@ -205,19 +229,20 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
             size="sm"
             variant="secondary"
             onClick={() => setViewsOpen((v) => !v)}
-            icon={<Bookmark className="h-3.5 w-3.5" />}
+            aria-expanded={viewsOpen}
+            icon={<Bookmark className="h-3.5 w-3.5" aria-hidden="true" />}
           >
             Saved views ({savedViewsQuery.data?.items.length ?? 0})
           </Button>
 
           {viewsOpen && (
-            <div className="absolute right-0 z-30 mt-2 w-80 rounded-lg border border-slate-200 bg-white p-3 shadow-lg">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-900">Analyst Saved Views</span>
+            <div className="absolute right-0 z-30 mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-md border border-neutral-300 bg-white p-3">
+              <div className="mb-2 flex items-center justify-between border-b border-neutral-200 pb-2">
+                <span className="text-xs font-semibold text-black">Analyst Saved Views</span>
                 <button
                   type="button"
                   onClick={() => setViewsOpen(false)}
-                  className="text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
+                  className={`rounded px-1.5 py-0.5 text-xs text-neutral-600 hover:bg-neutral-100 hover:text-black cursor-pointer ${FOCUS_RING_CLASS}`}
                 >
                   Close
                 </button>
@@ -225,12 +250,12 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
 
               <div className="max-h-48 space-y-1.5 overflow-y-auto">
                 {(savedViewsQuery.data?.items || []).length === 0 ? (
-                  <p className="py-2 text-xs text-slate-500">No saved views yet.</p>
+                  <p className="py-2 text-xs text-neutral-600">No saved views yet.</p>
                 ) : (
                   (savedViewsQuery.data?.items || []).map((view) => (
                     <div
                       key={view.view_id}
-                      className="flex items-center justify-between rounded border border-slate-100 bg-slate-50/70 px-2.5 py-1.5"
+                      className="flex items-center justify-between rounded border border-neutral-200 bg-white px-2.5 py-1.5"
                     >
                       <button
                         type="button"
@@ -238,11 +263,11 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
                           onApplySavedView(view);
                           setViewsOpen(false);
                         }}
-                        className="flex-1 text-left text-xs font-medium text-slate-800 hover:text-blue-700 cursor-pointer"
+                        className={`flex-1 truncate text-left text-xs font-medium text-black hover:underline cursor-pointer ${FOCUS_RING_CLASS}`}
                       >
                         {view.view_name}
                         {view.is_shared && (
-                          <span className="ml-1.5 rounded bg-blue-50 px-1.5 py-0.5 text-[10px] text-blue-700">
+                          <span className="ml-1.5 rounded border border-neutral-300 bg-neutral-100 px-1.5 py-0.5 text-[10px] text-black">
                             Shared
                           </span>
                         )}
@@ -252,9 +277,9 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
                           type="button"
                           onClick={() => deleteViewMutation.mutate(view.view_id)}
                           aria-label={`Delete view ${view.view_name}`}
-                          className="ml-2 p-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                          className={`ml-2 rounded p-1 text-neutral-600 hover:bg-neutral-100 hover:text-black cursor-pointer ${FOCUS_RING_CLASS}`}
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                       )}
                     </div>
@@ -263,21 +288,22 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
               </div>
 
               {canSaveViews && (
-                <form onSubmit={handleSaveView} className="mt-3 space-y-2 border-t border-slate-200 pt-2.5">
-                  <input
+                <form onSubmit={handleSaveView} className="mt-3 space-y-2 border-t border-neutral-200 pt-2.5">
+                  <Input
                     type="text"
                     placeholder="Save current filter & column view..."
                     value={newViewName}
                     onChange={(e) => setNewViewName(e.target.value)}
                     maxLength={80}
-                    className="w-full rounded border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900"
+                    className="w-full"
                   />
                   <div className="flex items-center justify-between">
-                    <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+                    <label className="inline-flex items-center gap-1.5 text-xs text-neutral-700 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={isSharedView}
                         onChange={(e) => setIsSharedView(e.target.checked)}
+                        className="accent-black"
                       />
                       Share with tenant SOC
                     </label>
@@ -305,25 +331,25 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
               variant="secondary"
               onClick={() => void handleExport('csv')}
               isLoading={exportMutation.isPending}
-              icon={<Download className="h-3.5 w-3.5" />}
+              icon={<Download className="h-3.5 w-3.5" aria-hidden="true" />}
             >
               Export CSV
             </Button>
             {exportJob && (
-              <span className="inline-flex items-center gap-1.5 rounded border border-slate-200 bg-slate-50 px-2 py-1 text-xs text-slate-700">
+              <span className="inline-flex h-8 items-center gap-1.5 rounded border border-neutral-300 bg-white px-2 text-xs text-black">
                 {exportJob.status === 'completed' && exportJob.downloadUrl ? (
                   <a
                     href={exportJob.downloadUrl}
                     download
-                    className="inline-flex items-center gap-1 font-medium text-blue-700 hover:underline"
+                    className={`inline-flex items-center gap-1 font-medium text-black underline cursor-pointer ${FOCUS_RING_CLASS}`}
                   >
-                    <Check className="h-3.5 w-3.5 text-emerald-600" />
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
                     Download
                   </a>
                 ) : exportJob.status === 'failed' ? (
-                  <span className="text-red-700">Export failed</span>
+                  <span className="font-semibold text-black">Export failed</span>
                 ) : (
-                  <span>Exporting…</span>
+                  <span className="text-neutral-700">Exporting…</span>
                 )}
               </span>
             )}

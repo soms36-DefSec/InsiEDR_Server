@@ -8,6 +8,7 @@ import {
   type InfiniteData,
 } from '@tanstack/react-query';
 import {
+  ApiError,
   deleteSavedView,
   fetchEventDetail,
   fetchEventsFacets,
@@ -64,6 +65,18 @@ export function useEventSearchQuery(
     enabled,
     initialPageParam: undefined,
     maxPages: 15,
+    retry: (failures, error) => {
+      if (error instanceof ApiError && error.status === 429) return failures < 2;
+      if (error instanceof ApiError && [401, 403, 404, 422].includes(error.status)) return false;
+      return failures < 1;
+    },
+    retryDelay: (attempt, error) => {
+      if (error instanceof ApiError && error.status === 429) {
+        const seconds = Math.max(error.retryAfterSeconds ?? 2, 2 ** (attempt + 1));
+        return seconds * 1000 + Math.random() * 500;
+      }
+      return 1000;
+    },
     placeholderData: keepPreviousData,
     queryFn: async ({ pageParam, signal }) => {
       const body = buildEventSearchBody(queryState, {

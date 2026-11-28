@@ -84,6 +84,6 @@ CMD ["uvicorn", "server.app:app", \
      "--port", "5000", \
      "--workers", "1", \
      "--ws", "websockets", \
-     "--ws-max-size", "4096", \
+     "--ws-max-size", "2097152", \
      "--ws-max-queue", "16", \
      "--timeout-graceful-shutdown", "60"]

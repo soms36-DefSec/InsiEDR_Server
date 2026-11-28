@@ -698,6 +698,11 @@ class RAMTelemetryStorage:
                 if inserted_count:
                     ingestion_metrics.inc('ingest_committed_events_total', inserted_count)
                     ingestion_metrics.observe('clickhouse_insert_duration_seconds', insert_elapsed)
+                from server.services.notification_service import notify_searchable_batch
+                for record in records:
+                    payload = record['payload']
+                    if not record['analytics_done'] and payload.get('_preserve_event_ids') and payload.get('tenant_id'):
+                        notify_searchable_batch(payload['tenant_id'], len(payload['collectors']))
                 now_utc = datetime.now(timezone.utc)
                 for record in records:
                     try:
