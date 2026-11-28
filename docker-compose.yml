@@ -1,5 +1,11 @@
 # Single Linux host: 12 cores, >=12 GB physical RAM, mechanical HDD.
 # See docs/DEPLOYMENT_12GB_HDD.md before upgrading an existing deployment.
+#
+# Overlay order (E1/F17): docker compose -f docker-compose.yml [-f docker-compose.kafka.yml]
+#   [-f docker-compose.sds.yml] [-f docker-compose.monitoring.yml] up -d --build
+# The backend image builds the dashboard (Dockerfile stage 1); nothing on the host is mounted over it.
+# Every long-running service has a healthcheck, mem_limit, restart and log rotation; services labelled
+# autoheal=true are restarted by the autoheal service when Docker reports them unhealthy.
 x-service-defaults: &service-defaults
   restart: unless-stopped
   security_opt:
@@ -10,7 +16,41 @@ x-service-defaults: &service-defaults
       max-size: "20m"
       max-file: "3"
 
+# E1: containers carrying autoheal=true are restarted by the autoheal service when unhealthy.
+# autoheal.stop.timeout matches each service's stop_grace_period so databases shut down cleanly.
+x-autoheal: &autoheal
+  autoheal: "true"
+
 services:
+  autoheal:
+    <<: *service-defaults
+    # Restarts containers whose healthcheck reports "unhealthy"; restart: only covers exits.
+    image: willfarrell/autoheal:1.2.0
+    network_mode: none
+    mem_limit: 64m
+    memswap_limit: 64m
+    cpus: 0.1
+    pids_limit: 32
+    deploy:
+      resources:
+        limits: {cpus: "0.1", memory: 64m, pids: 32}
+    environment:
+      AUTOHEAL_CONTAINER_LABEL: autoheal
+      AUTOHEAL_INTERVAL: "10"
+      # Leave the stack alone for 2 minutes after the watcher (or the VM) starts.
+      AUTOHEAL_START_PERIOD: "120"
+      AUTOHEAL_DEFAULT_STOP_TIMEOUT: "30"
+      CURL_TIMEOUT: "30"
+    volumes:
+      # Read-only stops the socket file being replaced; it does not limit the Docker API.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf --max-time 5 --unix-socket /var/run/docker.sock http://localhost/_ping >/dev/null"]
+      interval: 60s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+
   # Local MinIO shares the single host HDD and is only for local SDS validation.
   # Production archival durability requires physically independent off-host storage.
   minio:
@@ -29,10 +69,33 @@ services:
     volumes:
       - sds_objects:/data
     networks: [data]
+    cpus: 1.0
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 256
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 512m, pids: 256}
+    labels:
+      <<: *autoheal
+      autoheal.stop.timeout: "30"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 5
 
   minio-init:
+    # One-shot bucket bootstrap: no restart and no healthcheck.
+    <<: *service-defaults
+    restart: "no"
     profiles: [sds]
     image: ${SDS_MC_IMAGE:-quay.io/minio/mc:RELEASE.2025-08-13T08-35-41Z}
+    mem_limit: 128m
+    memswap_limit: 128m
+    healthcheck:
+      disable: true
     depends_on:
       - minio
     entrypoint: [/bin/sh, /bootstrap/init.sh]
@@ -104,24 +167,29 @@ services:
       - postgres_data:/var/lib/postgresql/data
     networks: [data]
     stop_grace_period: 120s
+    labels:
+      <<: *autoheal
+      autoheal.stop.timeout: "120"
     healthcheck:
       test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
       interval: 30s
       timeout: 10s
-      start_period: 180s
+      # WAL replay after a crash can take minutes on the HDD; failures inside this window do not count.
+      start_period: 600s
       retries: 5
 
   redis:
     <<: *service-defaults
     image: redis:7-alpine
     cpus: 1.0
-    mem_limit: 1536m
+    # maxmemory is 512 MB; 1 GB leaves room for the AOF-rewrite fork (RAM budget, E1).
+    mem_limit: 1024m
     mem_reservation: 512m
-    memswap_limit: 1536m
+    memswap_limit: 1024m
     pids_limit: 128
     deploy:
       resources:
-        limits: {cpus: "1.0", memory: 1536m, pids: 128}
+        limits: {cpus: "1.0", memory: 1024m, pids: 128}
         reservations: {memory: 512m}
     command: [
       "redis-server",
@@ -142,6 +210,9 @@ services:
       - redis_data:/data
     networks: [data]
     stop_grace_period: 120s
+    labels:
+      <<: *autoheal
+      autoheal.stop.timeout: "120"
     healthcheck:
       test: ["CMD-SHELL", 'test "$$(redis-cli --raw ping)" = PONG']
       interval: 30s
@@ -172,13 +243,21 @@ services:
       - ./server/storage/clickhouse_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
       - ./deploy/clickhouse/low-memory.xml:/etc/clickhouse-server/config.d/low-memory.xml:ro
       - ./deploy/clickhouse/query-limits.xml:/etc/clickhouse-server/users.d/query-limits.xml:ro
+      # E1: BACKUP ... TO File('/backups/...') from scripts/ops/backup.sh. Put INSIEDR_BACKUP_DIR on a
+      # different disk and make <dir>/clickhouse writable by UID 101 (see scripts/ops/restore.md).
+      - ./deploy/clickhouse/backups.xml:/etc/clickhouse-server/config.d/backups.xml:ro
+      - ${INSIEDR_BACKUP_DIR:-./backups}/clickhouse:/backups
     networks: [data]
     stop_grace_period: 120s
+    labels:
+      <<: *autoheal
+      autoheal.stop.timeout: "120"
     healthcheck:
       test: ["CMD-SHELL", 'wget -q --spider http://localhost:8123/ping || clickhouse-client --user "$${CLICKHOUSE_USER:-default}" --password "$${CLICKHOUSE_PASSWORD}" --query "SELECT 1"']
       interval: 10s
       timeout: 5s
-      start_period: 60s
+      # Loading parts from the HDD after an unclean stop can be slow.
+      start_period: 300s
       retries: 5
 
   backend:
@@ -199,6 +278,18 @@ services:
     tmpfs:
       - /tmp:size=64m,mode=1777
     stop_grace_period: 90s
+    labels:
+      <<: *autoheal
+      autoheal.stop.timeout: "90"
+    # E1: liveness, not readiness. /api/health/live is async, so a blocked event loop fails it and autoheal
+    # restarts the backend within about 60 s (3 x 15 s + the 10 s watcher interval). A database outage
+    # fails readiness only; that is alerted (E2 health-probes) but does not restart the backend.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/api/health/live', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 180s
+      retries: 3
     depends_on:
       db:
         condition: service_healthy
@@ -265,16 +356,8 @@ services:
         target: /app/data/dlq
         bind:
           create_host_path: false
-      - type: bind
-        source: ./server/dashboard/dist
-        target: /app/server/dashboard/dist
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./server/storage/telemetry_queries.py
-        target: /app/server/storage/telemetry_queries.py
-        bind:
-          create_host_path: false
+      # F17: no source or dashboard bind mounts. The image (Dockerfile stage 1 builds the dashboard) is the
+      # single source of truth, so `docker compose up -d --build` is the whole deploy.
     networks: [data, edge]
 
   nginx:
@@ -301,6 +384,9 @@ services:
       # F6: CIDRs allowed to open the dashboard (no login). Unset = everyone, with a warning.
       DASHBOARD_ALLOW_CIDRS: ${DASHBOARD_ALLOW_CIDRS:-}
     networks: [edge]
+    labels:
+      <<: *autoheal
+      autoheal.stop.timeout: "15"
     depends_on:
       backend:
         condition: service_healthy

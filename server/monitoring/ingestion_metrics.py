@@ -54,6 +54,8 @@ class IngestionMetricsRegistry:
             "ingest_visibility_latency_seconds": _Histogram(self._LATENCY_BUCKETS),
             "clickhouse_insert_duration_seconds": _Histogram(self._LATENCY_BUCKETS),
         }
+        # E2: event query latency by routed backend (L2). Labels are a closed set: (kind, backend).
+        self.query_histograms: dict[tuple[str, str], _Histogram] = {}
 
     def inc(self, name: str, amount: int = 1) -> None:
         if amount <= 0:
@@ -70,6 +72,16 @@ class IngestionMetricsRegistry:
             hist = self.histograms.get(name)
             if hist is not None:
                 hist.observe(value)
+
+    def observe_query(self, kind: str, backend: str, seconds: float) -> None:
+        key = (str(kind), str(backend))
+        with self._lock:
+            hist = self.query_histograms.get(key)
+            if hist is None:
+                if len(self.query_histograms) >= 16:  # cardinality guard
+                    return
+                hist = self.query_histograms[key] = _Histogram(self._LATENCY_BUCKETS)
+            hist.observe(seconds)
 
     def snapshot(self) -> dict[str, object]:
         with self._lock:
@@ -105,6 +117,20 @@ class IngestionMetricsRegistry:
                 lines.append(f'{name}_bucket{{le="+Inf"}} {cumulative}')
                 lines.append(f"{name}_sum {hist.total:.6f}")
                 lines.append(f"{name}_count {hist.observations}")
+            if self.query_histograms:
+                name = "insiedr_event_query_duration_seconds"
+                lines.append(f"# HELP {name} Event query time (cache misses) by kind and routed backend (L2).")
+                lines.append(f"# TYPE {name} histogram")
+                for (kind, backend), hist in sorted(self.query_histograms.items()):
+                    labels = f'kind="{kind}",backend="{backend}"'
+                    cumulative = 0
+                    for idx, bound in enumerate(hist.buckets):
+                        cumulative += hist.counts[idx]
+                        lines.append(f'{name}_bucket{{{labels},le="{bound}"}} {cumulative}')
+                    cumulative += hist.counts[-1]
+                    lines.append(f'{name}_bucket{{{labels},le="+Inf"}} {cumulative}')
+                    lines.append(f"{name}_sum{{{labels}}} {hist.total:.6f}")
+                    lines.append(f"{name}_count{{{labels}}} {hist.observations}")
         try:  # Phase L3 live query caches and in-memory watermarks (labelled, low cardinality).
             from server.services.live_query_cache import render_prometheus_lines
 

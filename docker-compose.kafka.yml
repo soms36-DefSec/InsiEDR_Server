@@ -30,6 +30,10 @@ services:
       KAFKA_NUM_NETWORK_THREADS: "2"
     volumes: [kafka_data:/var/lib/kafka/data]
     networks: [kafka_private]
+    stop_grace_period: 60s
+    labels:
+      autoheal: "true"
+      autoheal.stop.timeout: "60"
     logging:
       driver: json-file
       options: {max-size: 10m, max-file: "3"}
@@ -41,7 +45,19 @@ services:
       retries: 5
 
   kafka-init:
+    # One-shot topic bootstrap: no restart and no healthcheck.
     image: apache/kafka:4.2.2
+    restart: "no"
+    mem_limit: 256m
+    memswap_limit: 256m
+    security_opt: [no-new-privileges:true]
+    environment:
+      KAFKA_HEAP_OPTS: -Xms32m -Xmx128m
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+    healthcheck:
+      disable: true
     depends_on:
       kafka: {condition: service_healthy}
     networks: [kafka_private]

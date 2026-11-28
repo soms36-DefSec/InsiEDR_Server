@@ -727,6 +727,11 @@ class ServerConfig:
         return self._env_bool("INSIEDR_ENABLE_PLAINTEXT_CRYPTO", False)
 
     @property
+    def require_payload_encryption(self) -> bool:
+        """F9: refuse unencrypted batch envelopes (tls-batch-v1 / tls-protobuf-v1). Default: on in production."""
+        return self._env_bool("INSIEDR_REQUIRE_PAYLOAD_ENCRYPTION", self.is_production)
+
+    @property
     def store_plaintext_payloads(self) -> bool:
         return self._env_bool("INSIEDR_STORE_PLAINTEXT_PAYLOADS", False)
 
@@ -876,6 +881,7 @@ class ServerConfig:
             "replay_window_hours": str(self.replay_window_hours),
             "enable_fernet": str(self.enable_fernet),
             "enable_plaintext_crypto": str(self.enable_plaintext_crypto),
+            "require_payload_encryption": str(self.require_payload_encryption),
             "enable_detection_pipeline": str(self.enable_detection_pipeline),
             "enable_log_ingestion": str(self.enable_log_ingestion),
             "enable_model_pipeline": str(self.enable_model_pipeline),

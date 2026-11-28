@@ -1,0 +1,13 @@
+# E1: run the backup at 03:00 local time (after the ~01:00 UTC model job window).
+# Cron alternative (/etc/cron.d/insiedr-backup):
+#   0 3 * * * root cd /opt/insiedr && BACKUP_DIR=/mnt/backup/insiedr KEEP=7 sh scripts/ops/backup.sh >>/var/log/insiedr-backup.log 2>&1
+[Unit]
+Description=Nightly InsiEDR backup
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

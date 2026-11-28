@@ -836,6 +836,15 @@ def test_previous_aes_keys_fixed_expiry_across_server_restart_and_deadline(monke
         storage.store_raw_payload = Mock(return_value=True)
         headers = {"Authorization": f"Bearer {tok}", "X-INSIEDR-AGENT-ID": "ep-rot-1"}
 
+        # F9 screens event_time against "now"; pin it to the same frozen clock as the key-expiry check.
+        import functools
+        import server.api.ingestion as ingestion_mod
+        monkeypatch.setattr(
+            ingestion_mod, "screen_event_times",
+            functools.partial(ingestion_mod.screen_event_times,
+                              now=datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)),
+        )
+
         # Server start #1 just BEFORE fixed deadline: frozen batch decrypts and is accepted
         monkeypatch.setattr(aes_mod, "_utc_now", lambda: datetime(2026, 12, 1, 11, 59, 55, tzinfo=timezone.utc))
         ServerConfig().validate_configuration()

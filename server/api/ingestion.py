@@ -20,6 +20,7 @@ from server.api.deps import (
     AgentPrincipal,
     _extract_token,
     authenticate_agent_request,
+    extract_client_ip,
     get_storage,
     is_https_request,
     require_agent,
@@ -39,6 +40,7 @@ from server.ingestion.models import (
     TelemetryBatch,
     batch_to_internal_payload,
     canonical_batch_digest,
+    screen_event_times,
 )
 from server.ingestion.sequence_tracker import EndpointSequenceTracker
 from server.monitoring.ingestion_metrics import ingestion_metrics
@@ -255,6 +257,115 @@ def build_control_directive(
     }
 
 
+UNENCRYPTED_BATCH_SCHEMES = frozenset({"tls-batch-v1", "tls-protobuf-v1"})
+
+
+def _screen_batch(
+    batch: TelemetryBatch,
+    envelope: Mapping[str, Any],
+) -> tuple[TelemetryBatch | None, int, tuple[int, str] | None]:
+    """F9 checks shared by the HTTP and WebSocket routes (and so by the Kafka buffer they feed).
+
+    Returns ``(batch to store, rejected event count, refusal)``. ``refusal`` is ``(status, message)`` when the whole
+    batch is refused: 415 for an unencrypted envelope while ``INSIEDR_REQUIRE_PAYLOAD_ENCRYPTION`` is on, 422 when
+    every event is outside ``[now - replay window, now + 5 min]``. Otherwise out-of-window events are dropped and
+    counted. Kafka records are not re-screened at consume time: consumer lag must not age events out.
+    """
+    scheme = str(envelope.get("scheme") or "")
+    if config.require_payload_encryption and scheme in UNENCRYPTED_BATCH_SCHEMES:
+        ingestion_metrics.inc("ingest_rejected_batches_total")
+        ingestion_metrics.inc("ingest_unencrypted_batches_rejected_total")
+        return None, 0, (
+            415,
+            f"Unencrypted telemetry batches ({scheme}) are refused because INSIEDR_REQUIRE_PAYLOAD_ENCRYPTION is on; "
+            "send an AES-256-GCM or HPKE WireEnvelope",
+        )
+    window_hours = config.replay_window_hours
+    screened, counts = screen_event_times(batch, replay_window_hours=window_hours)
+    rejected = counts["too_old"] + counts["too_new"]
+    if rejected:
+        ingestion_metrics.inc("ingest_rejected_events_total", rejected)
+        logger.warning(
+            "Dropped %d of %d events from batch %s (%s): %d older than %dh, %d more than 5 min in the future",
+            rejected, batch.event_count, batch.batch_id, batch.endpoint_id,
+            counts["too_old"], window_hours, counts["too_new"],
+        )
+    if screened is None:
+        ingestion_metrics.inc("ingest_rejected_batches_total")
+        return None, rejected, (
+            422,
+            f"All {batch.event_count} events are outside the accepted event_time window [now - {window_hours}h, "
+            f"now + 5 min]: {counts['too_old']} too old, {counts['too_new']} in the future",
+        )
+    return screened, rejected, None
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _apply_piggyback_and_build_control(
+    conn: Any,
+    storage: Any,
+    agent: AgentPrincipal,
+    batch: TelemetryBatch,
+    fallback_hostname: str,
+) -> dict[str, Any]:
+    """Piggybacked heartbeat and task results, then pending tasks -> control directive. Runs in a worker thread.
+
+    Shared by the HTTP and WebSocket routes so both scope the heartbeat to the agent's tenant (F19).
+    """
+    from server.api.agents import record_agent_task_result_sync
+
+    endpoint_id = str(batch.endpoint_id)
+    if batch.heartbeat is not None and hasattr(storage, "upsert_agent_heartbeat"):
+        hb = batch.heartbeat
+        hb_kwargs: dict[str, Any] = {
+            "agent_id": endpoint_id,
+            "hostname": hb.hostname or fallback_hostname,
+            "ip_address": hb.ip_address or extract_client_ip(conn) or "127.0.0.1",
+            "agent_version": hb.agent_version or "2.0.0",
+            "status": hb.status or "healthy",
+            "metrics": hb.metrics.model_dump() if hb.metrics is not None else {},
+            "config_version": hb.config_version or "v1.0",
+        }
+        try:
+            if _accepts_kwarg(storage.upsert_agent_heartbeat, "tenant_id"):
+                hb_kwargs["tenant_id"] = agent.tenant_id
+            storage.upsert_agent_heartbeat(**hb_kwargs)
+        except Exception as hb_exc:
+            logger.warning("Piggybacked heartbeat upsert failed for %s: %s", endpoint_id, hb_exc)
+
+    for tres in batch.task_results or ():
+        record_agent_task_result_sync(
+            storage,
+            endpoint_id,
+            agent.tenant_id,
+            tres.task_id,
+            tres.status,
+            tres.exit_code,
+            tres.message,
+            tres.timestamp,
+        )
+
+    pending_tasks: list[dict[str, Any]] = []
+    if hasattr(storage, "get_pending_agent_tasks"):
+        try:
+            pending_tasks = storage.get_pending_agent_tasks(endpoint_id)
+            if pending_tasks and hasattr(storage, "mark_tasks_dispatched"):
+                storage.mark_tasks_dispatched([t["task_id"] for t in pending_tasks])
+        except Exception as task_exc:
+            logger.warning("Failed fetching pending tasks during batch ingest for %s: %s", endpoint_id, task_exc)
+
+    return build_control_directive(conn, pending_tasks=pending_tasks)
+
+
 def _store_batch(storage, envelope, payload) -> bool:
     batch_id_str = payload["payload_id"]
     atomic_dedup = getattr(storage, "atomic_payload_deduplication", False)
@@ -383,6 +494,15 @@ async def ingest_batch(request: Request, storage=Depends(get_storage)):
             ingestion_metrics.inc("ingest_rejected_batches_total")
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=403)
 
+        sent_events = batch.event_count
+        screened, rejected_events, refusal = _screen_batch(batch, envelope)
+        if refusal is not None:
+            return JSONResponse(
+                {"ok": False, "error": refusal[1], "batch_id": str(batch.batch_id), "rejected_events": rejected_events},
+                status_code=refusal[0],
+            )
+        batch = screened
+
         effective_priority = controller.validate_priority(batch.priority, batch.events)
         decision = controller.check(
             tenant_id=agent.tenant_id,
@@ -451,65 +571,17 @@ async def ingest_batch(request: Request, storage=Depends(get_storage)):
                 headers={"Retry-After": "5"},
             )
 
-        def _process_control_and_piggyback() -> dict[str, Any]:
-            from server.api.agents import record_agent_task_result_sync
-
-            if batch.heartbeat is not None and hasattr(storage, "upsert_agent_heartbeat"):
-                hb = batch.heartbeat
-                hb_metrics = hb.metrics.model_dump() if hb.metrics is not None else {}
-                try:
-                    import inspect as _inspect
-
-                    hb_kwargs: dict[str, Any] = {
-                        "agent_id": str(batch.endpoint_id),
-                        "hostname": hb.hostname or internal_payload["hostname"],
-                        "ip_address": hb.ip_address or getattr(getattr(request, "client", None), "host", "127.0.0.1"),
-                        "agent_version": hb.agent_version or "2.0.0",
-                        "status": hb.status or "healthy",
-                        "metrics": hb_metrics,
-                        "config_version": hb.config_version or "v1.0",
-                    }
-                    sig = _inspect.signature(storage.upsert_agent_heartbeat)
-                    if "tenant_id" in sig.parameters or any(
-                        p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                    ):
-                        hb_kwargs["tenant_id"] = agent.tenant_id
-                    storage.upsert_agent_heartbeat(**hb_kwargs)
-                except Exception as hb_exc:
-                    logger.warning("Piggybacked heartbeat upsert failed for %s: %s", batch.endpoint_id, hb_exc)
-
-            if batch.task_results:
-                for tres in batch.task_results:
-                    record_agent_task_result_sync(
-                        storage,
-                        str(batch.endpoint_id),
-                        agent.tenant_id,
-                        tres.task_id,
-                        tres.status,
-                        tres.exit_code,
-                        tres.message,
-                        tres.timestamp,
-                    )
-
-            pending_tasks: list[dict[str, Any]] = []
-            if hasattr(storage, "get_pending_agent_tasks"):
-                try:
-                    pending_tasks = storage.get_pending_agent_tasks(str(batch.endpoint_id))
-                    if pending_tasks and hasattr(storage, "mark_tasks_dispatched"):
-                        storage.mark_tasks_dispatched([t["task_id"] for t in pending_tasks])
-                except Exception as task_exc:
-                    logger.warning("Failed fetching pending tasks during batch ingest for %s: %s", batch.endpoint_id, task_exc)
-
-            return build_control_directive(request, pending_tasks=pending_tasks)
-
-        control_directive = await anyio.to_thread.run_sync(_process_control_and_piggyback)
+        control_directive = await anyio.to_thread.run_sync(
+            _apply_piggyback_and_build_control, request, storage, agent, batch, internal_payload["hostname"],
+        )
         ingestion_metrics.observe("ingest_ack_latency_seconds", time.monotonic() - started)
         return BatchAckResponse(
             batch_id=str(batch.batch_id),
-            accepted_events=batch.event_count,
+            accepted_events=sent_events,
             duplicate=not persisted,
             retry_after_ms=0,
             control=control_directive,
+            rejected_events=rejected_events,
         )
     finally:
         if reserved:
@@ -545,41 +617,141 @@ async def get_batch_status(batch_id: str, request: Request, storage=Depends(get_
     return BatchStatusResponse(**info)
 
 
+def _registration_credentials(request: Request) -> tuple[bool, str | None]:
+    """Split a registration request's credentials into (holds the enrollment token, presented agent token)."""
+    enrollment_secret = os.environ.get("INSIEDR_ENROLLMENT_TOKEN") or ""
+
+    def _is_enrollment(value: str | None) -> bool:
+        return bool(enrollment_secret and value and hmac.compare_digest(value.encode("utf-8"), enrollment_secret.encode("utf-8")))
+
+    header_enroll = (request.headers.get("X-Enrollment-Token") or "").strip()
+    bearer = _extract_token(request, specific_header="X-Agent-Token")
+    enrollment_ok = _is_enrollment(header_enroll) or _is_enrollment(bearer)
+    agent_token = bearer if bearer and not _is_enrollment(bearer) else None
+    return enrollment_ok, agent_token
+
+
+async def _audit_registration_refusal(storage: Any, endpoint_id: str, status: str, actor: tuple[str, str],
+                                      client_ip: str | None, params: dict[str, Any]) -> None:
+    recorder = getattr(storage, "record_agent_credential_audit", None)
+    if not callable(recorder):
+        return
+    try:
+        await anyio.to_thread.run_sync(lambda: recorder(
+            agent_id=endpoint_id, status=status, actor_id=actor[0], actor_role=actor[1],
+            ip_address=client_ip, params=params,
+        ))
+    except Exception as exc:
+        logger.warning("Could not audit refused registration of %s (%s): %s", endpoint_id, status, exc)
+
+
 @router.post("/agent/register", response_model=AgentRegisterResponse)
 async def register_agent(
     body: AgentRegisterRequest,
     request: Request,
     storage=Depends(get_storage),
 ):
-    if config.agent_auth_enforced:
-        authorized = False
-        enrollment_secret = os.environ.get("INSIEDR_ENROLLMENT_TOKEN")
-        provided_enroll = request.headers.get("X-Enrollment-Token") or _extract_token(request)
-        if enrollment_secret and provided_enroll and hmac.compare_digest(provided_enroll, enrollment_secret):
-            authorized = True
-        if not authorized:
-            # Allow an already authenticated agent to rotate its credential.
-            agent = authenticate_agent_request(request)
-            verify_agent_identity(body.endpoint_id, agent)
+    """Enroll a new endpoint or rotate an enrolled agent's token (F5).
+
+    * New ``endpoint_id``: the enrollment token (or, when agent auth is off, nothing) issues a credential.
+    * Enrolled ``endpoint_id``: 409, unless the request carries that agent's own current token
+      (``Authorization: Bearer``), which rotates it. The enrollment token alone can no longer take over an identity.
+    * Revoked credential: 403. Registration never clears ``revoked``.
+    Every issuance and refusal is written to ``command_audit_log`` with the real client IP (F7 helper).
+    """
+    endpoint_id = body.endpoint_id
+    client_ip = extract_client_ip(request)
+    enrollment_ok, agent_token = _registration_credentials(request)
+    presented_hash = hashlib.sha256(agent_token.encode("utf-8")).hexdigest() if agent_token else None
+    principal_agent_id: str | None = None
+    audit_params: dict[str, Any] = {
+        "hostname": body.hostname,
+        "agent_epoch": body.agent_epoch,
+        "agent_version": body.agent_version,
+        "enrollment_token": enrollment_ok,
+        "agent_token_presented": agent_token is not None,
+    }
+
+    def _actor(outcome: str | None = None) -> tuple[str, str]:
+        if outcome == "rotated":
+            return f"agent:{endpoint_id}", "agent"
+        if principal_agent_id:
+            return f"agent:{principal_agent_id}", "agent"
+        if enrollment_ok:
+            return "enrollment", "enrollment"
+        return "anonymous", "anonymous"
+
+    async def _refuse(status_code: int, status: str, message: str) -> JSONResponse:
+        if storage is not None:
+            await _audit_registration_refusal(
+                storage, endpoint_id, status, _actor(), client_ip, {**audit_params, "reason": message},
+            )
+        logger.warning("Refused agent registration for %s from %s: %s", endpoint_id, client_ip, status)
+        return JSONResponse({"ok": False, "error": message, "outcome": status}, status_code=status_code)
+
+    # Unauthenticated callers get 401 before any storage availability detail is revealed.
+    if config.agent_auth_enforced and not enrollment_ok and not agent_token:
+        return await _refuse(401, "refused_unauthenticated", "Registration needs the enrollment token or the agent's current token")
 
     if storage is None or not hasattr(storage, "register_agent_credential"):
         return JSONResponse({"ok": False, "error": "credential storage unavailable"}, status_code=503)
 
+    if config.agent_auth_enforced and not enrollment_ok:
+        if not agent_token:
+            return await _refuse(401, "refused_unauthenticated", "Registration needs the enrollment token or the agent's current token")
+        try:
+            principal = authenticate_agent_request(request)
+        except ForbiddenError as exc:
+            return await _refuse(403, "refused_identity_mismatch", str(exc))
+        except AuthenticationError:
+            principal = None  # unknown, expired or revoked token: the credential store decides below
+        if principal is not None:
+            try:
+                verify_agent_identity(endpoint_id, principal)
+            except (AuthenticationError, ForbiddenError) as exc:
+                principal_agent_id = principal.agent_id or None
+                return await _refuse(403, "refused_identity_mismatch", str(exc))
+            principal_agent_id = principal.agent_id
+
+    allow_enroll = enrollment_ok or principal_agent_id is not None or not config.agent_auth_enforced
     issued_token = secrets.token_urlsafe(32)
     token_hash = hashlib.sha256(issued_token.encode("utf-8")).hexdigest()
-    await anyio.to_thread.run_sync(
-        lambda: storage.register_agent_credential(
-            body.endpoint_id,
-            token_hash,
-            hostname=body.hostname,
-            agent_epoch=body.agent_epoch,
+    try:
+        outcome = await anyio.to_thread.run_sync(
+            lambda: storage.register_agent_credential(
+                endpoint_id,
+                token_hash,
+                hostname=body.hostname,
+                agent_epoch=body.agent_epoch,
+                current_token_hash=presented_hash,
+                allow_enroll=allow_enroll,
+                audit={
+                    "actor_id": _actor()[0],  # the repo records agent:<id> instead when it rotates
+                    "actor_role": _actor()[1],
+                    "ip_address": client_ip,
+                    "params": {**audit_params, "token_fingerprint": token_hash[:16]},
+                },
+            )
         )
-    )
-    return AgentRegisterResponse(
-        endpoint_id=body.endpoint_id,
-        agent_token=issued_token,
-        token_issued=True,
-    )
+    except Exception as exc:
+        logger.error("Agent credential registration failed for %s: %s", endpoint_id, exc)
+        return JSONResponse({"ok": False, "error": "credential storage unavailable"}, status_code=503)
+
+    if outcome in ("issued", "rotated"):
+        logger.info("Agent credential %s for %s (actor %s, ip %s)", outcome, endpoint_id, _actor(outcome)[0], client_ip)
+        return AgentRegisterResponse(endpoint_id=endpoint_id, agent_token=issued_token, token_issued=True)
+    if outcome == "revoked":
+        return await _refuse(
+            403, "refused_revoked",
+            f"The credential for '{endpoint_id}' is revoked; an operator must un-revoke it before the agent can register again",
+        )
+    if outcome == "exists" and allow_enroll:
+        return await _refuse(
+            409, "refused_exists",
+            f"Endpoint '{endpoint_id}' is already enrolled; re-registration needs that agent's current token "
+            "(Authorization: Bearer <agent token>)",
+        )
+    return await _refuse(401, "refused_unauthenticated", "Invalid agent authentication credentials")
 
 
 @router.get("/agent/policy", response_model=AgentPolicyResponse)
@@ -645,6 +817,18 @@ async def _ingest_decoded_batch(
         ingestion_metrics.inc("ingest_rejected_batches_total")
         return 403, {"ok": False, "status_code": 403, "error": str(exc)}
 
+    sent_events = batch.event_count
+    screened, rejected_events, refusal = _screen_batch(batch, envelope)
+    if refusal is not None:
+        return refusal[0], {
+            "ok": False,
+            "status_code": refusal[0],
+            "error": refusal[1],
+            "batch_id": str(batch.batch_id),
+            "rejected_events": rejected_events,
+        }
+    batch = screened
+
     effective_priority = controller.validate_priority(batch.priority, batch.events)
     decision = controller.check(
         tenant_id=agent.tenant_id,
@@ -693,57 +877,17 @@ async def _ingest_decoded_batch(
             logger.warning("WS batch persistence failed for %s: %s", batch.batch_id, exc)
             return 503, {"ok": False, "status_code": 503, "error": "durable persistence temporarily unavailable"}
 
-        def _process_control() -> dict[str, Any]:
-            from server.api.agents import record_agent_task_result_sync
-
-            if batch.heartbeat is not None and hasattr(storage, "upsert_agent_heartbeat"):
-                hb = batch.heartbeat
-                hb_metrics = hb.metrics.model_dump() if hb.metrics is not None else {}
-                try:
-                    storage.upsert_agent_heartbeat(
-                        agent_id=str(batch.endpoint_id),
-                        hostname=hb.hostname or internal_payload["hostname"],
-                        ip_address=hb.ip_address or getattr(getattr(conn, "client", None), "host", "127.0.0.1"),
-                        agent_version=hb.agent_version or "2.0.0",
-                        status=hb.status or "healthy",
-                        metrics=hb_metrics,
-                        config_version=hb.config_version or "v1.0",
-                    )
-                except Exception:
-                    pass
-
-            if batch.task_results:
-                for tres in batch.task_results:
-                    record_agent_task_result_sync(
-                        storage,
-                        str(batch.endpoint_id),
-                        agent.tenant_id,
-                        tres.task_id,
-                        tres.status,
-                        tres.exit_code,
-                        tres.message,
-                        tres.timestamp,
-                    )
-
-            pending_tasks: list[dict[str, Any]] = []
-            if hasattr(storage, "get_pending_agent_tasks"):
-                try:
-                    pending_tasks = storage.get_pending_agent_tasks(str(batch.endpoint_id))
-                    if pending_tasks and hasattr(storage, "mark_tasks_dispatched"):
-                        storage.mark_tasks_dispatched([t["task_id"] for t in pending_tasks])
-                except Exception:
-                    pass
-
-            return build_control_directive(conn, pending_tasks=pending_tasks)
-
-        control_directive = await anyio.to_thread.run_sync(_process_control)
+        control_directive = await anyio.to_thread.run_sync(
+            _apply_piggyback_and_build_control, conn, storage, agent, batch, internal_payload["hostname"],
+        )
         ingestion_metrics.observe("ingest_ack_latency_seconds", time.monotonic() - started)
         ack = BatchAckResponse(
             batch_id=str(batch.batch_id),
-            accepted_events=batch.event_count,
+            accepted_events=sent_events,
             duplicate=not persisted,
             retry_after_ms=0,
             control=control_directive,
+            rejected_events=rejected_events,
         )
         return 202, ack.model_dump()
     finally:

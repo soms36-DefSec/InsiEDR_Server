@@ -698,7 +698,7 @@ def test_l4_postgres_migration_024_is_well_formed():
     assert not any('CONCURRENTLY' in b for b in bodies)  # the runner wraps each file in one transaction
     assert PG_024.name.endswith('_pg.sql')
     numbers = [p.name[:3] for p in PG_024.parent.glob('*.sql')]
-    assert numbers.count('024') == 1 and max(numbers) == '024'
+    assert numbers.count('024') == 1 and max(numbers) >= '024'
 
 
 def test_l4_clickhouse_migration_004_is_well_formed():

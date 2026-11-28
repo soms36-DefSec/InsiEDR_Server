@@ -6,12 +6,14 @@ Operates primarily against PostgreSQL 16 for ACID state consistency.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
 import re
 import threading
 import time
+import uuid
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -1084,6 +1086,13 @@ class FleetRepository:
                     return item
                 return None
 
+    # F5: outcomes of register_agent_credential().
+    CREDENTIAL_ISSUED = "issued"
+    CREDENTIAL_ROTATED = "rotated"
+    CREDENTIAL_EXISTS = "exists"
+    CREDENTIAL_REVOKED = "revoked"
+    CREDENTIAL_UNAUTHORIZED = "unauthorized"
+
     def register_agent_credential(
         self,
         agent_id: str,
@@ -1093,38 +1102,68 @@ class FleetRepository:
         agent_epoch: str | None = None,
         policy_group: str = "default",
         grace_hours: int = 24,
-    ) -> None:
-        """Persist or rotate a per-agent credential hash while retaining previous token across resend horizon."""
+        current_token_hash: str | None = None,
+        allow_enroll: bool = True,
+        audit: dict[str, Any] | None = None,
+    ) -> str:
+        """Enroll a new agent credential or rotate an existing one (F5).
+
+        * No credential yet: insert it when ``allow_enroll`` (the caller holds the enrollment token or is an
+          authenticated agent), otherwise return ``"unauthorized"``.
+        * Revoked credential: ``"revoked"``. Nothing here ever clears ``revoked``; un-revoking is an explicit
+          operator action.
+        * Existing credential: rotate only when ``current_token_hash`` is that agent's current token. The old token
+          stays valid for ``grace_hours`` so batches already in flight still authenticate. Otherwise ``"exists"``.
+
+        Writes are conditional (``ON CONFLICT DO NOTHING`` / ``WHERE token_hash = current``), so two concurrent
+        registrations cannot both win. When a credential is written and ``audit`` is given, the audit row is
+        committed in the same transaction. The schema comes from migrations 018 and 025 only (F20).
+        """
         grace_expiry = datetime.now(timezone.utc) + timedelta(hours=max(1, grace_hours))
+        outcome = self.CREDENTIAL_EXISTS
         with self.pg.connection() as conn:
             with closing(conn.cursor()) as cur:
-                if not _has_table(cur, "agent_credentials"):
+                cur.execute(
+                    "SELECT token_hash, revoked FROM agent_credentials WHERE agent_id = %s",
+                    (agent_id,),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    if not allow_enroll:
+                        return self.CREDENTIAL_UNAUTHORIZED
                     cur.execute(
                         """
-                        CREATE TABLE IF NOT EXISTS agent_credentials (
-                            agent_id TEXT PRIMARY KEY,
-                            token_hash TEXT UNIQUE NOT NULL,
-                            previous_token_hash TEXT,
-                            previous_token_expires_at TIMESTAMP,
-                            hostname TEXT,
-                            agent_epoch TEXT,
-                            policy_group TEXT NOT NULL DEFAULT 'default',
-                            revoked BOOLEAN NOT NULL DEFAULT FALSE,
-                            enrolled_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                            rotated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                        INSERT INTO agent_credentials (
+                            agent_id, token_hash, previous_token_hash, previous_token_expires_at,
+                            hostname, agent_epoch, policy_group, revoked, enrolled_at, rotated_at
                         )
-                        """
+                        VALUES (%s, %s, NULL, NULL, %s, %s, %s, FALSE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                        ON CONFLICT (agent_id) DO NOTHING
+                        """,
+                        (agent_id, token_hash, hostname, agent_epoch, policy_group),
                     )
-                else:
-                    for col_name, col_type in (
-                        ("previous_token_hash", "TEXT"),
-                        ("previous_token_expires_at", "TIMESTAMP"),
-                    ):
-                        if not _has_column(cur, "agent_credentials", col_name):
-                            try:
-                                cur.execute(f"ALTER TABLE agent_credentials ADD COLUMN {col_name} {col_type}")
-                            except Exception:
-                                pass
+                    if cur.rowcount == 1:
+                        outcome = self.CREDENTIAL_ISSUED
+                elif bool(row[1]):
+                    return self.CREDENTIAL_REVOKED
+                elif current_token_hash and hmac.compare_digest(str(row[0]), current_token_hash):
+                    cur.execute(
+                        """
+                        UPDATE agent_credentials SET
+                            previous_token_hash = token_hash,
+                            previous_token_expires_at = %s,
+                            token_hash = %s,
+                            hostname = COALESCE(NULLIF(%s, ''), hostname),
+                            agent_epoch = COALESCE(%s, agent_epoch),
+                            rotated_at = CURRENT_TIMESTAMP
+                        WHERE agent_id = %s AND token_hash = %s AND revoked = FALSE
+                        """,
+                        (grace_expiry.isoformat(), token_hash, hostname, agent_epoch, agent_id, current_token_hash),
+                    )
+                    if cur.rowcount == 1:
+                        outcome = self.CREDENTIAL_ROTATED
+                if outcome not in (self.CREDENTIAL_ISSUED, self.CREDENTIAL_ROTATED):
+                    return outcome  # nothing written; the connection context rolls back on exit
                 cur.execute(
                     """
                     INSERT INTO agents (agent_id, hostname, first_seen_at, last_seen_at, status)
@@ -1136,37 +1175,82 @@ class FleetRepository:
                     """,
                     (agent_id, hostname),
                 )
-                cur.execute(
-                    """
-                    INSERT INTO agent_credentials (
-                        agent_id, token_hash, previous_token_hash, previous_token_expires_at,
-                        hostname, agent_epoch, policy_group, revoked, enrolled_at, rotated_at
-                    )
-                    VALUES (%s, %s, NULL, NULL, %s, %s, %s, FALSE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-                    ON CONFLICT (agent_id) DO UPDATE SET
-                        previous_token_hash = CASE
-                            WHEN agent_credentials.token_hash != EXCLUDED.token_hash THEN agent_credentials.token_hash
-                            ELSE agent_credentials.previous_token_hash
-                        END,
-                        previous_token_expires_at = CASE
-                            WHEN agent_credentials.token_hash != EXCLUDED.token_hash THEN %s
-                            ELSE agent_credentials.previous_token_expires_at
-                        END,
-                        token_hash = EXCLUDED.token_hash,
-                        hostname = COALESCE(NULLIF(EXCLUDED.hostname, ''), agent_credentials.hostname),
-                        agent_epoch = COALESCE(EXCLUDED.agent_epoch, agent_credentials.agent_epoch),
-                        policy_group = EXCLUDED.policy_group,
-                        revoked = FALSE,
-                        rotated_at = CURRENT_TIMESTAMP
-                    """,
-                    (agent_id, token_hash, hostname, agent_epoch, policy_group, grace_expiry.isoformat()),
-                )
+                if audit is not None:
+                    if outcome == self.CREDENTIAL_ROTATED:
+                        # Only the holder of this agent's current token can rotate it, so that is the actor.
+                        audit = {**audit, "actor_id": f"agent:{agent_id}", "actor_role": "agent"}
+                    self._insert_credential_audit(cur, agent_id=agent_id, status=outcome, **audit)
                 conn.commit()
         with self._hb_lock:
             self._cred_cache = {k: v for k, v in self._cred_cache.items() if v != agent_id}
             if len(self._cred_cache) >= 10000:
                 self._cred_cache.clear()
             self._cred_cache[token_hash] = agent_id
+        return outcome
+
+    @staticmethod
+    def _insert_credential_audit(
+        cur: Any,
+        *,
+        agent_id: str,
+        status: str,
+        actor_id: str,
+        actor_role: str,
+        ip_address: str | None,
+        params: dict[str, Any] | None = None,
+    ) -> None:
+        params_value: Any = json.dumps(params or {}) if _is_sqlite_cursor(cur) else Json(params or {})
+        cur.execute(
+            """
+            INSERT INTO command_audit_log (
+                task_id, agent_id, command, params_json, actor_id, actor_role, ip_address, status, created_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+            """,
+            (
+                f"cred-{uuid.uuid4().hex}",
+                agent_id,
+                "agent.credential.register",
+                params_value,
+                actor_id,
+                actor_role,
+                ip_address,
+                status,
+            ),
+        )
+
+    def record_agent_credential_audit(
+        self,
+        *,
+        agent_id: str,
+        status: str,
+        actor_id: str,
+        actor_role: str,
+        ip_address: str | None,
+        params: dict[str, Any] | None = None,
+    ) -> None:
+        """Audit a refused registration (F5). Issuances are audited inside register_agent_credential()."""
+        with self.pg.connection() as conn:
+            with closing(conn.cursor()) as cur:
+                self._insert_credential_audit(
+                    cur,
+                    agent_id=agent_id,
+                    status=status,
+                    actor_id=actor_id,
+                    actor_role=actor_role,
+                    ip_address=ip_address,
+                    params=params,
+                )
+                conn.commit()
+
+    def agent_credentials_schema_ready(self) -> bool:
+        """True when migrations 018 and 025 created agent_credentials with its rotation columns (F20)."""
+        with self.pg.connection() as conn:
+            with closing(conn.cursor()) as cur:
+                return _has_table(cur, "agent_credentials") and all(
+                    _has_column(cur, "agent_credentials", col)
+                    for col in ("previous_token_hash", "previous_token_expires_at", "revoked")
+                )
 
     def resolve_agent_credential(self, token_hash: str) -> str | None:
         """Resolve an active or in-grace rotated per-agent credential hash to its bound agent_id."""

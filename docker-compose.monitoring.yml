@@ -1,0 +1,209 @@
+# E2: optional monitoring overlay (about 1 GB of container limits in total).
+#   docker compose -f docker-compose.yml [-f docker-compose.kafka.yml] -f docker-compose.monitoring.yml up -d
+# Grafana is published only through nginx at /grafana/ (DASHBOARD_ALLOW_CIDRS applies). Nothing here
+# publishes a host port. Set GRAFANA_ADMIN_PASSWORD in .env before the first start.
+x-mon-defaults: &mon-defaults
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+  networks: [monitoring]
+  labels:
+    autoheal: "true"
+    autoheal.stop.timeout: "15"
+
+services:
+  prometheus:
+    <<: *mon-defaults
+    image: prom/prometheus:v3.1.0
+    mem_limit: 384m
+    memswap_limit: 384m
+    cpus: 1.0
+    environment:
+      GOMEMLIMIT: 320MiB
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      # Hard cap so the HDD never fills from metrics.
+      - --storage.tsdb.retention.size=5GB
+      - --web.enable-lifecycle
+    volumes:
+      - ./deploy/monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/-/healthy"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+
+  grafana:
+    <<: *mon-defaults
+    image: grafana/grafana:11.4.0
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.5
+    environment:
+      GOMEMLIMIT: 200MiB
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      # Applied on the first start only (stored in grafana_data). Later: grafana cli admin reset-admin-password.
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_AUTH_BASIC_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SERVER_DOMAIN: ${GRAFANA_DOMAIN:-172.16.22.198}
+      GF_SERVER_ROOT_URL: "%(protocol)s://%(domain)s/grafana/"
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_LOG_LEVEL: warn
+    volumes:
+      - ./deploy/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:3000/api/health || wget -q --spider http://127.0.0.1:3000/grafana/api/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+
+  node-exporter:
+    <<: *mon-defaults
+    image: prom/node-exporter:v1.8.2
+    mem_limit: 64m
+    memswap_limit: 64m
+    cpus: 0.25
+    pid: host
+    command:
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --path.rootfs=/host
+      - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run|var/lib/docker/.+)($$|/)
+      - --no-collector.wifi
+      - --no-collector.hwmon
+      - --no-collector.infiniband
+      - --no-collector.nfs
+      - --no-collector.nfsd
+      - --no-collector.zfs
+      - --no-collector.btrfs
+      - --no-collector.xfs
+      - --no-collector.ipvs
+      - --no-collector.tapestats
+      - --no-collector.fibrechannel
+    volumes:
+      - /:/host:ro,rslave
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9100/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # cAdvisor trimmed to CPU + memory + OOM events (per-container RAM against limits). The disk, network and
+  # per-CPU collectors are off, which keeps it near 60-100 MB; node-exporter covers disk and IO wait.
+  cadvisor:
+    <<: *mon-defaults
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    mem_limit: 160m
+    memswap_limit: 160m
+    cpus: 0.5
+    command:
+      - --docker_only=true
+      - --housekeeping_interval=30s
+      - --max_housekeeping_interval=60s
+      - --store_container_labels=false
+      - --whitelisted_container_labels=com.docker.compose.service,com.docker.compose.project
+      - --disable_metrics=advtcp,cpu_topology,cpuset,disk,diskIO,hugetlb,memory_numa,network,percpu,perf_event,process,referenced_memory,resctrl,sched,tcp,udp
+      - --enable_load_reader=false
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  postgres-exporter:
+    <<: *mon-defaults
+    image: prometheuscommunity/postgres-exporter:v0.16.0
+    mem_limit: 64m
+    memswap_limit: 64m
+    cpus: 0.25
+    networks: [monitoring, data]
+    environment:
+      DATA_SOURCE_URI: db:5432/${POSTGRES_DB:-insiedr_db}?sslmode=disable
+      DATA_SOURCE_USER: ${POSTGRES_USER:-insiedr}
+      DATA_SOURCE_PASS: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    command:
+      - --extend.query-path=/etc/postgres_exporter/queries.yaml
+      # Per-table stats are one series per partition; too many for the budget.
+      - --no-collector.stat_user_tables
+    volumes:
+      - ./deploy/monitoring/postgres-exporter/queries.yaml:/etc/postgres_exporter/queries.yaml:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9187/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  redis-exporter:
+    <<: *mon-defaults
+    image: oliver006/redis_exporter:v1.62.0-alpine
+    mem_limit: 32m
+    memswap_limit: 32m
+    cpus: 0.25
+    networks: [monitoring, data]
+    environment:
+      REDIS_ADDR: redis://redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9121/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Probes /api/health/ready (backend) and /api/health/live (through nginx) for the health alerts.
+  blackbox-exporter:
+    <<: *mon-defaults
+    image: prom/blackbox-exporter:v0.25.0
+    mem_limit: 32m
+    memswap_limit: 32m
+    cpus: 0.25
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9115/-/healthy"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Existing services join the monitoring network so Prometheus scrapes them directly.
+  backend:
+    networks: [monitoring]
+  clickhouse:
+    networks: [monitoring]
+    volumes:
+      - ./deploy/clickhouse/prometheus.xml:/etc/clickhouse-server/config.d/prometheus.xml:ro
+  nginx:
+    networks: [monitoring]
+
+networks:
+  monitoring:
+    internal: true
+
+volumes:
+  prometheus_data:
+  grafana_data:
