@@ -7,6 +7,7 @@ import {
   EventSearchResponseSchema,
   EventTailResponseSchema,
   ExportCreateResponseSchema,
+  ExportListResponseSchema,
   ExportStatusResponseSchema,
   FacetsResponseSchema,
   HistogramResponseSchema,
@@ -23,6 +24,7 @@ import {
   type EventSearchResponse,
   type EventTailResponse,
   type ExportCreateResponse,
+  type ExportListResponse,
   type ExportStatusResponse,
   type FacetsResponse,
   type HistogramResponse,
@@ -367,10 +369,13 @@ export async function deleteSavedView(viewId: string): Promise<{ deleted: boolea
   });
 }
 
+export type ExportFormat = 'csv' | 'ndjson' | 'xlsx';
+
 export async function startEventExport(body: {
-  format: 'csv' | 'ndjson';
+  format: ExportFormat;
   search: EventSearchRequestBody;
   max_rows?: number;
+  include_payload?: boolean;
 }): Promise<ExportCreateResponse> {
   return requestJson('/api/v1/exports', {
     method: 'POST',
@@ -382,6 +387,20 @@ export async function startEventExport(body: {
 export async function fetchExportStatus(exportId: string, signal?: AbortSignal): Promise<ExportStatusResponse> {
   return requestJson(`/api/v1/exports/${encodeURIComponent(exportId)}`, {
     signal,
+    schema: ExportStatusResponseSchema,
+  });
+}
+
+export async function fetchExports(signal?: AbortSignal): Promise<ExportListResponse> {
+  return requestJson('/api/v1/exports?limit=10', {
+    signal,
+    schema: ExportListResponseSchema,
+  });
+}
+
+export async function cancelExport(exportId: string): Promise<ExportStatusResponse> {
+  return requestJson(`/api/v1/exports/${encodeURIComponent(exportId)}`, {
+    method: 'DELETE',
     schema: ExportStatusResponseSchema,
   });
 }

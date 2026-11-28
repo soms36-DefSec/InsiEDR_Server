@@ -1,22 +1,19 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
   BarChart3,
   Bookmark,
-  Check,
   Clock,
-  Download,
   RefreshCw,
   Trash2,
 } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
-import { fetchExportStatus } from '../../services/api.client';
 import { FOCUS_RING_CLASS } from '../../styles/monochrome';
 import type { EventQueryState, SavedView, TimePreset } from './event.types';
-import { useDeleteViewMutation, useSavedViews, useSaveViewMutation, useStartExportMutation } from './useEventQuery';
-import { buildEventSearchBody } from './filterParams';
+import { useDeleteViewMutation, useSavedViews, useSaveViewMutation } from './useEventQuery';
+import { ExportMenu } from './ExportMenu';
 import { analyticsDelaySeconds, backendLabel, type RouteSource } from './routeMeta';
 
 export interface LogToolbarProps {
@@ -76,37 +73,9 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
   const [customStart, setCustomStart] = useState(queryState.startTime || '');
   const [customEnd, setCustomEnd] = useState(queryState.endTime || '');
 
-  const [exportJob, setExportJob] = useState<{
-    id: string;
-    status: string;
-    downloadUrl?: string | null;
-    error?: string | null;
-  } | null>(null);
-
   const savedViewsQuery = useSavedViews(true);
   const saveViewMutation = useSaveViewMutation();
   const deleteViewMutation = useDeleteViewMutation();
-  const exportMutation = useStartExportMutation();
-
-  useEffect(() => {
-    if (!exportJob || exportJob.status === 'completed' || exportJob.status === 'failed') {
-      return;
-    }
-    const timer = setInterval(async () => {
-      try {
-        const status = await fetchExportStatus(exportJob.id);
-        setExportJob({
-          id: status.export_id,
-          status: status.status,
-          downloadUrl: status.download_url,
-          error: status.error_message,
-        });
-      } catch {
-        // Keep polling on transient read failure
-      }
-    }, 1500);
-    return () => clearInterval(timer);
-  }, [exportJob]);
 
   const handleSaveView = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -130,15 +99,6 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
     });
     setNewViewName('');
     setIsSharedView(false);
-  };
-
-  const handleExport = async (format: 'csv' | 'ndjson') => {
-    const res = await exportMutation.mutateAsync({
-      format,
-      search: buildEventSearchBody(queryState, { limit: 250 }),
-      max_rows: 25_000,
-    });
-    setExportJob({ id: res.export_id, status: res.status });
   };
 
   return (
@@ -370,36 +330,7 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
-          <Button
-            type="button"
-            size="sm"
-            variant="secondary"
-            onClick={() => void handleExport('csv')}
-            isLoading={exportMutation.isPending}
-            icon={<Download className="h-3.5 w-3.5" aria-hidden="true" />}
-          >
-            Export CSV
-          </Button>
-          {exportJob && (
-            <span className="inline-flex h-8 items-center gap-1.5 rounded border border-neutral-300 bg-white px-2 text-xs text-black">
-              {exportJob.status === 'completed' && exportJob.downloadUrl ? (
-                <a
-                  href={exportJob.downloadUrl}
-                  download
-                  className={`inline-flex items-center gap-1 font-medium text-black underline cursor-pointer ${FOCUS_RING_CLASS}`}
-                >
-                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                  Download
-                </a>
-              ) : exportJob.status === 'failed' ? (
-                <span className="font-semibold text-black">Export failed</span>
-              ) : (
-                <span className="text-neutral-700">Exporting…</span>
-              )}
-            </span>
-          )}
-        </div>
+        <ExportMenu queryState={queryState} />
       </div>
     </div>
   );

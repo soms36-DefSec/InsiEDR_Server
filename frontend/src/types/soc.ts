@@ -254,6 +254,8 @@ export const ExportCreateResponseSchema = z.object({
   status: z.string(),
   format: z.string(),
   status_url: z.string(),
+  max_rows: z.number().nullable().optional(),
+  notice: z.string().nullable().optional(),
 });
 export type ExportCreateResponse = z.infer<typeof ExportCreateResponseSchema>;
 
@@ -268,8 +270,27 @@ export const ExportStatusResponseSchema = z.object({
   created_at: z.string().nullable().optional(),
   completed_at: z.string().nullable().optional(),
   download_url: z.string().nullable().optional(),
+  // Audit Phase X (smooth export)
+  max_rows: z.number().nullable().optional(),
+  include_payload: z.boolean().optional(),
+  notice: z.string().nullable().optional(),
+  truncated: z.boolean().optional(),
+  backends: z.array(z.string()).optional(),
+  file_size_bytes: z.number().nullable().optional(),
+  expires_at: z.string().nullable().optional(),
+  time_range: z
+    .object({ start: z.string().nullable().optional(), end: z.string().nullable().optional() })
+    .optional(),
 });
 export type ExportStatusResponse = z.infer<typeof ExportStatusResponseSchema>;
+
+export const ExportListResponseSchema = z.object({
+  items: z.array(ExportStatusResponseSchema),
+  ttl_hours: z.number(),
+  xlsx_max_rows: z.number(),
+  max_rows: z.number(),
+});
+export type ExportListResponse = z.infer<typeof ExportListResponseSchema>;
 
 // Audit E4: unified retention policy as reported by /api/v1/system/health -> retention.
 export const RetentionRowSchema = z.object({

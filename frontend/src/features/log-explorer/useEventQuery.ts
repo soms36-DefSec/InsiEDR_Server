@@ -18,6 +18,8 @@ import {
   saveSavedView,
   searchEvents,
   startEventExport,
+  fetchExports,
+  cancelExport,
 } from '../../services/api.client';
 import type { EventQueryState } from './event.types';
 import type {
@@ -332,7 +334,35 @@ export function useDeleteViewMutation() {
 }
 
 export function useStartExportMutation() {
+  const qc = useQueryClient();
   return useMutation({
     mutationFn: startEventExport,
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['exports'] });
+    },
+  });
+}
+
+/**
+ * Recent export jobs (audit Phase X). Polls every 2 s while a job is pending or running; `export.completed` on
+ * /ws/soc also invalidates ['exports'] (useLiveEvents), so a finished job shows up without waiting for the poll.
+ */
+export function useExportsList(enabled: boolean) {
+  return useQuery({
+    queryKey: ['exports'],
+    queryFn: ({ signal }) => fetchExports(signal),
+    enabled,
+    refetchInterval: (query) =>
+      query.state.data?.items.some((job) => job.status === 'pending' || job.status === 'running') ? 2_000 : false,
+  });
+}
+
+export function useCancelExportMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: cancelExport,
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['exports'] });
+    },
   });
 }
