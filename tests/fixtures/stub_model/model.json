@@ -1,0 +1,43 @@
+{
+  "name": "Stub Model",
+  "version": "0.1.0",
+  "contract_version": 1,
+  "description": "Tiny standard-library model used by tests/test_model_registry.py to prove the contract.",
+  "entrypoint": "predict.py",
+  "cadence": "daily",
+  "python": "3.11",
+  "requirements": null,
+  "max_runtime_seconds": 30,
+  "min_history_days": 1,
+  "max_reviews": 5,
+  "input_schema": {
+    "feature_contract_version": "stub_v1",
+    "features": [
+      {"name": "event_count", "type": "integer", "unit": "count_per_day", "min": 0},
+      {"name": "failed_logons", "type": "integer", "unit": "count_per_day", "min": 0}
+    ],
+    "metadata_columns": [
+      {"name": "agent_id", "source": "agent_id"},
+      {"name": "date", "source": "date"}
+    ],
+    "constraints": []
+  },
+  "output_schema": {
+    "identity": {"agent": "agent_id", "date": "date"},
+    "scores": [
+      {"name": "risk", "min": 0, "max": 1, "required": true}
+    ],
+    "primary_score": "risk",
+    "classes": ["BENIGN", "SUSPICIOUS"],
+    "class_field": "predicted_class",
+    "class_probability_prefix": "prob_",
+    "anomaly_thresholds": {"risk": 0.5}
+  },
+  "outputs": {"predictions": "predictions.csv", "summary": "summary.json"},
+  "detector": {
+    "detector_name": "stub_model",
+    "confidence": 0.5,
+    "score_scaling": {"method": "linear", "input_min": 0, "input_max": 1},
+    "reason_template": "Stub hypothesis: {predicted_class}"
+  }
+}
