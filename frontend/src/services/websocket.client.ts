@@ -1,6 +1,5 @@
 import { WSMessageSchema, type WSMessage } from '../types/soc';
 import { useConnectionStore } from '../stores/connection.store';
-import { useSessionStore } from '../stores/session.store';
 
 export type SOCMessageListener = (message: WSMessage) => void;
 
@@ -73,10 +72,6 @@ export class SOCWebSocketClient {
   }
 
   private openSocket(): void {
-    const sessionState = useSessionStore.getState();
-    if (!sessionState.session?.authenticated || sessionState.authExpired) {
-      return;
-    }
     if (this.socket && (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -124,12 +119,6 @@ export class SOCWebSocketClient {
       }
       const msg = parsed.data;
 
-      // Defense-in-depth: ignore cross-tenant messages on client side too.
-      const sessionTenant = useSessionStore.getState().session?.tenant_id;
-      if (msg.tenant_id && sessionTenant && msg.tenant_id !== sessionTenant) {
-        return;
-      }
-
       const conn = useConnectionStore.getState();
       conn.recordSequence(msg.sequence);
 
@@ -172,11 +161,10 @@ export class SOCWebSocketClient {
         return;
       }
 
-      // Policy / Auth close frame (1008): avoid infinite reconnect loop with stale session.
+      // Policy close frame (1008, e.g. a rejected Origin): avoid an infinite reconnect loop.
       if (event.code === 1008) {
         store.setStatus('failed');
-        store.setError('WebSocket authorization rejected (1008)');
-        useSessionStore.getState().markSessionExpired();
+        store.setError('WebSocket connection rejected by server policy (1008)');
         return;
       }
 

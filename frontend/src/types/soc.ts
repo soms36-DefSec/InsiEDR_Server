@@ -15,18 +15,6 @@ export type WSConnectionState =
 
 export type TimePreset = '15m' | '1h' | '24h' | '7d' | 'custom';
 
-export const AuthSessionSchema = z.object({
-  authenticated: z.boolean(),
-  auth_required: z.boolean(),
-  expires_at: z.number().nullable().optional(),
-  actor: z.string().nullable().optional(),
-  analyst_id: z.string().nullable().optional(),
-  tenant_id: z.string().nullable().optional(),
-  roles: z.array(z.string()).optional().default([]),
-  permissions: z.array(z.string()).optional().default([]),
-});
-export type AuthSession = z.infer<typeof AuthSessionSchema>;
-
 export const SecurityEventSchema = z.object({
   event_id: z.string(),
   payload_id: z.string().default(''),

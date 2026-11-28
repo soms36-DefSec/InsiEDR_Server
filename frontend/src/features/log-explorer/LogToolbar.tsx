@@ -13,7 +13,6 @@ import {
 import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
 import { fetchExportStatus } from '../../services/api.client';
-import { useSessionStore } from '../../stores/session.store';
 import { FOCUS_RING_CLASS } from '../../styles/monochrome';
 import type { EventQueryState, SavedView, TimePreset } from './event.types';
 import { useDeleteViewMutation, useSavedViews, useSaveViewMutation, useStartExportMutation } from './useEventQuery';
@@ -69,9 +68,6 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
   const backendBadges = routeSources
     .map((src) => ({ label: src.label, short: backendLabel(src.meta?.backend) }))
     .filter((b): b is { label: string; short: string } => b.short !== null);
-  const hasPermission = useSessionStore((s) => s.hasPermission);
-  const canSaveViews = hasPermission('saved_views:write');
-  const canExport = hasPermission('exports:create');
 
   const [viewsOpen, setViewsOpen] = useState(false);
   const [newViewName, setNewViewName] = useState('');
@@ -87,7 +83,7 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
     error?: string | null;
   } | null>(null);
 
-  const savedViewsQuery = useSavedViews(viewsOpen || hasPermission('saved_views:read'));
+  const savedViewsQuery = useSavedViews(true);
   const saveViewMutation = useSaveViewMutation();
   const deleteViewMutation = useDeleteViewMutation();
   const exportMutation = useStartExportMutation();
@@ -293,7 +289,7 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
           {viewsOpen && (
             <div className="absolute right-0 z-30 mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-md border border-neutral-300 bg-white p-3">
               <div className="mb-2 flex items-center justify-between border-b border-neutral-200 pb-2">
-                <span className="text-xs font-semibold text-black">Analyst Saved Views</span>
+                <span className="text-xs font-semibold text-black">Saved Views</span>
                 <button
                   type="button"
                   onClick={() => setViewsOpen(false)}
@@ -327,89 +323,83 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
                           </span>
                         )}
                       </button>
-                      {canSaveViews && (
-                        <button
-                          type="button"
-                          onClick={() => deleteViewMutation.mutate(view.view_id)}
-                          aria-label={`Delete view ${view.view_name}`}
-                          className={`ml-2 rounded p-1 text-neutral-600 hover:bg-neutral-100 hover:text-black cursor-pointer ${FOCUS_RING_CLASS}`}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => deleteViewMutation.mutate(view.view_id)}
+                        aria-label={`Delete view ${view.view_name}`}
+                        className={`ml-2 rounded p-1 text-neutral-600 hover:bg-neutral-100 hover:text-black cursor-pointer ${FOCUS_RING_CLASS}`}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
                     </div>
                   ))
                 )}
               </div>
 
-              {canSaveViews && (
-                <form onSubmit={handleSaveView} className="mt-3 space-y-2 border-t border-neutral-200 pt-2.5">
-                  <Input
-                    type="text"
-                    placeholder="Save current filter & column view..."
-                    value={newViewName}
-                    onChange={(e) => setNewViewName(e.target.value)}
-                    maxLength={80}
-                    className="w-full"
-                  />
-                  <div className="flex items-center justify-between">
-                    <label className="inline-flex items-center gap-1.5 text-xs text-neutral-700 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={isSharedView}
-                        onChange={(e) => setIsSharedView(e.target.checked)}
-                        className="accent-black"
-                      />
-                      Share with tenant SOC
-                    </label>
-                    <Button
-                      type="submit"
-                      size="sm"
-                      variant="primary"
-                      isLoading={saveViewMutation.isPending}
-                      disabled={!newViewName.trim()}
-                    >
-                      Save
-                    </Button>
-                  </div>
-                </form>
-              )}
+              <form onSubmit={handleSaveView} className="mt-3 space-y-2 border-t border-neutral-200 pt-2.5">
+                <Input
+                  type="text"
+                  placeholder="Save current filter & column view..."
+                  value={newViewName}
+                  onChange={(e) => setNewViewName(e.target.value)}
+                  maxLength={80}
+                  className="w-full"
+                />
+                <div className="flex items-center justify-between">
+                  <label className="inline-flex items-center gap-1.5 text-xs text-neutral-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={isSharedView}
+                      onChange={(e) => setIsSharedView(e.target.checked)}
+                      className="accent-black"
+                    />
+                    Share with tenant SOC
+                  </label>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="primary"
+                    isLoading={saveViewMutation.isPending}
+                    disabled={!newViewName.trim()}
+                  >
+                    Save
+                  </Button>
+                </div>
+              </form>
             </div>
           )}
         </div>
 
-        {canExport && (
-          <div className="flex items-center gap-1.5">
-            <Button
-              type="button"
-              size="sm"
-              variant="secondary"
-              onClick={() => void handleExport('csv')}
-              isLoading={exportMutation.isPending}
-              icon={<Download className="h-3.5 w-3.5" aria-hidden="true" />}
-            >
-              Export CSV
-            </Button>
-            {exportJob && (
-              <span className="inline-flex h-8 items-center gap-1.5 rounded border border-neutral-300 bg-white px-2 text-xs text-black">
-                {exportJob.status === 'completed' && exportJob.downloadUrl ? (
-                  <a
-                    href={exportJob.downloadUrl}
-                    download
-                    className={`inline-flex items-center gap-1 font-medium text-black underline cursor-pointer ${FOCUS_RING_CLASS}`}
-                  >
-                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                    Download
-                  </a>
-                ) : exportJob.status === 'failed' ? (
-                  <span className="font-semibold text-black">Export failed</span>
-                ) : (
-                  <span className="text-neutral-700">Exporting…</span>
-                )}
-              </span>
-            )}
-          </div>
-        )}
+        <div className="flex items-center gap-1.5">
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            onClick={() => void handleExport('csv')}
+            isLoading={exportMutation.isPending}
+            icon={<Download className="h-3.5 w-3.5" aria-hidden="true" />}
+          >
+            Export CSV
+          </Button>
+          {exportJob && (
+            <span className="inline-flex h-8 items-center gap-1.5 rounded border border-neutral-300 bg-white px-2 text-xs text-black">
+              {exportJob.status === 'completed' && exportJob.downloadUrl ? (
+                <a
+                  href={exportJob.downloadUrl}
+                  download
+                  className={`inline-flex items-center gap-1 font-medium text-black underline cursor-pointer ${FOCUS_RING_CLASS}`}
+                >
+                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  Download
+                </a>
+              ) : exportJob.status === 'failed' ? (
+                <span className="font-semibold text-black">Export failed</span>
+              ) : (
+                <span className="text-neutral-700">Exporting…</span>
+              )}
+            </span>
+          )}
+        </div>
       </div>
     </div>
   );

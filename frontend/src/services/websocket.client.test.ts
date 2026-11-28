@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SOCWebSocketClient } from './websocket.client';
 import { useConnectionStore } from '../stores/connection.store';
-import { useSessionStore } from '../stores/session.store';
 
 class MockWebSocket {
   static CONNECTING = 0;
@@ -48,15 +47,6 @@ describe('SOCWebSocketClient', () => {
     MockWebSocket.instances = [];
     vi.stubGlobal('WebSocket', MockWebSocket);
     useConnectionStore.getState().reset();
-    useSessionStore.getState().setSession({
-      authenticated: true,
-      auth_required: true,
-      tenant_id: 'tenant-alpha',
-      actor: 'analyst-1',
-      roles: ['soc_analyst'],
-      permissions: ['events:read'],
-    });
-    useSessionStore.getState().clearAuthExpired();
   });
 
   afterEach(() => {
@@ -64,7 +54,7 @@ describe('SOCWebSocketClient', () => {
     vi.useRealTimers();
   });
 
-  it('connects to /ws/soc, acks heartbeats, and filters cross-tenant notifications', () => {
+  it('connects to /ws/soc without credentials and acks heartbeats', () => {
     const client = new SOCWebSocketClient();
     const received: string[] = [];
     const unsub = client.subscribe((msg) => {
@@ -90,18 +80,7 @@ describe('SOCWebSocketClient', () => {
     expect(sock.sent).toHaveLength(1);
     expect(JSON.parse(sock.sent[0])).toEqual({ type: 'heartbeat_ack', nonce: 'abc-123' });
 
-    // Cross-tenant notification must be ignored
-    sock.emitJson({
-      version: 1,
-      type: 'telemetry.available',
-      sequence: 99,
-      tenant_id: 'tenant-beta',
-      committed_events: 10,
-    });
-    expect(received).not.toContain('telemetry.available:99');
-    expect(useConnectionStore.getState().lastSequence).toBe(5);
-
-    // Same-tenant notification is delivered
+    // Notifications are delivered
     sock.emitJson({
       version: 1,
       type: 'telemetry.available',
@@ -116,7 +95,7 @@ describe('SOCWebSocketClient', () => {
     client.forceDisconnect();
   });
 
-  it('handles close code 1008 by marking authExpired and stopping reconnect loop', () => {
+  it('handles close code 1008 by stopping the reconnect loop', () => {
     const client = new SOCWebSocketClient();
     client.acquire();
     const sock = MockWebSocket.instances[0];
@@ -124,7 +103,6 @@ describe('SOCWebSocketClient', () => {
     sock.close(1008);
 
     expect(useConnectionStore.getState().status).toBe('failed');
-    expect(useSessionStore.getState().authExpired).toBe(true);
 
     vi.advanceTimersByTime(60_000);
     expect(MockWebSocket.instances).toHaveLength(1);

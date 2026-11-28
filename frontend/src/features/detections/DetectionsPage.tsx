@@ -12,7 +12,6 @@ import {
   updateAlertTriage,
   updateMlReviewTriage,
 } from '../../services/api.client';
-import { useSessionStore } from '../../stores/session.store';
 import { FOCUS_RING_CLASS } from '../../styles/monochrome';
 import { formatDateTime } from '../../utils/formatters';
 
@@ -30,7 +29,6 @@ const ALERT_STATUSES: AlertStatus[] = [
 export const DetectionsPage: React.FC = () => {
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const canWriteAlerts = useSessionStore((s) => s.hasPermission('alerts:write'));
 
   const [tab, setTab] = useState<'alerts' | 'ml'>('alerts');
   const [severityFilter, setSeverityFilter] = useState('');
@@ -193,7 +191,7 @@ export const DetectionsPage: React.FC = () => {
                   <div className="flex items-center gap-2">
                     <Select
                       value={alert.status}
-                      disabled={!canWriteAlerts || triageMutation.isPending}
+                      disabled={triageMutation.isPending}
                       onChange={(e) =>
                         triageMutation.mutate({
                           alertId: alert.alert_id,
@@ -257,7 +255,7 @@ export const DetectionsPage: React.FC = () => {
                   <div className="flex items-center gap-2">
                     <Select
                       value={row.analyst_status || 'needs_investigation'}
-                      disabled={!canWriteAlerts || mlTriageMutation.isPending}
+                      disabled={mlTriageMutation.isPending}
                       onChange={(e) =>
                         mlTriageMutation.mutate({
                           asOf: row.as_of_date,

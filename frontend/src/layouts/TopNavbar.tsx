@@ -7,7 +7,6 @@ import {
   Database,
   Grid2x2,
   HardDrive,
-  LogOut,
   Menu,
   Monitor,
   ScrollText,
@@ -16,7 +15,6 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { Button } from '../components/ui/Button';
 import { Badge } from '../components/ui/Badge';
 import { FOCUS_RING_CLASS } from '../styles/monochrome';
 import type { AlertsResponse, SystemHealthResponse } from '../types/soc';
@@ -40,16 +38,12 @@ export interface TopNavbarProps {
   health: SystemHealthResponse | undefined;
   healthError: boolean;
   alerts: AlertsResponse | undefined;
-  actor: string;
-  onSignOut: () => void;
 }
 
 export const TopNavbar: React.FC<TopNavbarProps> = ({
   health,
   healthError,
   alerts,
-  actor,
-  onSignOut,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -115,7 +109,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
           </nav>
         </div>
 
-        {/* Status Indicators & Operator Actions */}
+        {/* Status Indicators */}
         <div className="flex shrink-0 items-center gap-2 sm:gap-3">
           <div className="hidden items-center gap-1.5 border-r border-neutral-200 pr-3 text-xs text-neutral-700 sm:flex">
             <Monitor className="h-3.5 w-3.5 text-neutral-600" aria-hidden="true" />
@@ -153,20 +147,6 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
             </span>
           )}
 
-          <span className="hidden max-w-[140px] truncate font-mono text-xs text-neutral-600 xl:inline">
-            {actor}
-          </span>
-
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            onClick={onSignOut}
-            icon={<LogOut className="h-3.5 w-3.5" aria-hidden="true" />}
-          >
-            <span className="hidden sm:inline">Sign out</span>
-          </Button>
-
           <button
             type="button"
             onClick={() => setMobileMenuOpen((o) => !o)}
@@ -193,7 +173,6 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
               )}
               {health ? `${endpointsOnline}/${endpointsTotal} endpoints online` : 'Checking health'}
             </span>
-            <span className="font-mono text-neutral-600">{actor}</span>
           </div>
           <nav aria-label="Mobile SOC Modules" className="grid grid-cols-2 gap-1.5">
             {NAV_ITEMS.map(({ to, label, icon: Icon }) => (

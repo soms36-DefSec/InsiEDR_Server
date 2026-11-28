@@ -1,7 +1,6 @@
 import { z } from 'zod';
 import {
   AlertsResponseSchema,
-  AuthSessionSchema,
   EndpointTimelineResponseSchema,
   EndpointsResponseSchema,
   EventDetailSchema,
@@ -17,7 +16,6 @@ import {
   SystemHealthResponseSchema,
   WatermarkResponseSchema,
   type AlertsResponse,
-  type AuthSession,
   type EndpointSensorHealthResponse,
   type EndpointTimelineResponse,
   type EndpointsResponse,
@@ -35,7 +33,6 @@ import {
   type WatermarkResponse,
 } from '../types/soc';
 import type { EventSearchRequestBody } from '../features/log-explorer/event.types';
-import { useSessionStore } from '../stores/session.store';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -65,11 +62,10 @@ export const TIMEOUT_CONFIG = {
 type RequestOptions<T> = RequestInit & {
   timeoutMs?: number;
   schema?: z.ZodType<T>;
-  skipAuthExpiredHook?: boolean;
 };
 
 async function requestJson<T>(url: string, options: RequestOptions<T> = {}): Promise<T> {
-  const { timeoutMs = TIMEOUT_CONFIG.DEFAULT_MS, schema, skipAuthExpiredHook = false, signal, ...fetchInit } = options;
+  const { timeoutMs = TIMEOUT_CONFIG.DEFAULT_MS, schema, signal, ...fetchInit } = options;
 
   const controller = new AbortController();
   let timedOut = false;
@@ -131,9 +127,6 @@ async function requestJson<T>(url: string, options: RequestOptions<T> = {}): Pro
       const retryRaw = res.headers.get('Retry-After');
       const retryAfter = retryRaw && !Number.isNaN(Number(retryRaw)) ? Number(retryRaw) : null;
 
-      if (res.status === 401 && !skipAuthExpiredHook) {
-        useSessionStore.getState().markSessionExpired();
-      }
       throw new ApiError(message, res.status, code, retryAfter);
     }
 
@@ -165,28 +158,25 @@ async function requestJson<T>(url: string, options: RequestOptions<T> = {}): Pro
   }
 }
 
-export async function fetchAuthSession(signal?: AbortSignal): Promise<AuthSession> {
-  return requestJson('/api/auth/session', {
-    signal,
-    schema: AuthSessionSchema,
-    skipAuthExpiredHook: true,
-  });
+export type ContainmentAction = 'isolate' | 'unisolate' | 'terminate' | 'lock' | 'rollback';
+
+export interface ContainmentTaskResponse {
+  ok: boolean;
+  agent_id: string;
+  task_id: string;
+  command: string;
+  status: string;
 }
 
-export async function loginWithOperatorKey(operatorKey: string): Promise<AuthSession> {
-  return requestJson('/api/auth/session', {
+/** Queue a containment or remediation task. The server records it in command_audit_log with the client IP. */
+export async function queueContainmentAction(
+  agentId: string,
+  action: ContainmentAction,
+  params: Record<string, unknown> = {},
+): Promise<ContainmentTaskResponse> {
+  return requestJson(`/api/v1/agents/${encodeURIComponent(agentId)}/${action}`, {
     method: 'POST',
-    body: JSON.stringify({ operator_key: operatorKey }),
-    schema: AuthSessionSchema,
-    skipAuthExpiredHook: true,
-  });
-}
-
-export async function logoutAuthSession(): Promise<AuthSession> {
-  return requestJson('/api/auth/session', {
-    method: 'DELETE',
-    schema: AuthSessionSchema,
-    skipAuthExpiredHook: true,
+    body: JSON.stringify(params),
   });
 }
 

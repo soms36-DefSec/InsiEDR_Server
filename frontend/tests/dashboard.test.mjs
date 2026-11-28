@@ -9,26 +9,7 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const reports = fileURLToPath(new URL('../../reports/dashboard-audit/', import.meta.url));
 let server, browser, base;
 
-const DEFAULT_SESSION = {
-  authenticated: true,
-  auth_required: true,
-  actor: 'operator:soc-lead',
-  analyst_id: 'analyst-1',
-  tenant_id: '6b92290b-4bb1-5b8d-835b-606fb4e55a40',
-  roles: ['soc_analyst'],
-  permissions: [
-    'events:read',
-    'events:search_payload',
-    'endpoints:read',
-    'alerts:read',
-    'alerts:write',
-    'saved_views:read',
-    'saved_views:write',
-    'exports:create',
-    'exports:read',
-    'health:read',
-  ],
-};
+const TENANT_ID = '6b92290b-4bb1-5b8d-835b-606fb4e55a40';
 
 function makeSystemHealth() {
   return {
@@ -63,7 +44,7 @@ function makeSystemHealth() {
     },
     endpoints: { total: 500, online: 487, offline: 13 },
     watermark: {
-      tenant_id: DEFAULT_SESSION.tenant_id,
+      tenant_id: TENANT_ID,
       watermark: 'replicated-500',
       ingest_seq: 500,
       committed_seq: 500,
@@ -98,9 +79,9 @@ after(async () => {
   await server?.close();
 });
 
-test('operator session gates the SOC console and signs out cleanly', async () => {
+test('one shared dashboard opens directly with no login, token prompt or session call', async () => {
   const page = await browser.newPage();
-  let authenticated = false;
+  const sessionCalls = [];
 
   await page.routeWebSocket('**/ws/soc*', (route) => {
     route.send(
@@ -109,7 +90,7 @@ test('operator session gates the SOC console and signs out cleanly', async () =>
         type: 'heartbeat',
         sequence: 1,
         scope: 'tenant',
-        tenant_id: DEFAULT_SESSION.tenant_id,
+        tenant_id: TENANT_ID,
         server_time: new Date().toISOString(),
       }),
     );
@@ -118,9 +99,8 @@ test('operator session gates the SOC console and signs out cleanly', async () =>
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === '/api/auth/session') {
-      if (route.request().method() === 'POST') authenticated = true;
-      if (route.request().method() === 'DELETE') authenticated = false;
-      await route.fulfill({ json: { ...DEFAULT_SESSION, authenticated } });
+      sessionCalls.push(route.request().method());
+      await route.fulfill({ status: 404, json: { detail: 'Not Found' } });
     } else if (url.pathname === '/api/v1/system/health') {
       await route.fulfill({ json: makeSystemHealth() });
     } else if (url.pathname === '/api/v1/events/search') {
@@ -152,12 +132,11 @@ test('operator session gates the SOC console and signs out cleanly', async () =>
 
   try {
     await page.goto(base);
-    await page.getByRole('heading', { name: 'InsiEDR SOC Console' }).waitFor();
-    await page.getByLabel('Operator API Key').fill('test-soc-operator-key');
-    await page.getByRole('button', { name: 'Sign In' }).click();
     await page.getByRole('heading', { name: 'Log Explorer' }).waitFor();
-    await page.getByRole('button', { name: 'Sign out' }).click();
-    await page.getByRole('heading', { name: 'InsiEDR SOC Console' }).waitFor();
+    assert.equal(await page.getByLabel('Operator API Key').count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Sign out' }).count(), 0);
+    assert.equal(await page.getByText(/analyst or admin/i).count(), 0);
+    assert.deepEqual(sessionCalls, []);
   } finally {
     await page.close();
   }
@@ -184,7 +163,7 @@ test('WS /ws/soc answers heartbeat, coalesces telemetry bursts, reconnects with 
         type: 'heartbeat',
         sequence: 10,
         scope: 'tenant',
-        tenant_id: DEFAULT_SESSION.tenant_id,
+        tenant_id: TENANT_ID,
         server_time: new Date().toISOString(),
         nonce: 'hb-nonce-1',
       }),
@@ -193,9 +172,7 @@ test('WS /ws/soc answers heartbeat, coalesces telemetry bursts, reconnects with 
 
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/auth/session') {
-      await route.fulfill({ json: DEFAULT_SESSION });
-    } else if (url.pathname === '/api/v1/events/search') {
+    if (url.pathname === '/api/v1/events/search') {
       searchCount += 1;
       await route.fulfill({
         json: {
@@ -233,7 +210,7 @@ test('WS /ws/soc answers heartbeat, coalesces telemetry bursts, reconnects with 
       watermarkCalls += 1;
       await route.fulfill({
         json: {
-          tenant_id: DEFAULT_SESSION.tenant_id,
+          tenant_id: TENANT_ID,
           watermark: 'commit-99',
           ingest_seq: 99,
           committed_seq: 99,
@@ -275,7 +252,7 @@ test('WS /ws/soc answers heartbeat, coalesces telemetry bursts, reconnects with 
           type: 'telemetry.available',
           sequence: 10 + i,
           scope: 'tenant',
-          tenant_id: DEFAULT_SESSION.tenant_id,
+          tenant_id: TENANT_ID,
           server_time: new Date().toISOString(),
           watermark: `commit-${10 + i}`,
           committed_events: 1,
@@ -299,7 +276,7 @@ test('WS /ws/soc answers heartbeat, coalesces telemetry bursts, reconnects with 
         reason: 'sequence_gap',
         sequence: 99,
         scope: 'tenant',
-        tenant_id: DEFAULT_SESSION.tenant_id,
+        tenant_id: TENANT_ID,
         server_time: new Date().toISOString(),
       }),
     );
@@ -367,7 +344,7 @@ test('50,000 rows: virtualized EventTable bounded DOM, smooth scroll, keyboard s
   }
 });
 
-test('investigation pause, safe EventDetailsDrawer XSS immunity, pivots, and 401 workspace preservation', async () => {
+test('investigation pause, safe EventDetailsDrawer XSS immunity, pivots, and workspace preservation on API errors', async () => {
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   const errors = [];
   page.on('pageerror', (err) => errors.push(err.message));
@@ -385,7 +362,7 @@ test('investigation pause, safe EventDetailsDrawer XSS immunity, pivots, and 401
         type: 'heartbeat',
         sequence: 1,
         scope: 'tenant',
-        tenant_id: DEFAULT_SESSION.tenant_id,
+        tenant_id: TENANT_ID,
         server_time: new Date().toISOString(),
       }),
     );
@@ -393,9 +370,7 @@ test('investigation pause, safe EventDetailsDrawer XSS immunity, pivots, and 401
 
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/auth/session') {
-      await route.fulfill({ json: DEFAULT_SESSION });
-    } else if (url.pathname === '/api/v1/events/search') {
+    if (url.pathname === '/api/v1/events/search') {
       if (sessionExpired) {
         await route.fulfill({ status: 401, json: { detail: 'Session expired' } });
         return;
@@ -541,7 +516,7 @@ test('investigation pause, safe EventDetailsDrawer XSS immunity, pivots, and 401
         type: 'telemetry.available',
         sequence: 2,
         scope: 'tenant',
-        tenant_id: DEFAULT_SESSION.tenant_id,
+        tenant_id: TENANT_ID,
         server_time: new Date().toISOString(),
         watermark: 'commit-105',
         committed_events: 5,
@@ -575,15 +550,15 @@ test('investigation pause, safe EventDetailsDrawer XSS immunity, pivots, and 401
     await page.getByRole('link', { name: 'Storage Health', exact: true }).click();
     await page.getByText('HDD-Aware Query Scheduler Budgets').waitFor();
 
-    // Return to Log Explorer and test non-destructive 401 session expiry preservation
+    // Return to Log Explorer: a failing API call never opens a login prompt (F6)
     activeHost = 'USB-HOST-1';
     await page.getByRole('link', { name: 'Log Explorer', exact: true }).click();
     await page.getByText('USB-HOST-1', { exact: true }).first().waitFor();
     sessionExpired = true;
     await page.getByRole('button', { name: 'Refresh', exact: true }).click();
-    await page.getByRole('heading', { name: 'Session Expired — Re-authenticate' }).waitFor();
-    // Loaded rows remain preserved underneath modal!
+    // Loaded rows stay visible and no re-authentication dialog appears.
     await page.getByText('USB-HOST-1', { exact: true }).first().waitFor();
+    assert.equal(await page.getByRole('heading', { name: /Re-authenticate/ }).count(), 0);
 
     assert.deepEqual(errors, []);
   } finally {
@@ -608,7 +583,7 @@ test('monochrome workspace, long values, empty state, keyboard navigation, SOC M
         type: 'heartbeat',
         sequence: 1,
         scope: 'tenant',
-        tenant_id: DEFAULT_SESSION.tenant_id,
+        tenant_id: TENANT_ID,
         server_time: new Date().toISOString(),
       }),
     );
@@ -616,9 +591,7 @@ test('monochrome workspace, long values, empty state, keyboard navigation, SOC M
 
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/auth/session') {
-      await route.fulfill({ json: DEFAULT_SESSION });
-    } else if (url.pathname === '/api/v1/system/health') {
+    if (url.pathname === '/api/v1/system/health') {
       await route.fulfill({ json: makeSystemHealth() });
     } else if (url.pathname === '/api/v1/events/search') {
       await route.fulfill({

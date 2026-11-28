@@ -6,6 +6,7 @@ import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
+import { ContainmentActions } from './ContainmentActions';
 import {
   fetchEndpointSensorHealth,
   fetchEndpoints,
@@ -52,6 +53,7 @@ export const EndpointsPage: React.FC = () => {
   }, [endpointsQuery.data, filterText]);
 
   const summary = endpointsQuery.data?.summary;
+  const selectedEndpoint = (endpointsQuery.data?.items || []).find((ep) => ep.endpoint_id === selectedId);
 
   return (
     <div className="space-y-4">
@@ -213,6 +215,10 @@ export const EndpointsPage: React.FC = () => {
               </div>
             )}
           </Card>
+
+          {selectedId ? (
+            <ContainmentActions endpointId={selectedId} hostname={selectedEndpoint?.hostname || selectedId} />
+          ) : null}
 
           {selectedId ? (
             <Card

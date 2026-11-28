@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { ApiError, TIMEOUT_CONFIG } from '../../services/api.client';
-import { useSessionStore } from '../../stores/session.store';
 import type { RiskEventRecord } from './socMatrix.utils';
 
 const RiskEventRecordSchema = z
@@ -78,9 +77,6 @@ async function fetchJsonChecked<T>(url: string, schema: z.ZodType<T>, signal?: A
       signal: controller.signal,
     });
     if (!res.ok) {
-      if (res.status === 401) {
-        useSessionStore.getState().markSessionExpired();
-      }
       throw new ApiError(`Request failed (${res.status})`, res.status);
     }
     const raw: unknown = await res.json();
@@ -129,9 +125,6 @@ export async function fetchEndpointTrajectory(
       signal: controller.signal,
     });
     if (!res.ok) {
-      if (res.status === 401) {
-        useSessionStore.getState().markSessionExpired();
-      }
       throw new ApiError(`Trajectory request failed (${res.status})`, res.status);
     }
     return (await res.json()) as EndpointTrajectoryResponse;
