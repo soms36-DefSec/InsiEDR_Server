@@ -190,6 +190,36 @@ Each item is sized for one chat session.
 - **Accept when:** the dashboard loads with no prompt from an allowed IP, returns 403 from a lab PC IP, and agents
   keep ingesting. Every action appears in the audit log with its source IP.
 
+> **Status: done in 9cdc46f (backend), 5686813 (dashboard) and fcc396c (nginx)** (branch `feat/one-dashboard-f6`, not
+> merged). `server/api/deps.py` has one `DashboardPrincipal` (actor `dashboard`, default tenant, stable analyst id,
+> client IP) and one `dashboard_principal` dependency that never denies; `require_operator`, `rbac.py`, `auth.py`,
+> `operator_sessions.py` and the operator key/role/tenant settings are gone, and `/api/auth/session` returns 404.
+> `INSIEDR_AUTH_ENFORCED` now only controls agent authentication, which is unchanged (agent tokens, enrollment token,
+> `X-Agent-Token`). Every containment, remediation and case-evidence action is written to `command_audit_log` with
+> `actor_id = actor_role = "dashboard"` and the real client IP (F7 helper). The dashboard opens without a prompt;
+> isolate, release isolation, lock, terminate and roll back are on a new **Containment Actions** card on the
+> Endpoints page, each behind a confirmation dialog that names the hostname (the dashboard had no such buttons
+> before). nginx restricts dashboard paths with `DASHBOARD_ALLOW_CIDRS`. Added beyond the plan: a same-origin check
+> (`server/security/same_origin.py`) rejects browser cross-site POST/PUT/PATCH/DELETE with 403, because without a token
+> any web page opened on an allowed admin PC could otherwise fire `/api/agents/{id}/isolate`; agents and scripts send
+> no `Origin` and are unaffected. F5's "operator token with `operator:containment`" rotation path no longer exists.
+> `nginx -t` was not run (no Docker on the build PC); the allow-list rendering was tested with `sh`.
+>
+> **Deploy notes:**
+> 1. In `.env` on the VM, set the admin PCs, for example `DASHBOARD_ALLOW_CIDRS=172.16.22.0/24` (comma or space
+>    separated; single IPs are fine). The owner chooses the list. If it is unset, nginx allows everyone and logs a
+>    loud warning on start (`docker compose logs nginx`), so a deploy never locks the owner out; invalid entries are
+>    skipped with an error. `127.0.0.1` is always allowed.
+> 2. `docker compose up -d --build backend nginx`. Check from an admin PC that the dashboard opens with no prompt,
+>    from a lab PC that `http://172.16.22.198/` returns 403, and that agents keep ingesting (`/api/v1/ingest/*`,
+>    `/api/logs` and `/api/agent/*` are not restricted).
+> 3. Old `INSIEDR_OPERATOR_API_KEY`, `INSIEDR_OPERATOR_ROLES` and `INSIEDR_OPERATOR_TENANTS` values in `.env` become
+>    unused and can be deleted. One exception: if `INSIEDR_SECRET_KEY` is not set, `INSIEDR_OPERATOR_API_KEY` is still
+>    the fallback secret for snapshot and cursor tokens (`snapshot_service.py`, `telemetry_cursor.py`); set
+>    `INSIEDR_SECRET_KEY` before deleting it, or open log-explorer cursors are invalidated once.
+> 4. Rollback: revert the three commits and restore the `INSIEDR_OPERATOR_*` values (the owner has ruled out bringing
+>    roles back, so this is for emergencies only).
+
 ### F7 (P1): Forwarded headers are trusted from untrusted peers
 - **Where:** `server/api/deps.py:71` `extract_client_ip` trusts the first `X-Forwarded-For` entry unconditionally (it
   feeds the audit log). `ingestion.py:167` and `ingest.py:293` trust `X-Forwarded-Proto` from **any** RFC1918
@@ -198,6 +228,15 @@ Each item is sized for one chat session.
 - **Plan:** Add `INSIEDR_TRUSTED_PROXIES` (a CIDR list that defaults to the compose network) and one shared
   `resolve_client(request)` helper used everywhere. In nginx, set `X-Forwarded-For $remote_addr`. Remove the
   duplicated `_is_https_request` and inline checks.
+
+> **Status: done in 9cdc46f and fcc396c (with F6).** `INSIEDR_TRUSTED_PROXIES` (CIDR list) defaults to the Docker
+> networks `172.17.0.0/16,172.18.0.0/16,172.19.0.0/16,172.20.0.0/14`, deliberately **not** all of 172.16.0.0/12 because
+> the lab agents live on 172.16.x. `deps.extract_client_ip` is the one helper for every recorded client IP: it honours
+> `X-Real-IP`, then the right-most `X-Forwarded-For` entry, only when the socket peer is a trusted proxy, and otherwise
+> uses the peer. `deps.is_https_request` replaces the duplicated RFC1918 `X-Forwarded-Proto` checks in `ingestion.py`
+> and `ingest.py` (loopback and trusted proxies only). nginx sends `X-Forwarded-For $remote_addr`. Deploy check: run
+> `docker network inspect <project>_edge` and confirm its subnet is inside the default list; if Docker picked another
+> range, set `INSIEDR_TRUSTED_PROXIES` to it, otherwise the audit log records nginx's address instead of the client.
 
 ### F8 (P1): Edge and TLS configuration gaps
 - **Where:** `nginx/nginx.conf`. Port 80 serves the full dashboard and the ingest API in plaintext. There is
@@ -828,8 +867,8 @@ prepares inputs, runs the model in isolation, validates outputs, stores them and
 - **L6**: benchmarks, run alongside each step
 
 **Phase B: one dashboard and a safe edge**
-5. **F6**: remove roles and login, one dashboard for everyone, nginx IP allow-list, action confirmations
-6. **F5 + F7 + F9**: fix the identity takeover, proxy trust and batch freshness
+5. ~~**F6**~~: remove roles and login, one dashboard for everyone, nginx IP allow-list, action confirmations (done: 9cdc46f, 5686813, fcc396c)
+6. **F5 + F9** (~~F7~~ done with F6): fix the identity takeover and batch freshness
 7. **E6 + F8**: internal CA, HTTPS for agents, port 80 redirect and security headers
 
 **Phase C: reliability and operations**
