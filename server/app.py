@@ -62,6 +62,7 @@ from server.api.v1 import (
     endpoints_router as endpoints_v1_router,
     events_router as events_v1_router,
     exports_router as exports_v1_router,
+    models_router as models_v1_router,
     saved_views_router as saved_views_v1_router,
     system_router as system_v1_router,
     websocket_router as soc_ws_router,
@@ -139,6 +140,14 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
             ensure_migrations = getattr(storage, "ensure_migrations", None)
             if apply_migrations and callable(ensure_migrations):
                 ensure_migrations()  # Never serve against an incomplete durable schema.
+
+        # Model registry (Phase M2): discover INSIEDR_MODEL_DIR. A missing or invalid model is
+        # recorded and logged; it must never block startup.
+        try:
+            from server.models.registry import refresh_active_model
+            await anyio.to_thread.run_sync(refresh_active_model, storage)
+        except Exception as exc:
+            logging.getLogger("insiedr.app").warning("Model registry discovery failed: %s", exc)
 
 
         # Task queue worker
@@ -329,6 +338,7 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
     app.include_router(saved_views_v1_router)
     app.include_router(exports_v1_router)
     app.include_router(system_v1_router)
+    app.include_router(models_v1_router)
     app.include_router(soc_ws_router)
     app.include_router(export_bp)
     app.include_router(docs_bp)

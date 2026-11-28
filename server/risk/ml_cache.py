@@ -10,6 +10,10 @@ from typing import Any, Mapping
 from server.config import config
 from server.risk.daily_adapter import SCHEMA_PATH, FALLBACK_CLASSES
 
+# TODO(M5): read classes, anomaly_thresholds, confidence and detector_name from the active
+# model manifest (server.models.registry.get_active_manifest(); Model V3 values live in
+# model/model.json). Kept hard-coded for now: this detector reads V3-only cache fields
+# (pair_threat, drift_error), so switching it to a generic manifest belongs with M5.
 try:
     CLASSES = frozenset(json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))["classes"])
 except Exception:

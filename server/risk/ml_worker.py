@@ -39,6 +39,9 @@ def _csv_rows(path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(handle))
 
 
+# TODO(M4): generalise into ModelRunner driven by server.models.registry.get_active_manifest()
+# (entrypoint, outputs map, max_runtime_seconds, metadata_columns) and validate results with
+# server.models.outputs.validate_outputs(). Model V3's manifest is model/model.json.
 class ModelV3Worker:
     def __init__(self, repository: Any, redis_client: Any = None,
                  python_bin: Path | None = None) -> None:
