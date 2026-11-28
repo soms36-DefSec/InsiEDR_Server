@@ -386,6 +386,100 @@ These come after the core pipeline fixes. Each is sized for one chat and checked
 - Reuse `deploy/kubernetes/`. Before adding replicas, test that the outbox reconciler and the ingest journal behave correctly
   when two backend pods run at once.
 
+## Phase L: fast live telemetry (dashboard ↔ middleware ↔ PostgreSQL / ClickHouse)
+
+Owner priority (2026-11-28): logs must appear in the dashboard quickly and continuously, with the databases managed
+efficiently on the 16 GB HDD host. The model is out of scope here.
+
+### How the live log view works today
+1. A batch is committed to PostgreSQL. The server bumps the tenant watermark and, after coalescing, sends
+   `telemetry.available` on `/ws/soc`.
+2. `useLiveEvents.ts` waits out a 1.5 s throttle, then **re-runs the full first-page search**
+   (`POST /api/v1/events/search`).
+3. With the default read backend `postgres`, `EventQueryService._search_postgres` runs:
+   `collector_results LEFT JOIN raw_payloads`, filtered **and sorted** by
+   `COALESCE(cr.collector_collected_at, rp.received_at)`, selecting the full `payload_json` of every row and then
+   parsing each row in Python (`extract_soc_fields`, `extract_summary_preview`).
+
+### Why it gets slow
+- **The sort and time filter use an expression across a join**, so PostgreSQL can't use the
+  `(collector_collected_at DESC, id DESC)` index or prune the weekly partitions. Every live refresh joins and sorts the
+  whole time window.
+- **Event-type filters use `LOWER(collector) LIKE '%term%'`**, and the process filter is a `LIKE` over the JSON
+  cast to text. No index helps either.
+- **Every request does extra round-trips:** two `information_schema` lookups (`_table_has_column`) and a watermark
+  query to the database.
+- **The 3 s response cache never hits in live mode**, because its key includes `snapshot_seq`, which changes with
+  every commit. Each open dashboard re-runs the full query on every refresh.
+- **The whole JSON payload is shipped and parsed** for every row, just to render a 1-line table row.
+- **ClickHouse goes unused by the live view.** `telemetry_events` is sorted by
+  `(agent_id, collector_name, timestamp, event_id)`, which is wrong for "latest events across the fleet", and the
+  histogram and facets also hit PostgreSQL.
+- **The GIN `jsonb_path_ops` index on `payload_json`** (`003`/`004`) costs a lot of write I/O on an HDD for a search
+  path the UI barely uses.
+
+### L1: Fast PostgreSQL live path (biggest win)
+- Migration `023_collector_results_projection_pg.sql`: add projected columns to `collector_results`. They are
+  computed **once at insert time** in the storage write path, using the same `extract_soc_fields` logic:
+  `event_time timestamptz NOT NULL` (the coalesced time), `username`, `severity smallint`, `event_action`,
+  `process_name`, `summary_preview varchar(240)`.
+  - Backfill in bounded batches (5,000 rows, paused between batches) so the HDD isn't saturated.
+  - Add indexes `(tenant_id, event_time DESC, id DESC)` and `(tenant_id, ingest_seq)`, created per partition
+    with `CONCURRENTLY` where possible.
+- Rewrite `_search_postgres`:
+  - Query **only `collector_results`** (no join) and **select only the projected columns**, never `payload_json`.
+  - Event types become an exact `collector IN (...)` list.
+  - Cache column presence once at startup instead of querying `information_schema` per request.
+- Add **`GET /api/v1/events/tail?after_seq=N&limit=200`** using `WHERE tenant_id = ? AND ingest_seq > ? ORDER BY ingest_seq LIMIT ?`.
+  It returns only new rows, plus the new watermark, read from the in-memory tracker rather than the database.
+- **Accept when:** with 5 million seeded rows, a first page takes under 150 ms at p95 and a tail call under 50 ms
+  at p95, and a new batch appears in the dashboard within 2 s.
+
+### L2: Hot/cold query routing between PostgreSQL and ClickHouse
+- The live tail and the last ~30 minutes come from **PostgreSQL** (authoritative and immediate). Longer historical
+  ranges, histograms, facets and full-payload text search go to **ClickHouse** `telemetry_events`, once
+  `replicated_seq` covers the range. Otherwise fall back to PostgreSQL with strict limits.
+- Change `telemetry_events` to sort by `(tenant_id, event_time, event_id)`, or add a projection with that order.
+  Give it the same projected columns, and use the existing hourly materialized view (`002_events_hourly_mv.sql`)
+  for the histogram. Coordinate the schema change with E3.
+- Verify that batch and legacy payloads both reach `telemetry_events` through the outbox.
+- Show the replication lag in the response `meta`, and show "analytics delayed N s" in the dashboard when it
+  exceeds 30 s.
+
+### L3: Server-side caching and fan-out
+- Single-flight plus a 1 s shared cache for the **live first page and tail per tenant and filter**, so 10 open
+  dashboards cause one query instead of ten.
+- Read watermarks from the in-memory `watermark_tracker`, refreshed from PostgreSQL in the background, not once per request.
+- Rate-limit histogram and facet refreshes to once every 15 s in live mode.
+
+### L4: Database management on the HDD
+- PostgreSQL:
+  - Retention drops whole weekly partitions instead of running `DELETE`.
+  - Add BRIN indexes on `event_time` for partitions older than 7 days.
+  - Tune autovacuum per partition.
+  - **Drop the GIN `payload_json` index** once payload search runs on ClickHouse (L2).
+  - Keep `payload_json` in PostgreSQL for the hot window only (E4).
+- ClickHouse: carried out together with E3 and E4 (duplicate removal, codecs, monthly partitions with
+  `ttl_only_drop_parts`).
+- Together with F12 (risk events written to PostgreSQL first, through the outbox) and F13 (reconciler quarantine).
+
+### L5: Dashboard live tail
+- Live mode calls `/events/tail?after_seq=<last>` on each `telemetry.available` and **prepends** the new rows,
+  instead of refetching the page.
+  - Keep the existing "N new events" pill when the user has scrolled away or opened a row.
+  - Cap the in-memory list at about 2,000 rows.
+  - Use a virtualized table if `EventTable` isn't virtualized already.
+- The details drawer keeps loading the full payload lazily from `/api/v1/events/{id}`.
+- Show the query time and data lag in the toolbar.
+
+### L6: Benchmarks and monitoring
+- Add `scripts/bench/seed_telemetry.py` (seeds about 5 million rows into PostgreSQL and ClickHouse in batches) and
+  `scripts/bench/query_bench.py`, which reports p50/p95 for the first page, tail, histogram and facets. Record
+  the before and after numbers in this document.
+- Export query latency and live lag as Prometheus metrics (used by E2).
+
+**Order:** L1 + L5 (one session) → L3 → L2 (with E3) → L4 (with E4, F12, F13) → L6 alongside each step.
+
 ## Phase M: model integration layer (server side only)
 
 Goal: dropping a new model folder into the deployment (or pointing `INSIEDR_MODEL_DIR` at one) should connect it
@@ -466,6 +560,13 @@ prepares inputs, runs the model in isolation, validates outputs, stores them and
 2. **F2 + F14**: fix the critical-collector and username contract (coordinate with the agent repo)
 3. ~~F4~~: deferred by owner
 4. **F12 + F13**: make risk persistence authoritative and harden the reconciler
+
+**Phase L: fast live telemetry (owner priority, 2026-11-28; runs next)**
+- **L1 + L5**: projected columns, join-free search, `/events/tail`, dashboard prepend-tail
+- **L3**: shared cache and single-flight
+- **L2 + E3**: hot/cold routing and the ClickHouse schema
+- **L4 + E4 + F12 + F13**: database management and retention
+- **L6**: benchmarks, run alongside each step
 
 **Phase B: one dashboard and a safe edge**
 5. **F6**: remove roles and login, one dashboard for everyone, nginx IP allow-list, action confirmations
