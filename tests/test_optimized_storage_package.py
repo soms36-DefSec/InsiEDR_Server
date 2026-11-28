@@ -81,7 +81,7 @@ def test_clickhouse_migrations_are_idempotent_and_safe():
     inserted_names: list[str] = []
 
     class FakeCH:
-        def command(self, sql):
+        def command(self, sql, settings=None):
             executed.append(sql)
 
         def query(self, sql, parameters=None, settings=None):
@@ -106,7 +106,7 @@ def test_clickhouse_migrations_are_idempotent_and_safe():
     from server.storage.clickhouse_migrations import ENDPOINT_EVENTS_MIGRATIONS
 
     skipped = apply_clickhouse_migrations(client, database="insiedr_analytics", skip=ENDPOINT_EVENTS_MIGRATIONS)
-    assert skipped == ["003_telemetry_events_time_order.sql"]
+    assert skipped == ["003_telemetry_events_time_order.sql", "004_retention_policy_ttl.sql"]
     assert not any("endpoint_events" in s for s in executed)
     first = apply_clickhouse_migrations(client, database="insiedr_analytics")
     assert first == ["001_endpoint_events.sql", "002_events_hourly_mv.sql"]

@@ -1,6 +1,8 @@
 """/api/v1/system/health storage integrity, pipeline lag, and scheduler diagnostics."""
 from __future__ import annotations
 
+import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -14,6 +16,7 @@ from server.config import config
 from server.monitoring.ingestion_metrics import ingestion_metrics
 from server.services.query_scheduler import query_scheduler
 from server.storage.operations import operations_snapshot
+from server.storage.retention_policy import current_policy
 from server.storage.watermark import read_tenant_watermark
 
 router = APIRouter(prefix="/api/v1/system", tags=["SOC System Health v1"])
@@ -41,6 +44,55 @@ def _ram_usage_percent() -> float | None:
         return round(float(psutil.virtual_memory().percent), 1)
     except Exception:
         return None
+
+
+def _normalize_ttl(text: str | None) -> str | None:
+    if not text:
+        return None
+    flat = re.sub(r"\s+", "", text).lower()
+    return flat.replace("delete", "")
+
+
+def _clickhouse_ttls(storage, expected: dict[str, str]) -> dict[str, Any] | None:
+    """Actual vs policy TTL per ClickHouse table (advisory; None when ClickHouse is not connected)."""
+    ch = getattr(storage, "ch", None) if storage is not None else None
+    if ch is None or not getattr(ch, "is_connected", lambda: False)() or not hasattr(ch, "_query"):
+        return None
+    try:
+        res = ch._query("SELECT name, create_table_query FROM system.tables WHERE database = currentDatabase()")
+        rows = {str(r[0]): str(r[1]) for r in (getattr(res, "result_rows", None) or [])}
+    except Exception as exc:
+        return {"error": type(exc).__name__}
+    out: dict[str, Any] = {}
+    for table, ttl in expected.items():
+        if table not in rows:
+            out[table] = {"expected": ttl, "actual": None, "matches": None}
+            continue
+        match = re.search(r"\bTTL\s+(.+?)(?:\s+SETTINGS\b|\s*$)", rows[table], re.I | re.S)
+        actual = match.group(1).strip() if match else None
+        out[table] = {"expected": ttl, "actual": actual,
+                      "matches": _normalize_ttl(actual) == _normalize_ttl(ttl)}
+    return out
+
+
+def retention_status(storage, snap: dict[str, Any]) -> dict[str, Any]:
+    """Current retention settings for the storage health page (audit E4)."""
+    policy = current_policy()
+    body = policy.describe()
+    last = snap.get("retention") or {}
+    details = last.get("details") if isinstance(last.get("details"), dict) else {}
+    body["maintenance"] = {
+        "enabled": os.environ.get("INSIEDR_MAINTENANCE_ENABLED", "false").lower() in ("true", "1", "yes"),
+        "interval_seconds": int(os.environ.get("INSIEDR_MAINTENANCE_INTERVAL_SECONDS", "3600") or 3600),
+        "last_status": last.get("status"),
+        "last_finished_at": last.get("finished_at"),
+        "last_dropped_partitions": len(details.get("dropped") or []),
+        "last_errors": list(details.get("errors") or [])[:10],
+    }
+    ttls = _clickhouse_ttls(storage, policy.clickhouse_ttls())
+    if ttls is not None:
+        body["clickhouse_ttl"] = ttls
+    return body
 
 
 @router.get("/health")
@@ -114,11 +166,18 @@ async def system_health(
 
         watermark = read_tenant_watermark(storage, operator.tenant_id)
         outbox = snap.get("outbox") or {}
-        pending_outbox = sum(v.get("count", 0) for v in outbox.values() if isinstance(v, dict))
+        # Quarantined rows (F13) are parked, not queued: report them separately.
+        queued = {k: v for k, v in outbox.items() if isinstance(v, dict) and k != "quarantined"}
+        pending_outbox = sum(v.get("count", 0) for v in queued.values())
+        quarantined_outbox = int((outbox.get("quarantined") or {}).get("count", 0) or 0)
         oldest_queued = max(
-            [float(v.get("oldest_age_seconds", 0.0)) for v in outbox.values() if isinstance(v, dict)]
+            [float(v.get("oldest_age_seconds", 0.0)) for v in queued.values()]
             + [float(gauges.get("ingest_queue_oldest_seconds", 0.0))]
         )
+        try:
+            retention = retention_status(storage, snap)
+        except Exception as exc:
+            retention = {"error": type(exc).__name__}
 
         alerts = list(snap.get("alerts") or [])
         if ch_status == "unavailable" and getattr(storage, "telemetry_read_backend", "postgres") == "clickhouse":
@@ -156,6 +215,7 @@ async def system_health(
                 "throttled_total": int(counters.get("agent_throttled_total", 0)),
                 "oldest_queued_seconds": round(oldest_queued, 2),
                 "pending_outbox": pending_outbox,
+                "quarantined_outbox": quarantined_outbox,
                 "dlq": snap.get("dlq") or {"files": 0, "bytes": 0},
             },
             "resources": {
@@ -167,6 +227,7 @@ async def system_health(
             "endpoints": ep_counts,
             "watermark": watermark,
             "query_scheduler": query_scheduler.metrics(),
+            "retention": retention,
             "alerts": sorted(set(alerts)),
         }
 

@@ -1,18 +1,12 @@
 """Explicit DDL for the installed hot-local, cold-S3 storage policy."""
 import re
 
+from server.storage.retention_policy import RetentionPolicy
+
 POLICY = "telemetry_sds"
 HOT_DAYS = 7
-TABLE_RULES = {
-    "collector_events_v2": ("collector_collected_at", 90),
-    "raw_payloads": ("received_at", 30),
-    "collector_results": ("collector_collected_at", 90),
-    "normalized_features": ("feature_timestamp", 90),
-    "telemetry_events": ("timestamp", 90),
-    "process_events": ("timestamp", 90),
-    "network_events": ("timestamp", 90),
-    "server_telemetry_v3": ("received_at", None),
-}
+# Delete periods come from the unified retention policy (audit E4); the cold move stays at HOT_DAYS.
+TABLE_RULES = RetentionPolicy.from_env().tiering_rules()
 
 
 def ttl_clause(definition):

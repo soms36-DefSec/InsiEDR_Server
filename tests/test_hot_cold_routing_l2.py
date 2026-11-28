@@ -582,7 +582,7 @@ def test_ensure_schema_runs_telemetry_migration_without_endpoint_events(monkeypa
     assert not any("CREATE TABLE IF NOT EXISTS endpoint_events" in c for c in commands)
     recorded = [c.kwargs["data"][0][0] for c in client.insert.call_args_list
                 if c.kwargs.get("table") == "ch_schema_migrations"]
-    assert recorded == ["003_telemetry_events_time_order.sql"]
+    assert recorded == ["003_telemetry_events_time_order.sql", "004_retention_policy_ttl.sql"]
     assert not set(recorded) & ENDPOINT_EVENTS_MIGRATIONS
 
 
@@ -590,7 +590,7 @@ def test_migration_runner_is_idempotent_for_003():
     applied: list[str] = []
 
     class FakeClient:
-        def command(self, sql):
+        def command(self, sql, settings=None):
             pass
 
         def query(self, sql, parameters=None, settings=None):
@@ -600,5 +600,6 @@ def test_migration_runner_is_idempotent_for_003():
             applied.append(data[0][0])
 
     client = FakeClient()
-    assert apply_clickhouse_migrations(client, skip=ENDPOINT_EVENTS_MIGRATIONS) == [MIGRATION_003.name]
+    assert apply_clickhouse_migrations(client, skip=ENDPOINT_EVENTS_MIGRATIONS) == [
+        MIGRATION_003.name, "004_retention_policy_ttl.sql"]
     assert apply_clickhouse_migrations(client, skip=ENDPOINT_EVENTS_MIGRATIONS) == []

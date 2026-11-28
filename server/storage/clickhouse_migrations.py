@@ -13,6 +13,25 @@ DEFAULT_CH_MIGRATIONS_DIR = Path(__file__).resolve().parent / "clickhouse_migrat
 #: Migrations for the opt-in endpoint_events schema; applied only when INSIEDR_CH_ENDPOINT_EVENTS_ENABLED is set.
 ENDPOINT_EVENTS_MIGRATIONS = frozenset({"001_endpoint_events.sql", "002_events_hourly_mv.sql"})
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+#: ``-- insiedr:settings name=value[, name=value]`` in a migration file: query settings for every statement in it
+#: (for example ``materialize_ttl_after_modify=0`` so MODIFY TTL never rewrites existing parts on the HDD).
+_SETTINGS_RE = re.compile(r"^\s*--\s*insiedr:settings\s+(.+?)\s*$", re.MULTILINE)
+_SETTING_ITEM_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{0,63})\s*=\s*([A-Za-z0-9_.'-]{1,64})$")
+
+
+def migration_settings(sql_text: str) -> dict[str, str]:
+    """Collect ``-- insiedr:settings`` directives (validated names and simple values only)."""
+    settings: dict[str, str] = {}
+    for line in _SETTINGS_RE.findall(sql_text):
+        for item in line.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            match = _SETTING_ITEM_RE.fullmatch(item)
+            if not match:
+                raise ValueError(f"Invalid ClickHouse migration setting: {item!r}")
+            settings[match.group(1)] = match.group(2).strip("'")
+    return settings
 
 
 def validate_identifier(name: str) -> str:
@@ -76,13 +95,17 @@ def apply_clickhouse_migrations(
         if path.name in applied:
             continue
         raw_sql = path.read_text(encoding="utf-8")
+        settings = migration_settings(raw_sql)
         cleaned_sql = _strip_line_comments(raw_sql)
         statements = [stmt.strip() for stmt in split_sql_statements(cleaned_sql) if stmt.strip()]
         for stmt in statements:
             upper = stmt.upper()
             if upper.startswith(("USE ", "CREATE DATABASE ")):
                 continue
-            client.command(stmt)
+            if settings:
+                client.command(stmt, settings=settings)
+            else:
+                client.command(stmt)
 
         checksum = hashlib.sha256(raw_sql.encode("utf-8")).hexdigest()
         now_utc = datetime.now(timezone.utc)
