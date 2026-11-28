@@ -163,7 +163,7 @@ Each item is sized for one chat session.
   `command_audit_log`. Optionally use one-time enrollment tokens.
 - **Accept when:** tests cover re-registration with the enrollment token → 409, revoked agent → 403, and self-rotation → 200.
 
-> **Status: done in the `fix/ingest-safety-f5-f9` commit (with F9, F19, F20).** `register_agent` + `FleetRepository.register_agent_credential`:
+> **Status: done in d0abcf6 (with F9, F19, F20).** `register_agent` + `FleetRepository.register_agent_credential`:
 > a new `endpoint_id` enrolls with the enrollment token (200); an enrolled one gets **409** unless the request carries
 > that agent's own **current** token (`Authorization: Bearer`), which rotates it (200, old token valid for 24 h);
 > a revoked credential gets **403** and registration never clears `revoked`. Writes are conditional
@@ -274,7 +274,7 @@ Each item is sized for one chat session.
   counts in the ACK. Add `INSIEDR_REQUIRE_PAYLOAD_ENCRYPTION` (default true in production) so that unencrypted batches are
   rejected unless TLS client auth is in place.
 
-> **Status: done in the `fix/ingest-safety-f5-f9` commit.** `ingestion._screen_batch` runs on the HTTP route and the
+> **Status: done in d0abcf6.** `ingestion._screen_batch` runs on the HTTP route and the
 > WebSocket pipeline after the identity check (Kafka records come only from these, so they are screened before
 > they are buffered; they are not re-screened at consume time so consumer lag cannot age events out).
 > Events outside `[now - INSIEDR_REPLAY_WINDOW_HOURS, now + 5 min]` (same bounds as `_validate_age`,
@@ -395,7 +395,7 @@ Each item is sized for one chat session.
 - **Where:** `server/api/ingestion.py:794`. The HTTP route passes `tenant_id` to `upsert_agent_heartbeat`, but the WebSocket route does not.
 - **Plan:** Factor the piggyback handling into one function that both routes call.
 
-> **Status: done in the `fix/ingest-safety-f5-f9` commit.** `ingestion._apply_piggyback_and_build_control` handles the
+> **Status: done in d0abcf6.** `ingestion._apply_piggyback_and_build_control` handles the
 > piggybacked heartbeat, task results and pending tasks for both routes and passes `tenant_id` when the storage
 > accepts it. The heartbeat IP fallback now uses `deps.extract_client_ip` (real IP behind nginx).
 
@@ -404,7 +404,7 @@ Each item is sized for one chat session.
   in parallel with migration `018_agent_credentials_and_batches_pg.sql`.
 - **Plan:** Rely on migrations only, and fail readiness if the table is missing.
 
-> **Status: done in the `fix/ingest-safety-f5-f9` commit.** The runtime `CREATE TABLE` / `ALTER TABLE` is gone.
+> **Status: done in d0abcf6.** The runtime `CREATE TABLE` / `ALTER TABLE` is gone.
 > Migration 018 lacked the rotation columns that code added at runtime, so new migration
 > `025_agent_credential_rotation_pg.sql` adds `previous_token_hash` / `previous_token_expires_at` with
 > `ADD COLUMN IF NOT EXISTS` (a no-op on databases where an agent already registered). `/api/health/ready` returns
