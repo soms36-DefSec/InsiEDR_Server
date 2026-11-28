@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Outlet } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Lock } from 'lucide-react';
 import { TopNavbar } from './TopNavbar';
 import { Button } from '../components/ui/Button';
@@ -13,6 +13,7 @@ import {
   logoutAuthSession,
 } from '../services/api.client';
 import { socWebSocket } from '../services/websocket.client';
+import { invalidateForRiskMessage } from '../services/socInvalidation';
 import { useSessionStore } from '../stores/session.store';
 
 export const SOCLayout: React.FC = () => {
@@ -33,6 +34,12 @@ export const SOCLayout: React.FC = () => {
       socWebSocket.release();
     };
   }, [authenticated, authExpired]);
+
+  // Live risk updates refresh endpoint and alert views on every page.
+  const queryClient = useQueryClient();
+  useEffect(() => socWebSocket.subscribe((msg) => {
+    invalidateForRiskMessage(queryClient, msg);
+  }), [queryClient]);
 
   const healthQuery = useQuery({
     queryKey: ['system-health'],

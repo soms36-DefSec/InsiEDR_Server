@@ -492,25 +492,12 @@ def persist_legacy(storage, envelope, payload, tenant_id) -> bool:
     except Exception:
         pass
 
-    # Evaluate heuristics and risk scoring asynchronously (only if detection pipeline is enabled)
-    if config.enable_detection_pipeline:
-        try:
-            from server.risk.pipeline import process_telemetry_risk
-            from server.services.notification_service import notification_service
+    # Risk scoring is queued off the ACK path (F1); the helper skips it when the
+    # detection pipeline is disabled and falls back to inline without a queue.
+    try:
+        from server.risk.dispatch import schedule_risk_evaluation
 
-            if not getattr(type(storage), 'risk_in_replay', False):
-                risk_result = process_telemetry_risk(storage, payload)
-                if isinstance(risk_result, dict) and (risk_result.get("risk_score", 0) >= 40 or risk_result.get("alert_created")):
-                    notification_service.publish_notification(
-                        "alert.created",
-                        tenant_id=tenant_id,
-                        payload={
-                            "endpoint_id": payload.get("agent_id"),
-                            "hostname": payload.get("hostname"),
-                            "risk_score": risk_result.get("risk_score"),
-                            "risk_level": risk_result.get("risk_level"),
-                        },
-                    )
-        except Exception as risk_err:
-            logging.getLogger("insiedr.api.ingest").warning("Risk evaluation non-fatal notice: %s", risk_err)
+        schedule_risk_evaluation(storage, payload, tenant_id)
+    except Exception as risk_err:
+        logging.getLogger("insiedr.api.ingest").warning("Risk evaluation non-fatal notice: %s", risk_err)
     return True

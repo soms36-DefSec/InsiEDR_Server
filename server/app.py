@@ -159,6 +159,8 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
                 app.extensions["task_queue_worker"] = worker
                 from server.utils.webhook import set_task_queue
                 set_task_queue(getattr(app.state, "task_queue", None))
+                from server.risk.dispatch import set_task_queue as set_risk_task_queue
+                set_risk_task_queue(getattr(app.state, "task_queue", None))
             except Exception as exc:
                 logging.getLogger("insiedr.app").warning(
                     "Could not start TaskWorker (falling back to in-memory executor): %s", exc
@@ -238,6 +240,13 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
                 logging.getLogger("insiedr.app").warning("ReplicationReconciler stop notice: %s", exc)
 
         if hasattr(app.state, "task_queue_worker") and app.state.task_queue_worker:
+            try:
+                # Stop routing risk jobs to a queue nobody will drain; fall back to inline.
+                from server.risk.dispatch import get_task_queue, set_task_queue as set_risk_task_queue
+                if get_task_queue() is getattr(app.state, "task_queue", None):
+                    set_risk_task_queue(None)
+            except Exception:
+                pass
             try:
                 app.state.task_queue_worker.stop(timeout=5.0)
             except Exception as exc:

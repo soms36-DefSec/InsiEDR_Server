@@ -303,6 +303,7 @@ export const WSMessageSchema = z.object({
     'alert.created',
     'alert.updated',
     'endpoint.status',
+    'risk.updated',
     'system.health',
     'export.completed',
     'resync.required',
@@ -320,6 +321,10 @@ export const WSMessageSchema = z.object({
   export_id: z.string().optional(),
   status: z.string().optional(),
   endpoint_id: z.string().optional(),
+  hostname: z.string().nullable().optional(),
+  risk_score: z.number().nullable().optional(),
+  risk_level: z.string().nullable().optional(),
+  payload_id: z.string().nullable().optional(),
 });
 export type WSMessage = z.infer<typeof WSMessageSchema>;
 

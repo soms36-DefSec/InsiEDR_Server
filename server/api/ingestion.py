@@ -312,6 +312,23 @@ def persist_batch(storage, envelope, payload) -> bool:
                 })
             except Exception:
                 pass
+            try:
+                from server.services.notification_service import notification_service
+                notification_service.publish_notification(
+                    "endpoint.status",
+                    tenant_id=payload["tenant_id"],
+                    payload={
+                        "endpoint_id": payload["agent_id"],
+                        "hostname": payload["hostname"],
+                        "status": "online",
+                        "last_seen_at": payload["collected_at"],
+                    },
+                )
+            except Exception:
+                pass
+            # F1: score every newly stored batch (queued off the ACK path).
+            from server.risk.dispatch import schedule_risk_evaluation
+            schedule_risk_evaluation(storage, payload, payload["tenant_id"])
         gaps = sequence_tracker.observe(
             payload["agent_id"],
             payload["agent_epoch"],

@@ -32,6 +32,7 @@ SOC_MESSAGE_TYPES = frozenset({
     "alert.created",
     "alert.updated",
     "endpoint.status",
+    "risk.updated",
     "system.health",
     "export.completed",
     "resync.required",

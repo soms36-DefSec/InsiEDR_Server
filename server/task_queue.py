@@ -678,8 +678,12 @@ def start_worker(storage, app) -> TaskWorker:
     def handle_webhook_alert(payload: dict[str, Any]) -> None:
         _send_webhook(payload)
 
+    from server.risk.dispatch import RISK_EVAL_TASK, make_risk_eval_handler
+
     worker = TaskWorker(queue)
     worker.register("webhook_alert", handle_webhook_alert)
+    # ---- Handler: Risk evaluation (F1) — scoring runs off the ingest ACK path ----
+    worker.register(RISK_EVAL_TASK, make_risk_eval_handler(storage))
     worker.start()
 
     # Make the queue accessible from app.state (FastAPI) and app.extensions (legacy)
