@@ -48,6 +48,33 @@ def encode_cursor(
     return base64.urlsafe_b64encode(json.dumps(payload_obj).encode()).decode()
 
 
+def peek_cursor_backend(token: str | None) -> str | None:
+    """The backend a cursor was issued for (``postgres`` / ``clickhouse``), or None if it is not a valid cursor.
+
+    The hot/cold router (audit L2) pins a paginated query to the backend of its first page; this reads that choice
+    back. v2 cursors are signature-checked here; the full decode still validates the filter key and tenant.
+    """
+    if not token or len(token) > 1024:
+        return None
+    try:
+        if token.startswith("v2."):
+            parts = token.split(".", 2)
+            if len(parts) != 3:
+                return None
+            padded = parts[1] + "=" * (-len(parts[1]) % 4)
+            raw_json = base64.urlsafe_b64decode(padded.encode("ascii"))
+            expected_sig = hmac.new(_cursor_secret(), raw_json, hashlib.sha256).hexdigest()[:24]
+            if not hmac.compare_digest(parts[2], expected_sig):
+                return None
+            decoded = json.loads(raw_json.decode("utf-8"))
+        else:
+            decoded = json.loads(base64.b64decode(token, altchars=b"-_", validate=True))
+        backend = decoded[1] if isinstance(decoded, list) and len(decoded) >= 2 else None
+        return backend if backend in ("postgres", "clickhouse") else None
+    except (ValueError, TypeError, AttributeError, UnicodeDecodeError):
+        return None
+
+
 def decode_cursor(
     token: str,
     source: str,

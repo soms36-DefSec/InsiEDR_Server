@@ -48,8 +48,10 @@ class HybridStorage(BaseStorage):
     ) -> None:
         self.pg = postgres_storage
         self.ch = clickhouse_storage
-        if telemetry_read_backend not in ('postgres', 'clickhouse'):
-            raise ValueError('telemetry_read_backend must be postgres or clickhouse')
+        # auto (audit L2): Log Explorer reads are routed per request between PostgreSQL and ClickHouse by
+        # server/services/telemetry_router.py; every other read keeps the authoritative PostgreSQL path.
+        if telemetry_read_backend not in ('postgres', 'clickhouse', 'auto'):
+            raise ValueError('telemetry_read_backend must be postgres, clickhouse or auto')
         self.telemetry_read_backend = telemetry_read_backend
 
         # Domain Repositories

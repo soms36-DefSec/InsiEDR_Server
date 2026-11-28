@@ -289,9 +289,9 @@ def test_histogram_and_facets_are_throttled_in_live_mode(l1_env, monkeypatch):
     orig_h = EventQueryService._histogram_postgres
     orig_f = EventQueryService._facets_postgres
     monkeypatch.setattr(EventQueryService, "_histogram_postgres",
-                        lambda self, *a: (hist_calls.append(1), orig_h(self, *a))[1])
+                        lambda self, *a, **k: (hist_calls.append(1), orig_h(self, *a, **k))[1])
     monkeypatch.setattr(EventQueryService, "_facets_postgres",
-                        lambda self, *a: (facet_calls.append(1), orig_f(self, *a))[1])
+                        lambda self, *a, **k: (facet_calls.append(1), orig_f(self, *a, **k))[1])
     service = EventQueryService(storage)
 
     def agg() -> EventAggregateRequest:

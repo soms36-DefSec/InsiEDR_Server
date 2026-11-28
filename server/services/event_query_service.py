@@ -31,7 +31,13 @@ from server.services.filter_compiler import (
 )
 from server.services.query_scheduler import query_scheduler
 from server.services.snapshot_service import issue_snapshot_token, verify_snapshot_token
-from server.storage.telemetry_cursor import decode_cursor_with_snapshot, encode_cursor, filter_key
+from server.services import telemetry_router as router
+from server.storage.telemetry_cursor import (
+    decode_cursor_with_snapshot,
+    encode_cursor,
+    filter_key,
+    peek_cursor_backend,
+)
 from server.storage.telemetry_projection import PROJECTION_COLUMNS
 from server.services.live_query_cache import (
     announced_generation,
@@ -90,6 +96,72 @@ def _table_has_column(cur: Any, table_name: str, col_name: str, is_sqlite: bool)
 
 
 TAIL_MAX_LIMIT = 500
+#: Per-side row limit for facets merged from ClickHouse (cold) and PostgreSQL (hot window).
+HYBRID_FACET_INNER_LIMIT = 200
+_ROLLUP_STATE_TTL_S = 300.0
+_INTERVAL_SECONDS = {"1m": 60, "5m": 300, "10m": 600, "15m": 900, "1h": 3600, "2h": 7200, "1d": 86400}
+
+
+def _bucket_floor(value: Any, interval: str) -> str:
+    """Floor a bucket timestamp to the interval grid (epoch-aligned, like ClickHouse toStartOfInterval)."""
+    raw = str(value or "").strip().replace(" ", "T")
+    if not raw:
+        return raw
+    if len(raw) == 10:
+        raw += "T00:00:00"
+    elif len(raw) == 13:
+        raw += ":00:00"
+    elif len(raw) == 16:
+        raw += ":00"
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return raw if raw.endswith("Z") else raw + "Z"
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    step = _INTERVAL_SECONDS.get(interval, 60)
+    epoch = int(dt.timestamp()) // step * step
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _merge_buckets(*parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    totals: dict[str, int] = {}
+    for part in parts:
+        for b in part:
+            totals[b["timestamp"]] = totals.get(b["timestamp"], 0) + int(b["count"])
+    return [{"timestamp": t, "count": c} for t, c in sorted(totals.items())]
+
+
+def _merge_facet_lists(cold: list[dict[str, Any]], hot: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    totals: dict[str, int] = {}
+    for entry in list(cold) + list(hot):
+        totals[entry["value"]] = totals.get(entry["value"], 0) + int(entry["count"])
+    ranked = sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+    return [{"value": v, "count": c} for v, c in ranked]
+
+
+def _is_uuid(value: str) -> bool:
+    try:
+        UUID(value)
+        return True
+    except (ValueError, AttributeError, TypeError):
+        return False
+
+
+def _apply_statement_timeout(cur: Any, is_sqlite: bool, timeout_ms: int | None) -> None:
+    """Strict limit for PostgreSQL fallbacks; SET LOCAL ends with the transaction (connections roll back)."""
+    if timeout_ms and not is_sqlite:
+        cur.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
+
+
+def _raise_if_pg_timeout(exc: Exception) -> None:
+    msg = str(exc).lower()
+    if "statement timeout" in msg or "canceling statement" in msg:
+        raise QueryTimeoutError(
+            "Analytics replica is catching up and the PostgreSQL fallback hit its time limit; "
+            "select a narrower time range or retry shortly",
+            status_code=504,
+        ) from exc
 _SCHEMA_CACHE_ATTR = "_insiedr_event_query_schema"
 _PROJECTION_PROBE_TTL_S = 60.0
 
@@ -172,16 +244,55 @@ class EventQueryService:
         if storage is None:
             raise ServiceUnavailableError("Telemetry storage is unavailable", status_code=503)
         self.storage = storage
-        self.backend = getattr(storage, "telemetry_read_backend", "postgres")
+        #: postgres | clickhouse | auto (INSIEDR_TELEMETRY_READ_BACKEND); auto routes per request (audit L2).
+        self.mode = router.read_mode(storage)
+        self.backend = self.mode
 
-    def _cache_key(self, prefix: str, principal: OperatorPrincipal, plan: dict[str, Any], snapshot_seq: int) -> str:
+    def _route(
+        self,
+        kind: str,
+        plan: dict[str, Any],
+        watermark: dict[str, Any],
+        cursor_backend: str | None = None,
+    ) -> tuple[router.RouteDecision, router.ReplicationStatus]:
+        ch_ok = router.clickhouse_available(self.storage)
+        status = router.UNKNOWN_STATUS
+        if ch_ok and self.mode != router.PG and kind != "tail":
+            status = router.replication_status(self.storage, plan["tenant_id"], watermark)
+        decision = router.decide(
+            kind, plan, mode=self.mode, ch_available=ch_ok, status=status, cursor_backend=cursor_backend
+        )
+        return decision, status
+
+    @staticmethod
+    def _route_meta(
+        decision: router.RouteDecision, status: router.ReplicationStatus, backend: str | None = None
+    ) -> dict[str, Any]:
+        return {
+            "backend": backend or decision.backend,
+            "replication_lag_seconds": router.replication_lag_meta(status),
+            "route_reason": decision.reason,
+            "fallback": decision.fallback,
+        }
+
+    def _cache_key(
+        self,
+        prefix: str,
+        principal: OperatorPrincipal,
+        plan: dict[str, Any],
+        snapshot_seq: int,
+        backend: str | None = None,
+    ) -> str:
         raw = json.dumps(
             {
                 "tenant": principal.tenant_id,
                 "perms": sorted(principal.permissions),
                 "plan": {k: v for k, v in plan.items() if k != "workload"},
                 "seq": snapshot_seq,
-                "backend": self.backend,
+                # The backend chosen for this request, not just the mode: a PostgreSQL result must never answer a
+                # ClickHouse-routed request, or the other way round (L2).
+                "backend": backend or self.backend,
+                "mode": self.mode,
             },
             sort_keys=True,
             default=str,
@@ -190,14 +301,26 @@ class EventQueryService:
         rev = getattr(type(self.storage), "cache_revision", 0)
         return f"v1:{prefix}:{principal.tenant_id}:{rev}:{digest}"
 
-    def _live_key(self, prefix: str, principal: OperatorPrincipal, plan: dict[str, Any], **extra: Any) -> str:
-        """Key for the shared live caches: tenant, permissions and normalized filters, never exact timestamps."""
+    def _live_key(
+        self,
+        prefix: str,
+        principal: OperatorPrincipal,
+        plan: dict[str, Any],
+        *,
+        backend: str | None = None,
+        **extra: Any,
+    ) -> str:
+        """Key for the shared live caches: tenant, permissions and normalized filters, never exact timestamps.
+
+        ``backend`` is the backend routed for this request (L2), so entries never cross PostgreSQL/ClickHouse.
+        """
         dropped = {"start_time", "end_time", "cursor", "snapshot", "workload"}
         parts = {
             "tenant": principal.tenant_id,
             "perms": sorted(principal.permissions),
             "plan": {k: v for k, v in plan.items() if k not in dropped},
-            "backend": self.backend,
+            "backend": backend or self.backend,
+            "mode": self.mode,
             "rev": getattr(type(self.storage), "cache_revision", 0),
             "storage": storage_cache_token(self.storage),
         }
@@ -240,13 +363,20 @@ class EventQueryService:
             sort=plan["sort"],
         )
 
+        # L2: pick PostgreSQL or ClickHouse. A cursor pins the query to the backend of its first page.
+        cursor_backend = peek_cursor_backend(plan["cursor"]) if plan["cursor"] else None
+        decision, rstatus = self._route("search", plan, watermark, cursor_backend)
+        if decision.fallback:
+            # ClickHouse cannot serve this range yet: PostgreSQL answers with a strict page size and time limit.
+            plan = dict(plan, limit=router.pg_fallback_limit(plan["limit"]))
+
         window = None if plan["cursor"] or plan["snapshot"] else live_window_seconds(plan)
         if window is not None:
             # Live first page (L3): one shared query per tenant + filter + window length, reused for ~1 s.
-            key = self._live_key("search", principal, plan, window=window)
+            key = self._live_key("search", principal, plan, backend=decision.backend, window=window)
             shared, status = live_search_cache.get_or_compute(
                 key,
-                lambda: self._execute_search(plan, watermark, snapshot_seq, None, fkey, t0),
+                lambda: self._execute_search(plan, watermark, snapshot_seq, None, fkey, t0, decision, rstatus),
                 generation=generation,
             )
             return self._personalize_live_page(shared, status, fkey, tenant_id, t0)
@@ -256,7 +386,7 @@ class EventQueryService:
             try:
                 c_ts, c_id, c_snap = decode_cursor_with_snapshot(
                     plan["cursor"],
-                    self.backend,
+                    decision.backend,
                     fkey,
                     expected_tenant_id=tenant_id,
                 )
@@ -266,12 +396,12 @@ class EventQueryService:
                 snapshot_seq = c_snap
             cursor_pos = (c_ts, c_id)
 
-        cache_key = self._cache_key("search", principal, plan, snapshot_seq)
+        cache_key = self._cache_key("search", principal, plan, snapshot_seq, decision.backend)
         cached = api_cache.get(cache_key)
         if cached is not None:
             return cached
 
-        response = self._execute_search(plan, watermark, snapshot_seq, cursor_pos, fkey, t0)
+        response = self._execute_search(plan, watermark, snapshot_seq, cursor_pos, fkey, t0, decision, rstatus)
         ttl = 30.0 if plan["cursor"] or plan["snapshot"] else 3.0
         api_cache.set(cache_key, response, ttl=ttl)
         return response
@@ -290,7 +420,7 @@ class EventQueryService:
             # A cursor is bound to the requester's exact time range (filter key), which differs per dashboard.
             last = items[-1]
             pagination["next_cursor"] = encode_cursor(
-                self.backend,
+                meta["backend"],
                 fkey,
                 last["event_time"],
                 last["event_id"],
@@ -307,24 +437,43 @@ class EventQueryService:
         cursor_pos: Any,
         fkey: str,
         t0: float,
+        decision: router.RouteDecision,
+        rstatus: router.ReplicationStatus,
     ) -> dict[str, Any]:
         tenant_id = plan["tenant_id"]
         latest_seq = int(watermark["ingest_seq"])
+        backend = decision.backend
         with query_scheduler.admit(plan["workload"], storage=self.storage) as (policy, qid):
-            if self.backend == "clickhouse":
-                items, has_more, partial = self._search_clickhouse(
-                    plan, snapshot_seq, cursor_pos, fkey, policy.max_execution_time, policy.max_threads, qid
-                )
+            if backend == router.CH:
+                try:
+                    items, has_more, partial = self._search_clickhouse(
+                        plan, snapshot_seq, cursor_pos, fkey, policy.max_execution_time, policy.max_threads, qid
+                    )
+                except AnalyticsUnavailableError:
+                    # auto mode: a first page falls back to PostgreSQL (strict limits). A ClickHouse cursor cannot
+                    # continue on PostgreSQL (different ids and keyset), so later pages surface the error.
+                    if self.mode != router.AUTO or cursor_pos is not None:
+                        raise
+                    logger.warning("ClickHouse search failed; serving this page from PostgreSQL")
+                    backend = router.PG
+                    decision = router.RouteDecision(router.PG, "clickhouse_error", fallback=True)
+                    plan = dict(plan, limit=router.pg_fallback_limit(plan["limit"]))
+                    items, has_more, partial = self._search_postgres(
+                        plan, snapshot_seq, None, timeout_ms=router.pg_fallback_statement_timeout_ms()
+                    )
             else:
                 items, has_more, partial = self._search_postgres(
-                    plan, snapshot_seq, cursor_pos
+                    plan,
+                    snapshot_seq,
+                    cursor_pos,
+                    timeout_ms=router.pg_fallback_statement_timeout_ms() if decision.fallback else None,
                 )
 
         next_cursor = None
         if has_more and items:
             last = items[-1]
             next_cursor = encode_cursor(
-                self.backend,
+                backend,
                 fkey,
                 last["event_time"],
                 last["event_id"],
@@ -357,7 +506,7 @@ class EventQueryService:
                 "snapshot_seq": snapshot_seq,
                 "latest_seq": latest_seq,
                 "watermark": watermark["watermark"],
-                "backend": self.backend,
+                **self._route_meta(decision, rstatus, backend),
             },
         }
 
@@ -382,8 +531,12 @@ class EventQueryService:
             "end": plan["end_time"],
             "limit": int(plan["limit"]) + 1,
         }
+        # event_time drives the p_tenant_time projection (tenant_id, event_time, event_id); the equal timestamp
+        # predicate prunes monthly partitions (migration 003).
         clauses = [
             "tenant_id IN %(tenants)s",
+            "event_time >= %(start)s",
+            "event_time < %(end)s",
             "timestamp >= %(start)s",
             "timestamp < %(end)s",
         ]
@@ -449,17 +602,17 @@ class EventQueryService:
             params["cursor_id"] = str(c_id)
             op = "<" if desc else ">"
             clauses.append(
-                f"(timestamp, event_id) {op} (parseDateTime64BestEffort(%(cursor_time)s, 3, 'UTC'), toUUID(%(cursor_id)s))"
+                f"(event_time, event_id) {op} (parseDateTime64BestEffort(%(cursor_time)s, 3, 'UTC'), toUUID(%(cursor_id)s))"
             )
 
         order_dir = "DESC" if desc else "ASC"
         where = " WHERE " + " AND ".join(clauses)
         sql = (
-            "SELECT event_id, payload_id, timestamp, ingest_time, ingest_seq, agent_id, hostname, username, "
-            "collector_name, status, event_action, severity, process_name, file_path, dest_ip, file_hash, "
+            "SELECT event_id, payload_id, event_time AS timestamp, ingest_time, ingest_seq, agent_id, hostname, "
+            "username, collector_name, status, event_action, severity, process_name, file_path, dest_ip, file_hash, "
             "process_guid, usb_device_id, correlation_id, summary_preview "
             f"FROM telemetry_events{where} "
-            f"ORDER BY timestamp {order_dir}, event_id {order_dir} "
+            f"ORDER BY event_time {order_dir}, event_id {order_dir} "
             "LIMIT %(limit)s"
         )
         ch_settings = {
@@ -490,8 +643,15 @@ class EventQueryService:
         rows = rows[: int(plan["limit"])]
 
         items: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
         for raw in rows:
             d = dict(zip(cols, raw))
+            # At-least-once replication can leave a replayed row until ReplacingMergeTree merges it away;
+            # duplicates share (event_time, event_id), so they are adjacent and the keyset skips them across pages.
+            eid = str(d.get("event_id") or "")
+            if eid and eid in seen_ids:
+                continue
+            seen_ids.add(eid)
             ev_time = _utc_iso(d.get("timestamp"))
             in_time = _utc_iso(d.get("ingest_time")) or ev_time
             col_name = str(d.get("collector_name") or "")
@@ -675,17 +835,36 @@ class EventQueryService:
         plan: dict[str, Any],
         snapshot_seq: int,
         cursor_pos: tuple[str | None, str | int] | None,
+        *,
+        timeout_ms: int | None = None,
     ) -> tuple[list[dict[str, Any]], bool, bool]:
         """Join-free first-page/cursor search over collector_results' projected columns.
 
         Filters and orders by event_time (index idx_collector_results_tenant_event_time_id). Until the projection
         backfill has finished it orders by COALESCE(event_time, collector_collected_at) instead, which is correct
         for old rows but cannot use the index; see scripts/backfill_collector_projection.py.
+        ``timeout_ms`` is the strict statement timeout of a fallback from ClickHouse (L2).
         """
+        try:
+            return self._search_postgres_inner(plan, snapshot_seq, cursor_pos, timeout_ms)
+        except QueryTimeoutError:
+            raise
+        except Exception as exc:
+            _raise_if_pg_timeout(exc)
+            raise
+
+    def _search_postgres_inner(
+        self,
+        plan: dict[str, Any],
+        snapshot_seq: int,
+        cursor_pos: tuple[str | None, str | int] | None,
+        timeout_ms: int | None,
+    ) -> tuple[list[dict[str, Any]], bool, bool]:
         pg = getattr(self.storage, "pg", self.storage)
         with pg.connection() as conn, closing(conn.cursor()) as cur:
             is_sqlite = _is_sqlite_cursor(cur)
             schema = _collector_results_schema(pg, cur, is_sqlite)
+            _apply_statement_timeout(cur, is_sqlite, timeout_ms)
             if not schema["projection"]:
                 return self._search_postgres_legacy(cur, is_sqlite, schema, plan, snapshot_seq, cursor_pos)
             if not schema["tenant"] and plan["tenant_id"] != DEFAULT_TENANT_ID:
@@ -783,7 +962,7 @@ class EventQueryService:
         after = max(0, int(after_seq))
         lim = max(1, min(int(limit), TAIL_MAX_LIMIT))
         # L3: identical tails (same tenant, filters, after_seq and limit) share one query for ~1 s.
-        key = self._live_key("tail", principal, plan, after=after, limit=lim)
+        key = self._live_key("tail", principal, plan, backend=router.PG, after=after, limit=lim)
         shared, status = live_tail_cache.get_or_compute(
             key,
             lambda: self._tail_uncached(plan, after, lim, t0),
@@ -1088,7 +1267,12 @@ class EventQueryService:
         detail: dict[str, Any] | None = None
         event_tenant: str | None = None
 
-        if self.backend == "clickhouse":
+        # PostgreSQL ids are integers and ClickHouse ids are UUIDs, so in auto mode the id says which store
+        # served the row the analyst clicked (L2).
+        use_clickhouse = self.mode == router.CH or (
+            self.mode == router.AUTO and not clean_id.isdigit() and _is_uuid(clean_id)
+        )
+        if use_clickhouse:
             ch = getattr(self.storage, "ch", None)
             if ch is None or not getattr(ch, "is_connected", lambda: False)():
                 raise AnalyticsUnavailableError("ClickHouse analytics is unavailable")
@@ -1191,54 +1375,126 @@ class EventQueryService:
         plan: dict[str, Any],
         compute: Any,
     ) -> dict[str, Any]:
-        """Histogram/facets caching. A live window (range ending now) is shared per tenant + filter for
-        ``INSIEDR_LIVE_AGGREGATE_CACHE_SECONDS`` (15 s), so live refreshes cannot re-run it more often."""
+        """Histogram/facets routing and caching. A live window (range ending now) is shared per tenant + filter +
+        backend for ``INSIEDR_LIVE_AGGREGATE_CACHE_SECONDS`` (15 s), so live refreshes cannot re-run it more often.
+
+        ``compute(decision, status)`` returns the result body; ``meta`` (backend, replication lag) is added here.
+        """
         tenant_id = plan["tenant_id"]
+        watermark = live_watermarks.read(self.storage, tenant_id)
+        decision, rstatus = self._route(prefix, plan, watermark)
+
+        def run() -> dict[str, Any]:
+            t0 = time.monotonic()
+            body, served_by, used = compute(decision, rstatus)
+            meta = self._route_meta(used, rstatus, served_by)
+            meta["query_time_ms"] = max(1, int((time.monotonic() - t0) * 1000))
+            return {**body, "meta": {**body.get("meta", {}), **meta}}
+
         window = live_window_seconds(plan)
         if window is not None:
-            key = self._live_key(prefix, principal, plan, window=window)
-            value, _status = live_aggregate_cache.get_or_compute(key, compute)
+            key = self._live_key(prefix, principal, plan, backend=decision.backend, window=window)
+            value, _status = live_aggregate_cache.get_or_compute(key, run)
             return value
-        watermark = live_watermarks.read(self.storage, tenant_id)
-        cache_key = self._cache_key(prefix, principal, plan, int(watermark["ingest_seq"]))
+        cache_key = self._cache_key(prefix, principal, plan, int(watermark["ingest_seq"]), decision.backend)
         hit = api_cache.get(cache_key)
         if hit is not None:
             return hit
-        value = compute()
+        value = run()
         api_cache.set(cache_key, value, ttl=15.0)
         return value
 
     def get_histogram(self, principal: OperatorPrincipal, req: EventAggregateRequest) -> dict[str, Any]:
         plan = compile_search_plan(principal, req)
-        return self._aggregate("histogram", principal, plan, lambda: self._histogram_uncached(plan))
+        return self._aggregate(
+            "histogram", principal, plan, lambda decision, rstatus: self._histogram_routed(plan, decision)
+        )
 
-    def _histogram_uncached(self, plan: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _histogram_interval(plan: dict[str, Any]) -> str:
         window_sec = (plan["end_time"] - plan["start_time"]).total_seconds()
         if plan["interval"]:
-            interval = plan["interval"]
-        elif window_sec <= 3600:
-            interval = "1m"
-        elif window_sec <= 86400:
-            interval = "15m"
-        elif window_sec <= 7 * 86400:
-            interval = "2h"
-        else:
-            interval = "1d"
+            return plan["interval"]
+        if window_sec <= 3600:
+            return "1m"
+        if window_sec <= 86400:
+            return "15m"
+        if window_sec <= 7 * 86400:
+            return "2h"
+        return "1d"
 
+    def _histogram_routed(
+        self, plan: dict[str, Any], decision: router.RouteDecision
+    ) -> tuple[dict[str, Any], str, router.RouteDecision]:
+        interval = self._histogram_interval(plan)
+        backend = decision.backend
         with query_scheduler.admit("dashboard_aggregate", storage=self.storage) as (policy, qid):
-            if self.backend == "clickhouse":
-                buckets = self._histogram_clickhouse(plan, interval, policy.max_execution_time, policy.max_threads, qid)
-            else:
-                buckets = self._histogram_postgres(plan, interval)
-
-        res = {
+            try:
+                if backend == router.CH:
+                    buckets = self._histogram_clickhouse(
+                        plan, interval, policy.max_execution_time, policy.max_threads, qid
+                    )
+                elif backend == router.HYBRID:
+                    cold = self._histogram_clickhouse(
+                        plan, interval, policy.max_execution_time, policy.max_threads, qid, end=decision.split
+                    )
+                    hot = self._histogram_postgres(plan, interval, start=decision.split)
+                    buckets = _merge_buckets(cold, hot)
+                else:
+                    buckets = self._histogram_postgres(
+                        plan,
+                        interval,
+                        timeout_ms=router.pg_fallback_statement_timeout_ms() if decision.fallback else None,
+                    )
+            except AnalyticsUnavailableError:
+                if self.mode != router.AUTO or backend == router.PG:
+                    raise
+                logger.warning("ClickHouse histogram failed; serving it from PostgreSQL")
+                backend = router.PG
+                decision = router.RouteDecision(router.PG, "clickhouse_error", fallback=True)
+                buckets = self._histogram_postgres(
+                    plan, interval, timeout_ms=router.pg_fallback_statement_timeout_ms()
+                )
+        body = {
             "interval": interval,
             "start": _utc_iso(plan["start_time"]),
             "end": _utc_iso(plan["end_time"]),
             "total_events": sum(b["count"] for b in buckets),
             "buckets": buckets,
         }
-        return res
+        return body, backend, decision
+
+    def _histogram_uncached(self, plan: dict[str, Any]) -> dict[str, Any]:
+        """Histogram on the configured mode's default backend (kept for callers outside the router)."""
+        decision = router.RouteDecision(router.CH if self.mode == router.CH else router.PG, "direct")
+        body, _backend, _used = self._histogram_routed(plan, decision)
+        return body
+
+    # ------------------------------------------------------------------ histogram backends
+
+    def _rollup_valid_from(self, ch: Any) -> datetime | None:
+        """First hour the telemetry_events_hourly rollup is complete for (migration 003), cached for 5 minutes."""
+        cache = _schema_cache(ch)
+        hit = cache.get("rollup_valid_from")
+        now = time.monotonic()
+        if hit is not None and now - hit[0] < _ROLLUP_STATE_TTL_S:
+            return hit[1]
+        valid_from: datetime | None = None
+        try:
+            res = ch._query(
+                "SELECT argMax(valid_from, updated_at) FROM telemetry_rollup_state "
+                "WHERE name = %(name)s",
+                {"name": "telemetry_events_hourly"},
+            )
+            rows = getattr(res, "result_rows", None) or []
+            if rows and rows[0][0]:
+                valid_from = router._as_utc(rows[0][0])
+                if valid_from is not None and valid_from.year < 2000:
+                    valid_from = None  # argMax over no rows returns the epoch
+        except Exception as exc:
+            logger.debug("telemetry_rollup_state unavailable: %s", exc)
+        cache["rollup_valid_from"] = (now, valid_from)
+        return valid_from
 
     def _histogram_clickhouse(
         self,
@@ -1247,46 +1503,124 @@ class EventQueryService:
         max_execution_time: int,
         max_threads: int,
         query_id: str,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
     ) -> list[dict[str, Any]]:
+        """Counts per bucket over [start, end) from telemetry_events, using the hourly rollup for whole hours.
+
+        Raw rows are read through the p_tenant_time projection; for 1h/2h/1d buckets the complete hours since the
+        rollup's ``valid_from`` come from telemetry_events_hourly and only the partial edge hours from raw rows.
+        """
         ch = getattr(self.storage, "ch", None)
         if ch is None or not getattr(ch, "is_connected", lambda: False)():
             raise AnalyticsUnavailableError("ClickHouse analytics is unavailable")
+        start = start or plan["start_time"]
+        end = end or plan["end_time"]
         fn_map = {
-            "1m": "toStartOfMinute(timestamp)",
-            "5m": "toStartOfFiveMinutes(timestamp)",
-            "10m": "toStartOfTenMinutes(timestamp)",
-            "15m": "toStartOfInterval(timestamp, INTERVAL 15 MINUTE)",
-            "1h": "toStartOfHour(timestamp)",
-            "2h": "toStartOfInterval(timestamp, INTERVAL 2 HOUR)",
-            "1d": "toStartOfDay(timestamp)",
+            "1m": "toStartOfMinute({c})",
+            "5m": "toStartOfFiveMinutes({c})",
+            "10m": "toStartOfTenMinutes({c})",
+            "15m": "toStartOfInterval({c}, INTERVAL 15 MINUTE)",
+            "1h": "toStartOfHour({c})",
+            "2h": "toStartOfInterval({c}, INTERVAL 2 HOUR)",
+            "1d": "toStartOfDay({c})",
         }
-        bucket_expr = fn_map[interval]
-        params: dict[str, Any] = {
-            "tenants": tuple(_tenant_values_for_query(plan["tenant_id"])),
-            "start": plan["start_time"],
-            "end": plan["end_time"],
-        }
-        clauses = ["tenant_id IN %(tenants)s", "timestamp >= %(start)s", "timestamp < %(end)s"]
+        params: dict[str, Any] = {"tenants": tuple(_tenant_values_for_query(plan["tenant_id"]))}
+        filters: list[str] = []
         if plan["endpoint_ids"]:
             params["endpoint_ids"] = tuple(plan["endpoint_ids"])
-            clauses.append("(agent_id IN %(endpoint_ids)s OR hostname IN %(endpoint_ids)s)")
+            filters.append("(agent_id IN %(endpoint_ids)s OR hostname IN %(endpoint_ids)s)")
         if plan["severity_min"] > 0:
-            params["severity_min"] = plan["severity_min"]
-            clauses.append("severity >= %(severity_min)s")
-        where = " WHERE " + " AND ".join(clauses)
-        sql = f"SELECT {bucket_expr} AS t, count() AS c FROM telemetry_events{where} GROUP BY t ORDER BY t"
-        res = self._run_ch_query(
-            ch, sql, params, {"max_execution_time": max_execution_time, "max_threads": max_threads}, query_id
-        )
-        return [{"timestamp": _utc_iso(r[0]), "count": int(r[1])} for r in (getattr(res, "result_rows", None) or [])]
+            params["severity_min"] = int(plan["severity_min"])
+            filters.append("severity >= %(severity_min)s")
+        extra = "".join(f" AND {f}" for f in filters)
 
-    def _histogram_postgres(self, plan: dict[str, Any], interval: str) -> list[dict[str, Any]]:
+        def raw_part(ranges: list[tuple[str, str]]) -> str:
+            ors = " OR ".join(
+                f"(event_time >= %({a})s AND event_time < %({b})s AND timestamp >= %({a})s AND timestamp < %({b})s)"
+                for a, b in ranges
+            )
+            bucket = fn_map[interval].format(c="event_time")
+            return (
+                f"SELECT toDateTime({bucket}, 'UTC') AS t, count() AS c FROM telemetry_events "
+                f"WHERE tenant_id IN %(tenants)s AND ({ors}){extra} GROUP BY t"
+            )
+
+        parts: list[str] = []
+        valid_from = self._rollup_valid_from(ch) if interval in ("1h", "2h", "1d") else None
+        r_start = r_end = None
+        if valid_from is not None:
+            ceil_start = start.replace(minute=0, second=0, microsecond=0)
+            if ceil_start < start:
+                ceil_start += timedelta(hours=1)
+            r_start = max(ceil_start, valid_from)
+            r_end = end.replace(minute=0, second=0, microsecond=0)
+            if r_start >= r_end:
+                r_start = r_end = None
+        if r_start is not None and r_end is not None:
+            params.update(start=start, end=end, r_start=r_start, r_end=r_end)
+            bucket = fn_map[interval].format(c="hour")
+            parts.append(
+                f"SELECT toDateTime({bucket}, 'UTC') AS t, sum(event_count) AS c FROM telemetry_events_hourly "
+                f"WHERE tenant_id IN %(tenants)s AND hour >= %(r_start)s AND hour < %(r_end)s{extra} GROUP BY t"
+            )
+            edges = []
+            if start < r_start:
+                edges.append(("start", "r_start"))
+            if r_end < end:
+                edges.append(("r_end", "end"))
+            if edges:
+                parts.append(raw_part(edges))
+        else:
+            params.update(start=start, end=end)
+            parts.append(raw_part([("start", "end")]))
+
+        if len(parts) == 1:
+            sql = parts[0] + " ORDER BY t"
+        else:
+            sql = "SELECT t, sum(c) AS c FROM (" + " UNION ALL ".join(parts) + ") GROUP BY t ORDER BY t"
+        try:
+            res = self._run_ch_query(
+                ch, sql, params, {"max_execution_time": max_execution_time, "max_threads": max_threads}, query_id
+            )
+        except AnalyticsUnavailableError:
+            raise
+        except Exception as exc:
+            raise AnalyticsUnavailableError("ClickHouse histogram query failed") from exc
+        return [
+            {"timestamp": _bucket_floor(_utc_iso(r[0]), interval), "count": int(r[1])}
+            for r in (getattr(res, "result_rows", None) or [])
+        ]
+
+    def _histogram_postgres(
+        self,
+        plan: dict[str, Any],
+        interval: str,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        timeout_ms: int | None = None,
+    ) -> list[dict[str, Any]]:
+        try:
+            return self._histogram_postgres_inner(plan, interval, start or plan["start_time"],
+                                                  end or plan["end_time"], timeout_ms)
+        except QueryTimeoutError:
+            raise
+        except Exception as exc:
+            _raise_if_pg_timeout(exc)
+            raise
+
+    def _histogram_postgres_inner(
+        self, plan: dict[str, Any], interval: str, start: datetime, end: datetime, timeout_ms: int | None
+    ) -> list[dict[str, Any]]:
         pg = getattr(self.storage, "pg", self.storage)
         substr_map = {"1m": 16, "5m": 16, "10m": 16, "15m": 16, "1h": 13, "2h": 13, "1d": 10}
         slen = substr_map.get(interval, 16)
         with pg.connection() as conn, closing(conn.cursor()) as cur:
             is_sqlite = _is_sqlite_cursor(cur)
             schema = _collector_results_schema(pg, cur, is_sqlite)
+            _apply_statement_timeout(cur, is_sqlite, timeout_ms)
             has_tenant = schema["tenant"]
             if not has_tenant and plan["tenant_id"] != DEFAULT_TENANT_ID:
                 return []
@@ -1296,44 +1630,92 @@ class EventQueryService:
                 tvals = _tenant_values_for_query(plan["tenant_id"])
                 clauses.append("cr.tenant_id IN (" + ",".join("%s" for _ in tvals) + ")")
                 params.extend(tvals)
-            start_b = plan["start_time"].isoformat(sep=" ") if is_sqlite else plan["start_time"]
-            end_b = plan["end_time"].isoformat(sep=" ") if is_sqlite else plan["end_time"]
-            clauses.append("cr.collector_collected_at >= %s AND cr.collector_collected_at < %s")
+            start_b = start.isoformat(sep=" ") if is_sqlite else start
+            end_b = end.isoformat(sep=" ") if is_sqlite else end
+            # SQLite stores ISO text ('T' separator); compare it like the bound strings (PostgreSQL: timestamptz).
+            ts_cmp = "REPLACE(cr.collector_collected_at, 'T', ' ')" if is_sqlite else "cr.collector_collected_at"
+            clauses.append(f"{ts_cmp} >= %s AND {ts_cmp} < %s")
             params.extend([start_b, end_b])
             if plan["endpoint_ids"]:
                 ph = ",".join("%s" for _ in plan["endpoint_ids"])
                 clauses.append(f"(cr.agent_id IN ({ph}) OR cr.hostname IN ({ph}))")
                 params.extend(plan["endpoint_ids"])
                 params.extend(plan["endpoint_ids"])
+            if plan["severity_min"] > 0:
+                # Same filter as the ClickHouse histogram, so hybrid (ClickHouse + PostgreSQL) counts add up.
+                sev = (
+                    f"COALESCE(cr.severity, {_normalize_severity_sql_pg()})"
+                    if schema["projection"]
+                    else f"({_normalize_severity_sql_pg()})"
+                )
+                clauses.append(f"{sev} >= %s")
+                params.append(int(plan["severity_min"]))
             where = " WHERE " + " AND ".join(clauses)
             sql = (
                 f"SELECT SUBSTR(CAST(cr.collector_collected_at AS TEXT), 1, {slen}) AS t, COUNT(*) AS c "
                 f"FROM collector_results cr{where} GROUP BY t ORDER BY t"
             )
             cur.execute(sql, tuple(params))
-            buckets: list[dict[str, Any]] = []
-            for t_val, c_val in cur.fetchall():
-                raw_t = str(t_val or "").replace(" ", "T")
-                if len(raw_t) == 10:
-                    raw_t += "T00:00:00Z"
-                elif len(raw_t) == 13:
-                    raw_t += ":00:00Z"
-                elif len(raw_t) == 16:
-                    raw_t += ":00Z"
-                elif raw_t and not raw_t.endswith("Z"):
-                    raw_t += "Z"
-                buckets.append({"timestamp": raw_t, "count": int(c_val)})
-            return buckets
+            # The text prefix gives minute/hour/day groups; floor them to the requested interval grid.
+            return _merge_buckets([
+                {"timestamp": _bucket_floor(t_val, interval), "count": int(c_val)}
+                for t_val, c_val in cur.fetchall()
+                if t_val
+            ])
+
+    # ------------------------------------------------------------------ facets
 
     def get_facets(self, principal: OperatorPrincipal, req: EventAggregateRequest) -> dict[str, Any]:
         plan = compile_search_plan(principal, req)
-        return self._aggregate("facets", principal, plan, lambda: self._facets_uncached(plan))
+        return self._aggregate(
+            "facets", principal, plan, lambda decision, rstatus: self._facets_routed(plan, decision)
+        )
+
+    _FACET_LIMITS = {"event_types": 20, "hostnames": 15, "users": 15, "statuses": 10, "processes": 15}
+
+    def _facets_routed(
+        self, plan: dict[str, Any], decision: router.RouteDecision
+    ) -> tuple[dict[str, Any], str, router.RouteDecision]:
+        backend = decision.backend
+        approximate = False
+        with query_scheduler.admit("dashboard_aggregate", storage=self.storage) as (policy, qid):
+            try:
+                if backend == router.CH:
+                    body = self._facets_clickhouse(plan, policy.max_execution_time, policy.max_threads, qid)
+                elif backend == router.HYBRID:
+                    inner = HYBRID_FACET_INNER_LIMIT
+                    cold = self._facets_clickhouse(
+                        plan, policy.max_execution_time, policy.max_threads, qid,
+                        end=decision.split, inner_limit=inner,
+                    )
+                    hot = self._facets_postgres(plan, start=decision.split, inner_limit=inner)
+                    body = {}
+                    for name, lim in self._FACET_LIMITS.items():
+                        body[name] = _merge_facet_lists(cold.get(name, []), hot.get(name, []), lim)
+                        # A value outside one side's top list is missing from the sum: flag it, never hide it.
+                        if len(cold.get(name, [])) >= inner or len(hot.get(name, [])) >= inner:
+                            approximate = True
+                else:
+                    body = self._facets_postgres(
+                        plan, timeout_ms=router.pg_fallback_statement_timeout_ms() if decision.fallback else None
+                    )
+            except AnalyticsUnavailableError:
+                if self.mode != router.AUTO or backend == router.PG:
+                    raise
+                logger.warning("ClickHouse facets failed; serving them from PostgreSQL")
+                backend = router.PG
+                decision = router.RouteDecision(router.PG, "clickhouse_error", fallback=True)
+                body = self._facets_postgres(plan, timeout_ms=router.pg_fallback_statement_timeout_ms())
+        body = dict(body)
+        body["meta"] = {"approximate": approximate}
+        return body, backend, decision
 
     def _facets_uncached(self, plan: dict[str, Any]) -> dict[str, Any]:
-        with query_scheduler.admit("dashboard_aggregate", storage=self.storage) as (policy, qid):
-            if self.backend == "clickhouse":
-                return self._facets_clickhouse(plan, policy.max_execution_time, policy.max_threads, qid)
-            return self._facets_postgres(plan)
+        """Facets on the configured mode's default backend (kept for callers outside the router)."""
+        decision = router.RouteDecision(router.CH if self.mode == router.CH else router.PG, "direct")
+        body, _backend, _used = self._facets_routed(plan, decision)
+        body.pop("meta", None)
+        return body
 
     def _facets_clickhouse(
         self,
@@ -1341,39 +1723,78 @@ class EventQueryService:
         max_execution_time: int,
         max_threads: int,
         query_id: str,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        inner_limit: int | None = None,
     ) -> dict[str, Any]:
         ch = getattr(self.storage, "ch", None)
         if ch is None or not getattr(ch, "is_connected", lambda: False)():
             raise AnalyticsUnavailableError("ClickHouse analytics is unavailable")
         params: dict[str, Any] = {
             "tenants": tuple(_tenant_values_for_query(plan["tenant_id"])),
-            "start": plan["start_time"],
-            "end": plan["end_time"],
+            "start": start or plan["start_time"],
+            "end": end or plan["end_time"],
         }
-        where = " WHERE tenant_id IN %(tenants)s AND timestamp >= %(start)s AND timestamp < %(end)s"
+        where = (
+            " WHERE tenant_id IN %(tenants)s AND event_time >= %(start)s AND event_time < %(end)s"
+            " AND timestamp >= %(start)s AND timestamp < %(end)s"
+        )
         settings = {"max_execution_time": max_execution_time, "max_threads": max_threads}
 
-        def top(col: str, limit: int = 12) -> list[dict[str, Any]]:
+        def top(col: str, limit: int) -> list[dict[str, Any]]:
+            lim = int(inner_limit or limit)
             sql = (
                 f"SELECT {col} AS val, count() AS c FROM telemetry_events{where} AND {col} != '' "
-                f"GROUP BY val ORDER BY c DESC LIMIT {limit}"
+                f"GROUP BY val ORDER BY c DESC LIMIT {lim}"
             )
-            r = self._run_ch_query(ch, sql, params, settings, f"{query_id}-{col}")
+            try:
+                r = self._run_ch_query(ch, sql, params, settings, f"{query_id}-{col}")
+            except AnalyticsUnavailableError:
+                raise
+            except Exception as exc:
+                raise AnalyticsUnavailableError("ClickHouse facet query failed") from exc
             return [{"value": str(row[0]), "count": int(row[1])} for row in (getattr(r, "result_rows", None) or [])]
 
         return {
-            "event_types": top("collector_name", 20),
-            "hostnames": top("hostname", 15),
-            "users": top("username", 15),
-            "statuses": top("status", 10),
-            "processes": top("process_name", 15),
+            "event_types": top("collector_name", self._FACET_LIMITS["event_types"]),
+            "hostnames": top("hostname", self._FACET_LIMITS["hostnames"]),
+            "users": top("username", self._FACET_LIMITS["users"]),
+            "statuses": top("status", self._FACET_LIMITS["statuses"]),
+            "processes": top("process_name", self._FACET_LIMITS["processes"]),
         }
 
-    def _facets_postgres(self, plan: dict[str, Any]) -> dict[str, Any]:
+    def _facets_postgres(
+        self,
+        plan: dict[str, Any],
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        inner_limit: int | None = None,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return self._facets_postgres_inner(plan, start or plan["start_time"], end or plan["end_time"],
+                                               inner_limit, timeout_ms)
+        except QueryTimeoutError:
+            raise
+        except Exception as exc:
+            _raise_if_pg_timeout(exc)
+            raise
+
+    def _facets_postgres_inner(
+        self,
+        plan: dict[str, Any],
+        start: datetime,
+        end: datetime,
+        inner_limit: int | None,
+        timeout_ms: int | None,
+    ) -> dict[str, Any]:
         pg = getattr(self.storage, "pg", self.storage)
         with pg.connection() as conn, closing(conn.cursor()) as cur:
             is_sqlite = _is_sqlite_cursor(cur)
             schema = _collector_results_schema(pg, cur, is_sqlite)
+            _apply_statement_timeout(cur, is_sqlite, timeout_ms)
             has_tenant = schema["tenant"]
             if not has_tenant and plan["tenant_id"] != DEFAULT_TENANT_ID:
                 return {"event_types": [], "hostnames": [], "users": [], "statuses": [], "processes": []}
@@ -1384,13 +1805,16 @@ class EventQueryService:
                 tvals = _tenant_values_for_query(plan["tenant_id"])
                 clauses.append("cr.tenant_id IN (" + ",".join("%s" for _ in tvals) + ")")
                 params.extend(tvals)
-            start_b = plan["start_time"].isoformat(sep=" ") if is_sqlite else plan["start_time"]
-            end_b = plan["end_time"].isoformat(sep=" ") if is_sqlite else plan["end_time"]
-            clauses.append("cr.collector_collected_at >= %s AND cr.collector_collected_at < %s")
+            start_b = start.isoformat(sep=" ") if is_sqlite else start
+            end_b = end.isoformat(sep=" ") if is_sqlite else end
+            # SQLite stores ISO text ('T' separator); compare it like the bound strings (PostgreSQL: timestamptz).
+            ts_cmp = "REPLACE(cr.collector_collected_at, 'T', ' ')" if is_sqlite else "cr.collector_collected_at"
+            clauses.append(f"{ts_cmp} >= %s AND {ts_cmp} < %s")
             params.extend([start_b, end_b])
             where = " WHERE " + " AND ".join(clauses)
 
             def query_dim(expr: str, join_rp: bool = False, lim: int = 15) -> list[dict[str, Any]]:
+                lim = int(inner_limit or lim)
                 join_sql = " LEFT JOIN raw_payloads rp ON cr.payload_id = rp.payload_id" if join_rp else ""
                 sql = (
                     f"SELECT {expr} AS val, COUNT(*) AS c FROM collector_results cr{join_sql}"
