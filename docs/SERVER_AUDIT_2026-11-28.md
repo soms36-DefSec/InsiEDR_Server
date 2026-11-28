@@ -120,6 +120,9 @@ Each item is sized for one chat session.
 - **Accept when:** fixture tests show that an LSASS critical collector yields `S1_CRED_DUMP` with risk ≥ 90 through both routes.
 
 ### F3 (P0): Model V3 is not connected to live telemetry
+> **Scope change (2026-11-28, owner decision):** the model itself (training, `model/*.py`, artifacts) is out of
+> scope. The server side will be made **ready to plug in any model folder**. See **Phase M: model integration
+> layer** below, which replaces the plan in this section. The analysis here is kept for reference.
 - **Where:** `server/risk/daily_rollup.py` reads `endpoint_daily_feature_rollups`, but **nothing writes it**
   (only `scripts/demo_simulate_model_v3.py`). `scripts/run_daily_model_pipeline.py` has no scheduler.
   The `Dockerfile` copies only `model/run/schema.json`, not `predict.py`, `core.py`, the artifacts or
@@ -140,6 +143,8 @@ Each item is sized for one chat session.
   detector appears in `correlated_signals_json`.
 
 ### F4 (P0): The detection pipeline is off by default and nothing checks it
+> **Deferred by owner (2026-11-28).** The owner controls `INSIEDR_ENABLE_DETECTION_PIPELINE` on the VM. Scoring
+> (F1) runs only when it is `true`.
 - **Where:** `.env.example:126` `INSIEDR_ENABLE_DETECTION_PIPELINE=false`. `docker-compose.yml` does not set it.
   `config.validate_production_readiness` does not check it.
 - **Plan:** Default it to `true` in compose and the template. Log a loud startup warning and expose
@@ -381,6 +386,65 @@ These come after the core pipeline fixes. Each is sized for one chat and checked
 - Reuse `deploy/kubernetes/`. Before adding replicas, test that the outbox reconciler and the ingest journal behave correctly
   when two backend pods run at once.
 
+## Phase M: model integration layer (server side only)
+
+Goal: dropping a new model folder into the deployment (or pointing `INSIEDR_MODEL_DIR` at one) should connect it
+to telemetry, storage and the dashboard **without server code changes**. The server never imports model code. It
+prepares inputs, runs the model in isolation, validates outputs, stores them and displays them.
+
+### M1: Model package contract (`docs/MODEL_INTEGRATION_CONTRACT.md` + `model.json`)
+- Define what every model folder must contain:
+  - `model.json`, a manifest: `name`, `version`, `contract_version`, `entrypoint` (for example `predict.py`),
+    `cadence` (`daily` or `per_batch`), `input_schema` (feature names, types, units, required/optional), `output_schema`
+    (score fields with their ranges, class list), `min_history_days`, `python` / `requirements`, and `max_runtime_seconds`.
+  - A CLI contract: `<entrypoint> --features X.csv --metadata metadata.csv --output DIR --as-of YYYY-MM-DD`.
+    It writes `predictions.csv` (one row per agent and day) and `summary.json`. This generalises today's
+    `model/predict.py` contract, so Model V3 still fits it.
+  - Optional `PACKAGE_MANIFEST.json` (sha256 per file), which the server checks before running.
+- Add an adapter manifest for the current Model V3 folder so it keeps working unchanged.
+
+### M2: Model registry and loader (`server/models/registry.py`)
+- On startup and on demand, discover the folder at `INSIEDR_MODEL_DIR` (default `/app/model`). Validate `model.json`
+  and file hashes, and record the model in a new `model_registry` table (name, version, hash, status, last run).
+- Expose `GET /api/v1/models` and `GET /api/v1/models/active` for the dashboard. On a validation failure,
+  record `status = invalid` with the reason; never crash the server.
+- Replace the hard-coded Model V3 references (`server/risk/ml_worker.py` paths, `daily_adapter.SCHEMA_PATH`, the class
+  list and thresholds in `ml_cache.py`) with values read from the manifest.
+
+### M3: Feature feed (server-side data preparation)
+- Build the per-agent daily feature producer: aggregate `collector_results` into
+  `endpoint_daily_feature_rollups` according to the manifest's `input_schema`. Missing sensors stay NULL and mark the
+  row incomplete; they are never written as zero.
+- Per-batch models get features from `extract_features_from_payload` instead (same manifest mapping).
+- Run it nightly at 00:30 UTC through the scheduler (E1), reading in date-bounded chunks because of the HDD.
+
+### M4: Runner (isolated execution)
+- Generalise `ModelV3Worker` into `ModelRunner`, which calls the manifest's entrypoint as a subprocess with a
+  timeout, an output directory under `/tmp` and thread-count environment variables.
+- Packaging: a `model-worker` image built from the model folder's `requirements` (keeps torch and xgboost out of
+  the API image), started by the scheduler at 01:00 UTC with a 2 GB limit. It runs only at night (see the RAM budget).
+- Use a writer Redis client with normal timeouts (fixes the 20 ms timeout issue noted in F3).
+
+### M5: Output storage and the risk hook
+- Validate outputs against `output_schema` and store them in the existing `endpoint_daily_model_scores` table (add
+  `model_name` and `model_version` columns), plus ClickHouse `model_outputs`, plus a Parquet archive in MinIO (E5).
+- Generalise `get_cached_ml_detector` to read whichever model is active. The detector name, score scaling and
+  anomaly thresholds come from the manifest, so `RiskAggregator` uses a new model without code changes.
+- Shadow mode: a new model can run with `is_shadow=true` so it is stored and displayed but does not change risk
+  scores until it is promoted.
+
+### M6: Dashboard
+- Add a model status card (active model, version, last run, rows scored, abstained, errors) on the system health
+  page, using `/api/v1/models/active`.
+- The detections page reads class names and score labels from the manifest instead of the hard-coded Model V3
+  scenarios. Show `shadow` or `active` next to each model score.
+
+### M7: Contract tests
+- Add a tiny stub model folder under `tests/fixtures/stub_model/` (a few lines of Python, no ML libraries) that
+  follows the contract. Tests prove: discovery → feature export → run → validation → storage → risk detector →
+  `/api/v1/models/active`. A malformed manifest must be rejected cleanly.
+- **Accept when:** replacing the stub with another folder that has the same contract needs zero server code changes.
+
 ### Not recommended for this server
 
 | Suggestion | Reason |
@@ -397,7 +461,7 @@ These come after the core pipeline fixes. Each is sized for one chat and checked
 **Phase A: make the pipeline score logs (do first)**
 1. **F1 + F16**: score the batch route through a queued risk job, and publish live risk updates
 2. **F2 + F14**: fix the critical-collector and username contract (coordinate with the agent repo)
-3. **F4**: turn the detection pipeline on with config guards
+3. ~~F4~~: deferred by owner
 4. **F12 + F13**: make risk persistence authoritative and harden the reconciler
 
 **Phase B: one dashboard and a safe edge**
@@ -411,7 +475,7 @@ These come after the core pipeline fixes. Each is sized for one chat and checked
 10. **E2**: Prometheus and Grafana
 
 **Phase D: model and storage**
-11. **F3**: daily40 producer, model worker image and nightly scheduler
+11. **Phase M (M1–M7)**: model integration layer, server side only. Split into M1+M2+M7, then M3+M4, then M5+M6.
 12. **E3 + E4**: ClickHouse tuning, critical alerts view and the unified retention policy
 13. **E5**: MinIO cold storage, model output archive and immutable buckets
 
