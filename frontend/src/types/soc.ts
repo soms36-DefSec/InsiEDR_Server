@@ -78,6 +78,22 @@ export const EventSearchResponseSchema = z.object({
 });
 export type EventSearchResponse = z.infer<typeof EventSearchResponseSchema>;
 
+/** GET /api/v1/events/tail: rows committed after `after_seq`, in ingest order. */
+export const EventTailResponseSchema = z.object({
+  items: z.array(SecurityEventSchema),
+  last_seq: z.number().int().nonnegative(),
+  has_more: z.boolean(),
+  watermark: z.number().int().nonnegative(),
+  meta: z
+    .object({
+      query_time_ms: z.number().default(0),
+      data_lag_ms: z.number().default(0),
+      backend: z.string().default('postgres'),
+    })
+    .default({ query_time_ms: 0, data_lag_ms: 0, backend: 'postgres' }),
+});
+export type EventTailResponse = z.infer<typeof EventTailResponseSchema>;
+
 export const HistogramBucketSchema = z.object({
   timestamp: z.string(),
   count: z.number(),

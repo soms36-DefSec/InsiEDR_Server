@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import {
   keepPreviousData,
   useInfiniteQuery,
@@ -13,6 +13,7 @@ import {
   fetchEventDetail,
   fetchEventsFacets,
   fetchEventsHistogram,
+  fetchEventsTail,
   fetchSavedViews,
   saveSavedView,
   searchEvents,
@@ -22,6 +23,7 @@ import type { EventQueryState } from './event.types';
 import type {
   EventDetail,
   EventSearchResponse,
+  EventTailResponse,
   FacetsResponse,
   HistogramResponse,
   SavedView,
@@ -36,13 +38,11 @@ interface EventPageCursorParam {
   timeRange?: { start?: string | null; end?: string | null };
 }
 
-export function useEventSearchQuery(
-  queryState: EventQueryState,
-  options: { enabled?: boolean; pageSize?: number } = {},
-) {
-  const { enabled = true, pageSize = 100 } = options;
-  const frozenRangesRef = useRef(new Map<string, { start?: string | null; end?: string | null }>());
+/** Rows kept in memory by the live prepend before it falls back to a full first-page refresh. */
+export const LIVE_ROW_CAP = 2_000;
+export const LIVE_TAIL_LIMIT = 200;
 
+export function eventSearchQueryKey(queryState: EventQueryState, pageSize = 100) {
   const filterKey = JSON.stringify({
     timePreset: queryState.timePreset,
     startTime: queryState.startTime,
@@ -53,6 +53,15 @@ export function useEventSearchQuery(
     filters: queryState.filters,
     pageSize,
   });
+  return ['events', 'search', filterKey] as const;
+}
+
+export function useEventSearchQuery(
+  queryState: EventQueryState,
+  options: { enabled?: boolean; pageSize?: number } = {},
+) {
+  const { enabled = true, pageSize = 100 } = options;
+  const frozenRangesRef = useRef(new Map<string, { start?: string | null; end?: string | null }>());
 
   return useInfiniteQuery<
     EventSearchResponse,
@@ -61,7 +70,7 @@ export function useEventSearchQuery(
     readonly ['events', 'search', string],
     EventPageCursorParam | undefined
   >({
-    queryKey: ['events', 'search', filterKey] as const,
+    queryKey: eventSearchQueryKey(queryState, pageSize),
     enabled,
     initialPageParam: undefined,
     maxPages: 15,
@@ -122,6 +131,105 @@ export function flattenEventPages(
     }
   }
   return rows;
+}
+
+function compareNewestFirst(a: SecurityEvent, b: SecurityEvent): number {
+  if (a.event_time !== b.event_time) return a.event_time < b.event_time ? 1 : -1;
+  const ai = Number(a.event_id);
+  const bi = Number(b.event_id);
+  if (Number.isFinite(ai) && Number.isFinite(bi)) return bi - ai;
+  return a.event_id < b.event_id ? 1 : a.event_id > b.event_id ? -1 : 0;
+}
+
+/** Highest ingest_seq already reflected in the cached first page (rows shown or the page's snapshot). */
+export function highestShownSeq(data: InfiniteData<EventSearchResponse, unknown> | undefined): number {
+  const first = data?.pages?.[0];
+  if (!first) return 0;
+  let max = first.meta.snapshot_seq || 0;
+  for (const item of first.items) {
+    if (item.ingest_seq > max) max = item.ingest_seq;
+  }
+  return max;
+}
+
+/**
+ * Merge tail rows into the first page of the infinite query, newest first, de-duplicated by event_id.
+ * Returns null when the result would exceed `cap` rows (the caller then does a full refresh instead).
+ */
+export function mergeTailIntoFirstPage(
+  data: InfiniteData<EventSearchResponse, unknown>,
+  tail: EventTailResponse,
+  cap = LIVE_ROW_CAP,
+): InfiniteData<EventSearchResponse, unknown> | null {
+  const [first, ...rest] = data.pages;
+  if (!first) return null;
+  const known = new Set<string>();
+  for (const page of data.pages) for (const item of page.items) known.add(item.event_id);
+  const fresh = tail.items.filter((item) => !known.has(item.event_id));
+  const total = data.pages.reduce((n, p) => n + p.items.length, 0) + fresh.length;
+  if (total > cap) return null;
+  const items = fresh.length ? [...fresh, ...first.items].sort(compareNewestFirst) : first.items;
+  return {
+    ...data,
+    pages: [
+      {
+        ...first,
+        items,
+        meta: {
+          ...first.meta,
+          query_time_ms: tail.meta.query_time_ms,
+          data_lag_ms: fresh.length ? tail.meta.data_lag_ms : first.meta.data_lag_ms,
+          latest_seq: Math.max(first.meta.latest_seq, tail.watermark),
+        },
+      },
+      ...rest,
+    ],
+  };
+}
+
+/**
+ * Live prepend: fetch rows committed after the newest shown sequence and merge them into the cached first page.
+ * Resolves true when applied, false when the caller should fall back to a full refresh (gap, cap, error, or a
+ * view the prepend cannot keep consistent such as oldest-first or several loaded pages).
+ */
+export function useLiveTail(queryState: EventQueryState, pageSize = 100) {
+  const qc = useQueryClient();
+  const tailSeqRef = useRef(new Map<string, number>());
+  const stateRef = useRef(queryState);
+  useEffect(() => {
+    stateRef.current = queryState;
+  }, [queryState]);
+
+  return useCallback(async (): Promise<boolean> => {
+    const state = stateRef.current;
+    if (state.sort !== 'event_time_desc') return false;
+    const key = eventSearchQueryKey(state, pageSize);
+    const keyId = key[2];
+    const data = qc.getQueryData<InfiniteData<EventSearchResponse, unknown>>(key);
+    if (!data || data.pages.length !== 1) return false;
+    const afterSeq = Math.max(highestShownSeq(data), tailSeqRef.current.get(keyId) ?? 0);
+    const body = buildEventSearchBody(state);
+    let tail: EventTailResponse;
+    try {
+      tail = await fetchEventsTail({
+        afterSeq,
+        limit: LIVE_TAIL_LIMIT,
+        filters: body.filters,
+        search: body.search,
+        searchScope: body.search_scope,
+      });
+    } catch {
+      return false;
+    }
+    if (tail.has_more) return false;
+    const current = qc.getQueryData<InfiniteData<EventSearchResponse, unknown>>(key);
+    if (!current || current.pages.length !== 1) return false;
+    const merged = mergeTailIntoFirstPage(current, tail);
+    if (!merged) return false;
+    qc.setQueryData(key, merged);
+    tailSeqRef.current.set(keyId, Math.max(afterSeq, tail.last_seq));
+    return true;
+  }, [qc, pageSize]);
 }
 
 export function useEventHistogram(queryState: EventQueryState, enabled = true) {

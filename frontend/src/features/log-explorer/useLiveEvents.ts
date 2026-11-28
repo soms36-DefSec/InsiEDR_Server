@@ -13,6 +13,11 @@ interface UseLiveEventsOptions {
   loadedPagesCount: number;
   isHistoricalRange: boolean;
   onLiveRefreshNeeded: () => void;
+  /**
+   * Incremental live update (prepend rows from /events/tail). Resolves false when the caller must fall back to
+   * the full refresh (`onLiveRefreshNeeded`), e.g. a gap (`has_more`) or a failed request.
+   */
+  onLiveTail?: () => Promise<boolean>;
   onScrollToTop?: () => void;
 }
 
@@ -21,6 +26,7 @@ export function useLiveEvents({
   loadedPagesCount,
   isHistoricalRange,
   onLiveRefreshNeeded,
+  onLiveTail,
   onScrollToTop,
 }: UseLiveEventsOptions) {
   const qc = useQueryClient();
@@ -32,6 +38,8 @@ export function useLiveEvents({
   const throttleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastRefreshAtRef = useRef<number>(0);
   const hiddenDirtyRef = useRef<boolean>(false);
+  const tailInFlightRef = useRef<boolean>(false);
+  const tailRerunRef = useRef<boolean>(false);
 
   const latestPropsRef = useRef({
     mode,
@@ -40,6 +48,7 @@ export function useLiveEvents({
     selectedEventId,
     isHistoricalRange,
     onLiveRefreshNeeded,
+    onLiveTail,
   });
 
   useEffect(() => {
@@ -50,8 +59,9 @@ export function useLiveEvents({
       selectedEventId,
       isHistoricalRange,
       onLiveRefreshNeeded,
+      onLiveTail,
     };
-  }, [mode, isAtTop, loadedPagesCount, selectedEventId, isHistoricalRange, onLiveRefreshNeeded]);
+  }, [mode, isAtTop, loadedPagesCount, selectedEventId, isHistoricalRange, onLiveRefreshNeeded, onLiveTail]);
 
   const canAutoApply = useCallback(() => {
     const p = latestPropsRef.current;
@@ -66,11 +76,41 @@ export function useLiveEvents({
     );
   }, []);
 
+  /** Apply a live update: the incremental tail when available, else (or on its failure) the full refresh. */
+  const runLiveUpdate = useCallback(() => {
+    const props = latestPropsRef.current;
+    if (!props.onLiveTail) {
+      props.onLiveRefreshNeeded();
+      return;
+    }
+    if (tailInFlightRef.current) {
+      tailRerunRef.current = true;
+      return;
+    }
+    tailInFlightRef.current = true;
+    void (async () => {
+      try {
+        do {
+          tailRerunRef.current = false;
+          const tail = latestPropsRef.current.onLiveTail;
+          const applied = tail ? await tail().catch(() => false) : false;
+          if (!applied) {
+            latestPropsRef.current.onLiveRefreshNeeded();
+            return;
+          }
+        } while (tailRerunRef.current && canAutoApply());
+      } finally {
+        tailInFlightRef.current = false;
+        tailRerunRef.current = false;
+      }
+    })();
+  }, [canAutoApply]);
+
   const scheduleThrottledRefresh = useCallback(() => {
     const elapsed = Date.now() - lastRefreshAtRef.current;
     if (elapsed >= LIVE_THROTTLE_MS && !throttleTimerRef.current) {
       lastRefreshAtRef.current = Date.now();
-      latestPropsRef.current.onLiveRefreshNeeded();
+      runLiveUpdate();
       return;
     }
     if (!throttleTimerRef.current) {
@@ -79,11 +119,11 @@ export function useLiveEvents({
         throttleTimerRef.current = null;
         if (canAutoApply()) {
           lastRefreshAtRef.current = Date.now();
-          latestPropsRef.current.onLiveRefreshNeeded();
+          runLiveUpdate();
         }
       }, waitMs);
     }
-  }, [canAutoApply]);
+  }, [canAutoApply, runLiveUpdate]);
 
   const reconcileWatermark = useCallback(async () => {
     try {

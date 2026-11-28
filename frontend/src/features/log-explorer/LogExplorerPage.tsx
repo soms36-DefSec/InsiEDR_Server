@@ -14,6 +14,7 @@ import {
   useEventFacets,
   useEventHistogram,
   useEventSearchQuery,
+  useLiveTail,
 } from './useEventQuery';
 import { useLiveEvents } from './useLiveEvents';
 import { LogToolbar } from './LogToolbar';
@@ -69,12 +70,14 @@ export const LogExplorerPage: React.FC = () => {
   const triggerLiveRefresh = useCallback(() => {
     void refetchSearch();
   }, [refetchSearch]);
+  const applyLiveTail = useLiveTail(queryState);
 
   const live = useLiveEvents({
     isAtTop,
     loadedPagesCount,
     isHistoricalRange: queryState.timePreset === 'custom',
     onLiveRefreshNeeded: triggerLiveRefresh,
+    onLiveTail: applyLiveTail,
     onScrollToTop: handleScrollToTop,
   });
 
@@ -199,6 +202,8 @@ export const LogExplorerPage: React.FC = () => {
           onApplySavedView={handleApplySavedView}
           onRefreshNow={triggerLiveRefresh}
           isFetching={searchQuery.isFetching}
+          queryTimeMs={firstPage?.meta.query_time_ms}
+          dataLagMs={firstPage?.meta.data_lag_ms}
           showTimeline={showTimeline}
           onToggleTimeline={() => setShowTimeline((s) => !s)}
         />

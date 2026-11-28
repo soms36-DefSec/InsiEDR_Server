@@ -6,6 +6,7 @@ import {
   EndpointsResponseSchema,
   EventDetailSchema,
   EventSearchResponseSchema,
+  EventTailResponseSchema,
   ExportCreateResponseSchema,
   ExportStatusResponseSchema,
   FacetsResponseSchema,
@@ -22,6 +23,7 @@ import {
   type EndpointsResponse,
   type EventDetail,
   type EventSearchResponse,
+  type EventTailResponse,
   type ExportCreateResponse,
   type ExportStatusResponse,
   type FacetsResponse,
@@ -198,6 +200,38 @@ export async function searchEvents(
     signal,
     timeoutMs: TIMEOUT_CONFIG.SEARCH_MS,
     schema: EventSearchResponseSchema,
+  });
+}
+
+export interface EventTailParams {
+  afterSeq: number;
+  limit?: number;
+  filters?: EventSearchRequestBody['filters'];
+  search?: string;
+  searchScope?: EventSearchRequestBody['search_scope'];
+}
+
+/** Rows committed after `afterSeq` (same filters as search, no time range); used by the live prepend. */
+export async function fetchEventsTail(params: EventTailParams, signal?: AbortSignal): Promise<EventTailResponse> {
+  const qs = new URLSearchParams();
+  qs.set('after_seq', String(Math.max(0, Math.floor(params.afterSeq))));
+  qs.set('limit', String(params.limit ?? 200));
+  const f = params.filters ?? {};
+  for (const v of f.event_types ?? []) qs.append('event_types', v);
+  for (const v of f.endpoint_ids ?? []) qs.append('endpoint_ids', v);
+  for (const v of f.statuses ?? []) qs.append('statuses', v);
+  if (f.severity_min) qs.set('severity_min', String(f.severity_min));
+  if (f.user_name) qs.set('user_name', f.user_name);
+  if (f.hostname) qs.set('hostname', f.hostname);
+  if (f.process_name) qs.set('process_name', f.process_name);
+  if (params.search) {
+    qs.set('search', params.search);
+    qs.set('search_scope', params.searchScope ?? 'metadata');
+  }
+  return requestJson(`/api/v1/events/tail?${qs.toString()}`, {
+    signal,
+    timeoutMs: TIMEOUT_CONFIG.SEARCH_MS,
+    schema: EventTailResponseSchema,
   });
 }
 

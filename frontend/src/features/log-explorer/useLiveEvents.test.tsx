@@ -1,4 +1,4 @@
-import { act, renderHook } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -129,5 +129,87 @@ describe('useLiveEvents state machine', () => {
 
     expect(onRefresh).not.toHaveBeenCalled();
     expect(useWorkspaceStore.getState().pendingEvents).toBe(5);
+  });
+  const telemetryMsg = (sequence: number): WSMessage => ({
+    version: 1,
+    type: 'telemetry.available',
+    sequence,
+    scope: 'tenant',
+    tenant_id: 't1',
+    server_time: '2026-11-25T10:00:02Z',
+    committed_events: 3,
+    watermark: `commit-${sequence}`,
+  });
+
+  it('uses the incremental tail instead of a full refresh when live mode can auto-apply', async () => {
+    const onRefresh = vi.fn();
+    const onTail = vi.fn().mockResolvedValue(true);
+    renderHook(
+      () =>
+        useLiveEvents({
+          isAtTop: true,
+          loadedPagesCount: 1,
+          isHistoricalRange: false,
+          onLiveRefreshNeeded: onRefresh,
+          onLiveTail: onTail,
+        }),
+      { wrapper: makeWrapper() },
+    );
+
+    act(() => {
+      listener?.(telemetryMsg(20));
+    });
+
+    await waitFor(() => expect(onTail).toHaveBeenCalledTimes(1));
+    expect(onRefresh).not.toHaveBeenCalled();
+    expect(useWorkspaceStore.getState().pendingEvents).toBe(0);
+  });
+
+  it('falls back to the full refresh when the tail reports a gap or fails', async () => {
+    const onRefresh = vi.fn();
+    const onTail = vi.fn().mockResolvedValue(false);
+    renderHook(
+      () =>
+        useLiveEvents({
+          isAtTop: true,
+          loadedPagesCount: 1,
+          isHistoricalRange: false,
+          onLiveRefreshNeeded: onRefresh,
+          onLiveTail: onTail,
+        }),
+      { wrapper: makeWrapper() },
+    );
+
+    act(() => {
+      listener?.(telemetryMsg(21));
+    });
+
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    expect(onTail).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the pending pill and skips the tail while the user has a row open', () => {
+    useWorkspaceStore.setState({ selectedEventId: '42' });
+    const onRefresh = vi.fn();
+    const onTail = vi.fn().mockResolvedValue(true);
+    renderHook(
+      () =>
+        useLiveEvents({
+          isAtTop: true,
+          loadedPagesCount: 1,
+          isHistoricalRange: false,
+          onLiveRefreshNeeded: onRefresh,
+          onLiveTail: onTail,
+        }),
+      { wrapper: makeWrapper() },
+    );
+
+    act(() => {
+      listener?.(telemetryMsg(22));
+    });
+
+    expect(onTail).not.toHaveBeenCalled();
+    expect(onRefresh).not.toHaveBeenCalled();
+    expect(useWorkspaceStore.getState().pendingEvents).toBe(3);
   });
 });

@@ -27,8 +27,17 @@ export interface LogToolbarProps {
   onApplySavedView: (view: SavedView) => void;
   onRefreshNow: () => void;
   isFetching: boolean;
+  /** Latest live query time (search or tail) and ingest lag, from the first page's meta. */
+  queryTimeMs?: number;
+  dataLagMs?: number;
   showTimeline?: boolean;
   onToggleTimeline?: () => void;
+}
+
+function formatMs(ms: number): string {
+  if (ms < 1_000) return `${Math.round(ms)} ms`;
+  if (ms < 60_000) return `${(ms / 1_000).toFixed(1)} s`;
+  return `${Math.round(ms / 60_000)} min`;
 }
 
 const TIME_PRESETS: Array<{ value: TimePreset; label: string }> = [
@@ -47,6 +56,8 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
   onApplySavedView,
   onRefreshNow,
   isFetching,
+  queryTimeMs,
+  dataLagMs,
   showTimeline = true,
   onToggleTimeline,
 }) => {
@@ -222,6 +233,17 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
         >
           Refresh
         </Button>
+
+        {queryTimeMs !== undefined && (
+          <span
+            className="whitespace-nowrap font-mono text-[11px] text-neutral-600"
+            title="Last live query time and ingest lag of the newest row"
+            data-testid="toolbar-live-stats"
+          >
+            {formatMs(queryTimeMs)} query
+            {dataLagMs !== undefined ? ` · ${formatMs(dataLagMs)} lag` : ''}
+          </span>
+        )}
 
         <div className="relative">
           <Button
