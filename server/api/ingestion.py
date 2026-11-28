@@ -689,6 +689,10 @@ async def register_agent(
         logger.warning("Refused agent registration for %s from %s: %s", endpoint_id, client_ip, status)
         return JSONResponse({"ok": False, "error": message, "outcome": status}, status_code=status_code)
 
+    # Unauthenticated callers get 401 before any storage availability detail is revealed.
+    if config.agent_auth_enforced and not enrollment_ok and not agent_token:
+        return await _refuse(401, "refused_unauthenticated", "Registration needs the enrollment token or the agent's current token")
+
     if storage is None or not hasattr(storage, "register_agent_credential"):
         return JSONResponse({"ok": False, "error": "credential storage unavailable"}, status_code=503)
 
