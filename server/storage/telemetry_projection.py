@@ -19,7 +19,21 @@ PROJECTION_COLUMNS: tuple[str, ...] = (
     "event_action",
     "process_name",
     "summary_preview",
+    "file_path",
+    "dest_ip",
+    "file_hash",
+    "process_guid",
+    "usb_device_id",
 )
+
+# Column widths in migration 023; values are truncated to fit so rows stay small.
+DETAIL_COLUMN_LIMITS: dict[str, int] = {
+    "file_path": 1024,
+    "dest_ip": 128,
+    "file_hash": 128,
+    "process_guid": 128,
+    "usb_device_id": 256,
+}
 
 SUMMARY_PREVIEW_MAX = 240
 
@@ -65,6 +79,10 @@ def project_collector_row(
         "event_action": str(fields["event_action"] or "observe")[:64],
         "process_name": str(fields["process_name"] or ""),
         "summary_preview": preview[:SUMMARY_PREVIEW_MAX],
+        **{
+            col: (str(fields.get(col) or "")[:limit] or None)
+            for col, limit in DETAIL_COLUMN_LIMITS.items()
+        },
     }
 
 

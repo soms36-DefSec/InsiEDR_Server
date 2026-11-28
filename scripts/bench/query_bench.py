@@ -102,7 +102,8 @@ def _seed_sqlite(rows: int) -> sqlite3.Connection:
             id INTEGER PRIMARY KEY AUTOINCREMENT, payload_id TEXT, agent_id TEXT, collector TEXT,
             collector_collected_at TEXT, hostname TEXT, status TEXT, payload_json TEXT, tenant_id TEXT,
             ingest_seq INTEGER, event_time TEXT, ingested_at TEXT, username TEXT, severity INTEGER,
-            event_action TEXT, process_name TEXT, summary_preview TEXT
+            event_action TEXT, process_name TEXT, summary_preview TEXT, file_path TEXT, dest_ip TEXT,
+            file_hash TEXT, process_guid TEXT, usb_device_id TEXT
         );
         CREATE INDEX idx_cr_tenant_time ON collector_results (tenant_id, collector_collected_at DESC, id DESC);
         CREATE INDEX idx_cr_tenant_event_time ON collector_results (tenant_id, event_time DESC, id DESC);
@@ -127,12 +128,14 @@ def _seed_sqlite(rows: int) -> sqlite3.Connection:
                                   ingested_at=ts)
         cr_rows.append((pid, f"ep-{seq % 25}", cname, ts, f"WIN-{seq % 25}", status, json.dumps(payload), tid, seq,
                         p["event_time"], p["ingested_at"], p["username"], p["severity"], p["event_action"],
-                        p["process_name"], p["summary_preview"]))
+                        p["process_name"], p["summary_preview"], p["file_path"], p["dest_ip"], p["file_hash"],
+                        p["process_guid"], p["usb_device_id"]))
     conn.executemany("INSERT INTO raw_payloads VALUES (?, ?, ?, ?)", rp_rows)
     conn.executemany(
         "INSERT INTO collector_results (payload_id, agent_id, collector, collector_collected_at, hostname, status, "
         "payload_json, tenant_id, ingest_seq, event_time, ingested_at, username, severity, event_action, "
-        "process_name, summary_preview) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "process_name, summary_preview, file_path, dest_ip, file_hash, process_guid, usb_device_id) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         cr_rows,
     )
     conn.commit()
@@ -170,7 +173,7 @@ def _seed_postgres(dsn: str, rows: int, batch: int = 100_000) -> None:
                     INSERT INTO collector_results (
                         payload_id, agent_id, collector, collector_collected_at, hostname, status, payload_json,
                         tenant_id, ingest_seq, event_time, ingested_at, username, severity, event_action,
-                        process_name, summary_preview
+                        process_name, summary_preview, dest_ip
                     )
                     SELECT 'bench-' || g, 'ep-' || (g % 25),
                            (ARRAY['process-watcher','network','usb-monitor','file-integrity-monitor','logon',
@@ -178,7 +181,8 @@ def _seed_postgres(dsn: str, rows: int, batch: int = 100_000) -> None:
                            ts, 'WIN-' || (g % 25), CASE WHEN g % 97 = 0 THEN 'warning' ELSE 'success' END,
                            jsonb_build_object('process_name', 'proc' || (g % 50) || '.exe', 'pid', g % 30000),
                            %s, nextval('insiedr_ingest_seq'), ts, ts, 'user' || (g % 40), 10, 'observe',
-                           'proc' || (g % 50) || '.exe', 'Process: proc' || (g % 50) || '.exe'
+                           'proc' || (g % 50) || '.exe', 'Process: proc' || (g % 50) || '.exe',
+                           '10.0.' || (g % 255) || '.' || (g % 7)
                     FROM (
                         SELECT g, now() - make_interval(secs => (%s - g) * 0.05) AS ts
                         FROM generate_series(%s, %s) AS g

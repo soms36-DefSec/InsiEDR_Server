@@ -428,8 +428,9 @@ efficiently on the 16 GB HDD host. The model is out of scope here.
 > per-partition `CONCURRENTLY` SQL for large tables. Until the backfill finishes, search orders by
 > `COALESCE(event_time, collector_collected_at)` (correct, no index); the server re-checks once a minute.
 > Event-type filters use the agent's real collector names (`filter_compiler.KNOWN_COLLECTOR_NAMES`); an unlisted
-> new collector name is not matched until it is added. List rows no longer carry payload-derived
-> `file_path`/`dest_ip`/`file_hash`/`process_guid`/`usb_device_id` (null); the detail endpoint still returns them.
+> new collector name is not matched until it is added. The table's detail fields are projected too (follow-up):
+> `file_path varchar(1024)`, `dest_ip varchar(128)`, `file_hash varchar(128)`, `process_guid varchar(128)`,
+> `usb_device_id varchar(256)`, so list rows keep showing them without reading `payload_json`.
 > Benchmark (`scripts/bench/query_bench.py`, SQLite in-memory, 100k rows, 15 iterations): first page p95
 > 317 ms before → 176 ms after, event-type filtered 109 ms, tail 4 ms. SQLite still sorts by an expression, so
 > this mostly shows the removed join and JSON parsing. **PostgreSQL p95 is unmeasured** (no PostgreSQL in the
@@ -485,6 +486,21 @@ efficiently on the 16 GB HDD host. The model is out of scope here.
 > 2,000 rows. `EventTable` was already virtualized (`@tanstack/react-virtual`). The toolbar shows query time and
 > ingest lag. `fetchEventsTail` + `EventTailResponseSchema` added; tests in `liveTail.test.tsx` and
 > `useLiveEvents.test.tsx`. The 2 s end-to-end check needs the running stack.
+>
+> **Deploy steps for L1 + L5 (SASTRA VM):**
+> 1. Build the dashboard on the host. `docker-compose.yml` bind-mounts the host's `./server/dashboard/dist` over
+>    the image's built dashboard (F17), so the image build alone does not update it:
+>    `cd frontend && npm ci && npm run build && cd ..`
+> 2. `docker compose up -d --build`. Migration 023 runs at backend startup. Adding the columns is metadata-only,
+>    but the two `CREATE INDEX` statements on the partitioned parent block inserts into `collector_results` while
+>    they build (seconds to minutes at lab scale). For a much larger table, first run
+>    `docker compose exec backend python scripts/backfill_collector_projection.py --print-concurrent-index-sql`
+>    and apply the printed SQL with psql before step 2.
+> 3. Backfill old rows (resumable; 5,000-row batches with a pause; safe while ingesting):
+>    `docker compose exec backend python scripts/backfill_collector_projection.py --status`, then
+>    `docker compose exec backend python scripts/backfill_collector_projection.py`
+>    (gentler on the HDD: `--batch-size 2000 --sleep 1.0`). Search switches to the indexed path by itself
+>    within a minute of the backfill finishing.
 - Live mode calls `/events/tail?after_seq=<last>` on each `telemetry.available` and **prepends** the new rows,
   instead of refetching the page.
   - Keep the existing "N new events" pill when the user has scrolled away or opened a row.

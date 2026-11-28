@@ -24,7 +24,8 @@ BETA = "tenant-beta"
 def _add_projection_columns(conn: sqlite3.Connection) -> None:
     for ddl in (
         "event_time TEXT", "ingested_at TEXT", "username TEXT", "severity INTEGER",
-        "event_action TEXT", "process_name TEXT", "summary_preview TEXT",
+        "event_action TEXT", "process_name TEXT", "summary_preview TEXT", "file_path TEXT", "dest_ip TEXT",
+        "file_hash TEXT", "process_guid TEXT", "usb_device_id TEXT",
     ):
         conn.execute(f"ALTER TABLE collector_results ADD COLUMN {ddl}")
     # Match the production constraints the insert path relies on (ON CONFLICT targets, outbox columns).
@@ -170,6 +171,48 @@ def test_insert_time_projection_populates_columns(l1_env):
     assert action == "create"
     assert pname == "powershell.exe"
     assert preview == "Process: powershell.exe (PID: 77)"
+
+
+def test_detail_columns_projected_and_returned_by_search_and_tail(l1_env):
+    client, storage, conn = l1_env
+    _ingest(storage, payload_id="p-det-1", tenant=ALPHA, collectors=[
+        {"collector": "network", "status": "success",
+         "payload": {"dest_ip": "10.1.2.3", "port": 443, "process_guid": "{abc}"}},
+        {"collector": "file-integrity-monitor", "status": "success",
+         "payload": {"path": "C:/secret/plan.docx", "sha256": "f" * 64}},
+        {"collector": "usb-monitor", "status": "success", "payload": {"device_id": "USB\VID_0951"}},
+    ])
+    rows = conn.execute(
+        "SELECT collector, file_path, dest_ip, file_hash, process_guid, usb_device_id FROM collector_results "
+        "WHERE payload_id = 'p-det-1' ORDER BY id"
+    ).fetchall()
+    assert rows == [
+        ("network", None, "10.1.2.3", None, "{abc}", None),
+        ("file-integrity-monitor", "C:/secret/plan.docx", None, "f" * 64, None, None),
+        ("usb-monitor", None, None, None, None, "USB\VID_0951"),
+    ]
+
+    def by_type(items):
+        return {i["event_type"]: i for i in items}
+
+    search = by_type(client.post("/api/v1/events/search", json={}, headers=H_ALPHA).json()["items"])
+    tail = by_type(client.get("/api/v1/events/tail", params={"after_seq": 0}, headers=H_ALPHA).json()["items"])
+    for items in (search, tail):
+        assert items["network"]["dest_ip"] == "10.1.2.3"
+        assert items["network"]["process_guid"] == "{abc}"
+        assert items["file-integrity-monitor"]["file_path"] == "C:/secret/plan.docx"
+        assert items["file-integrity-monitor"]["file_hash"] == "f" * 64
+        assert items["usb-monitor"]["usb_device_id"] == "USB\VID_0951"
+        assert items["usb-monitor"]["dest_ip"] is None
+
+
+def test_detail_columns_are_bounded():
+    proj = project_collector_row("file", "success", {"file_path": "x" * 5000, "hash": "h" * 500,
+                                                     "device_name": "d" * 900})
+    assert len(proj["file_path"]) <= 1024
+    assert len(proj["file_hash"]) <= 128
+    assert len(proj["usb_device_id"]) <= 256
+    assert proj["dest_ip"] is None
 
 
 def test_insert_time_projection_respects_plaintext_policy(l1_env, monkeypatch):
@@ -390,7 +433,8 @@ def test_backfill_script_fills_old_rows_in_batches_and_resumes():
         CREATE TABLE collector_results (
             id INTEGER PRIMARY KEY AUTOINCREMENT, payload_id TEXT, collector TEXT, collector_collected_at TEXT,
             status TEXT, payload_json TEXT, event_time TEXT, ingested_at TEXT, username TEXT, severity INTEGER,
-            event_action TEXT, process_name TEXT, summary_preview TEXT
+            event_action TEXT, process_name TEXT, summary_preview TEXT, file_path TEXT, dest_ip TEXT,
+            file_hash TEXT, process_guid TEXT, usb_device_id TEXT
         );
         """
     )
@@ -400,7 +444,8 @@ def test_backfill_script_fills_old_rows_in_batches_and_resumes():
         conn.execute(
             "INSERT INTO collector_results (payload_id, collector, collector_collected_at, status, payload_json) "
             "VALUES (?, 'process-watcher', ?, 'success', ?)",
-            (pid, None if n == 3 else f"2026-11-01T00:00:{n:02d}Z", json.dumps({"process_name": f"p{n}.exe"})),
+            (pid, None if n == 3 else f"2026-11-01T00:00:{n:02d}Z",
+             json.dumps({"process_name": f"p{n}.exe", "dest_ip": f"10.0.0.{n}"})),
         )
     conn.commit()
     assert pending_count(conn) == 23
@@ -418,6 +463,7 @@ def test_backfill_script_fills_old_rows_in_batches_and_resumes():
         "SELECT event_time, username, process_name, summary_preview, severity FROM collector_results WHERE id = 1"
     ).fetchone()
     assert row == ("2026-11-01T00:00:00Z", "user0", "p0.exe", "Process: p0.exe", 10)
+    assert conn.execute("SELECT dest_ip, file_path FROM collector_results WHERE id = 6").fetchone() == ("10.0.0.5", None)
     # No collected_at: falls back to raw_payloads.received_at, never NULL.
     assert conn.execute("SELECT event_time FROM collector_results WHERE id = 4").fetchone()[0] == "2026-11-01T00:00:05Z"
     conn.close()

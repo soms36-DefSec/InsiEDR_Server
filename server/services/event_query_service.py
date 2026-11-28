@@ -551,7 +551,8 @@ class EventQueryService:
             "cr.id AS event_id, cr.payload_id, cr.agent_id, cr.collector, "
             f"{ts_expr} AS event_time, COALESCE(cr.ingested_at, {ts_expr}) AS ingest_time, "
             f"{seq_select}, cr.hostname, COALESCE(cr.username, '') AS username, cr.status, "
-            "cr.severity, cr.event_action, cr.process_name, cr.summary_preview"
+            "cr.severity, cr.event_action, cr.process_name, cr.summary_preview, "
+            "cr.file_path, cr.dest_ip, cr.file_hash, cr.process_guid, cr.usb_device_id"
         )
 
     @staticmethod
@@ -586,12 +587,11 @@ class EventQueryService:
             "event_action": str(event_action or "observe"),
             "severity": int(severity),
             "process_name": str(row.get("process_name") or ""),
-            # Payload-derived detail fields are not projected; the detail endpoint returns them.
-            "file_path": None,
-            "dest_ip": None,
-            "file_hash": None,
-            "process_guid": None,
-            "usb_device_id": None,
+            "file_path": row.get("file_path") or None,
+            "dest_ip": row.get("dest_ip") or None,
+            "file_hash": row.get("file_hash") or None,
+            "process_guid": row.get("process_guid") or None,
+            "usb_device_id": row.get("usb_device_id") or None,
             "correlation_id": pid or None,
             "status": status,
             "summary_preview": str(summary or ""),

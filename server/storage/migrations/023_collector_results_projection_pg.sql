@@ -25,6 +25,12 @@ ALTER TABLE collector_results ADD COLUMN IF NOT EXISTS severity SMALLINT;
 ALTER TABLE collector_results ADD COLUMN IF NOT EXISTS event_action TEXT;
 ALTER TABLE collector_results ADD COLUMN IF NOT EXISTS process_name TEXT;
 ALTER TABLE collector_results ADD COLUMN IF NOT EXISTS summary_preview VARCHAR(240);
+-- Detail fields the Log Explorer table shows (file path, destination IP, hash, ...). Bounded; NULL when absent.
+ALTER TABLE collector_results ADD COLUMN IF NOT EXISTS file_path VARCHAR(1024);
+ALTER TABLE collector_results ADD COLUMN IF NOT EXISTS dest_ip VARCHAR(128);
+ALTER TABLE collector_results ADD COLUMN IF NOT EXISTS file_hash VARCHAR(128);
+ALTER TABLE collector_results ADD COLUMN IF NOT EXISTS process_guid VARCHAR(128);
+ALTER TABLE collector_results ADD COLUMN IF NOT EXISTS usb_device_id VARCHAR(256);
 
 -- Safety net for writers other than the main storage path (scripts, older app builds during a rolling
 -- restart): event_time is never NULL for new rows.

@@ -10,10 +10,10 @@ between batches so the HDD on the SASTRA VM is not saturated.
 * Until it finishes, the Log Explorer search uses ``COALESCE(event_time, collector_collected_at)`` (correct, but it
   cannot use the new index). The server re-checks once a minute and switches to the fast path by itself.
 
-Usage on the VM (inside the server container, which has INSIEDR_DATABASE_DSN set):
-    docker compose exec server python scripts/backfill_collector_projection.py --status
-    docker compose exec server python scripts/backfill_collector_projection.py
-    docker compose exec server python scripts/backfill_collector_projection.py --batch-size 2000 --sleep 1.0
+Usage on the VM (inside the backend container, which has INSIEDR_DATABASE_DSN set):
+    docker compose exec backend python scripts/backfill_collector_projection.py --status
+    docker compose exec backend python scripts/backfill_collector_projection.py
+    docker compose exec backend python scripts/backfill_collector_projection.py --batch-size 2000 --sleep 1.0
 
 For a very large table, print SQL that pre-creates the migration 023 indexes per partition with CONCURRENTLY
 (run it with psql before deploying, so the migration's plain CREATE INDEX IF NOT EXISTS becomes a no-op):
@@ -140,6 +140,11 @@ def backfill_batch(conn: Any, batch_size: int = DEFAULT_BATCH_SIZE, after_id: in
             proj["event_action"],
             proj["process_name"],
             proj["summary_preview"],
+            proj["file_path"],
+            proj["dest_ip"],
+            proj["file_hash"],
+            proj["process_guid"],
+            proj["usb_device_id"],
             row_id,
         )
         if cca is None:
@@ -149,7 +154,8 @@ def backfill_batch(conn: Any, batch_size: int = DEFAULT_BATCH_SIZE, after_id: in
 
     set_sql = (
         f"UPDATE collector_results SET event_time = {ph}, ingested_at = {ph}, username = {ph}, severity = {ph}, "
-        f"event_action = {ph}, process_name = {ph}, summary_preview = {ph} "
+        f"event_action = {ph}, process_name = {ph}, summary_preview = {ph}, file_path = {ph}, dest_ip = {ph}, "
+        f"file_hash = {ph}, process_guid = {ph}, usb_device_id = {ph} "
     )
     # The partition key in the WHERE clause lets PostgreSQL prune to one partition per statement.
     upd_with = set_sql + f"WHERE id = {ph} AND collector_collected_at = {ph} AND event_time IS NULL"
@@ -220,7 +226,8 @@ def concurrent_index_sql(conn: Any) -> list[str]:
         cur.close()
     cols = (
         "event_time TIMESTAMPTZ", "ingested_at TIMESTAMPTZ", "username TEXT", "severity SMALLINT",
-        "event_action TEXT", "process_name TEXT", "summary_preview VARCHAR(240)",
+        "event_action TEXT", "process_name TEXT", "summary_preview VARCHAR(240)", "file_path VARCHAR(1024)",
+        "dest_ip VARCHAR(128)", "file_hash VARCHAR(128)", "process_guid VARCHAR(128)", "usb_device_id VARCHAR(256)",
     )
     stmts = [f"ALTER TABLE collector_results ADD COLUMN IF NOT EXISTS {c};" for c in cols]
     indexes = (
