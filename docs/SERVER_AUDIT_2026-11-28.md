@@ -393,6 +393,7 @@ to telemetry, storage and the dashboard **without server code changes**. The ser
 prepares inputs, runs the model in isolation, validates outputs, stores them and displays them.
 
 ### M1: Model package contract (`docs/MODEL_INTEGRATION_CONTRACT.md` + `model.json`)
+> **Status: M1 done in a2680be** (branch `feat/model-integration-m1`): contract doc, `server/models/model_manifest.schema.json`, `server/models/manifest.py`, `server/models/outputs.py` and `model/model.json` for Model V3.
 - Define what every model folder must contain:
   - `model.json`, a manifest: `name`, `version`, `contract_version`, `entrypoint` (for example `predict.py`),
     `cadence` (`daily` or `per_batch`), `input_schema` (feature names, types, units, required/optional), `output_schema`
@@ -404,6 +405,7 @@ prepares inputs, runs the model in isolation, validates outputs, stores them and
 - Add an adapter manifest for the current Model V3 folder so it keeps working unchanged.
 
 ### M2: Model registry and loader (`server/models/registry.py`)
+> **Status: M2 done in 98344af**: registry, migration `022_model_registry_pg.sql`, startup discovery, `GET /api/v1/models` and `/api/v1/models/active`. The `ml_worker.py` / `ml_cache.py` constants are not replaced yet (TODOs point to M4/M5).
 - On startup and on demand, discover the folder at `INSIEDR_MODEL_DIR` (default `/app/model`). Validate `model.json`
   and file hashes, and record the model in a new `model_registry` table (name, version, hash, status, last run).
 - Expose `GET /api/v1/models` and `GET /api/v1/models/active` for the dashboard. On a validation failure,
@@ -440,6 +442,7 @@ prepares inputs, runs the model in isolation, validates outputs, stores them and
   scenarios. Show `shadow` or `active` next to each model score.
 
 ### M7: Contract tests
+> **Status: M7 done in 8ba6107**: `tests/fixtures/stub_model/` and `tests/test_model_registry.py` (discovery, V3 manifest, API, stub run and output validation). The feature export, storage and risk-detector steps are covered when M3 to M5 land.
 - Add a tiny stub model folder under `tests/fixtures/stub_model/` (a few lines of Python, no ML libraries) that
   follows the contract. Tests prove: discovery → feature export → run → validation → storage → risk detector →
   `/api/v1/models/active`. A malformed manifest must be rejected cleanly.
