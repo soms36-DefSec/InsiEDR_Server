@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from typing import Literal
 
 import anyio
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
+from pydantic import ValidationError as PydanticValidationError
 
 from server.api.deps import OperatorPrincipal, get_storage, require_operator
-from server.services.event_query_service import EventQueryService
+from server.api.errors import ValidationError
+from server.services.event_query_service import TAIL_MAX_LIMIT, EventQueryService
 from server.services.filter_compiler import EventAggregateRequest, EventSearchRequest
 from server.services.query_scheduler import query_scheduler
 from server.storage.watermark import read_tenant_watermark
@@ -82,6 +85,46 @@ async def events_watermark(
     operator: OperatorPrincipal = Depends(require_operator("events:read")),
 ):
     return await anyio.to_thread.run_sync(lambda: read_tenant_watermark(storage, operator.tenant_id))
+
+
+@router.get("/tail")
+async def events_tail(
+    request: Request,
+    after_seq: int = Query(0, ge=0),
+    limit: int = Query(200, ge=1, le=TAIL_MAX_LIMIT),
+    event_types: list[str] = Query(default_factory=list, max_length=32),
+    endpoint_ids: list[str] = Query(default_factory=list, max_length=100),
+    statuses: list[str] = Query(default_factory=list, max_length=16),
+    severity_min: int = Query(0, ge=0, le=100),
+    user_name: str | None = Query(None, max_length=128),
+    hostname: str | None = Query(None, max_length=128),
+    process_name: str | None = Query(None, max_length=128),
+    search: str = Query("", max_length=256),
+    search_scope: Literal["metadata", "payload"] = "metadata",
+    storage=Depends(get_storage),
+    operator: OperatorPrincipal = Depends(require_operator("events:read")),
+):
+    """Rows committed after ``after_seq`` (ingest order), with the same filters as /search minus the time range."""
+    try:
+        req = EventSearchRequest(
+            filters={
+                "event_types": event_types,
+                "endpoint_ids": endpoint_ids,
+                "statuses": statuses,
+                "severity_min": severity_min,
+                "user_name": user_name,
+                "hostname": hostname,
+                "process_name": process_name,
+            },
+            search=search,
+            search_scope=search_scope,
+        )
+    except PydanticValidationError as exc:
+        raise ValidationError(str(exc), status_code=422) from exc
+    service = EventQueryService(storage)
+    return await _run_cancellable(
+        request, storage, lambda: service.tail_events(operator, req, after_seq=after_seq, limit=limit)
+    )
 
 
 @router.get("/{event_id}")

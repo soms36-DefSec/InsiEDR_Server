@@ -57,6 +57,53 @@ EVENT_TYPE_COLLECTOR_TERMS: dict[str, tuple[str, ...]] = {
 }
 
 
+# Collector names the agents actually send (Rust CollectorId::as_str in InsiEDR_agent/src/collectors/mod.rs, the
+# Python collectors' `name`, and older names still present in stored data). Event-type filters are compiled to an
+# exact `collector IN (...)` list: every known name containing one of the EVENT_TYPE_COLLECTOR_TERMS substrings
+# (case-insensitive, the old LIKE semantics) plus the bare term. A new collector name that is not listed here is
+# not matched by an event-type filter until it is added.
+_KNOWN_COLLECTOR_BASE_NAMES: tuple[str, ...] = (
+    # Rust agent
+    "logon", "network", "devices", "http", "keystroke-collector", "activity-monitor", "clipboard-monitor",
+    "named-pipe-monitor", "driver-monitor", "persistence-monitor", "decoy-monitor", "usn-monitor",
+    "process-watcher", "file-integrity-monitor", "short-Term_EDR_Feature", "email-monitor", "dns-monitor",
+    "lsass-monitor", "wmi-activity", "memory-scanner", "ioa-alerts", "sensor-health", "window-summary",
+    "data-movement", "print-monitor",
+    # Python agent
+    "browser-history", "computed-meta-features", "file-resilience", "file-scanner", "integrity-monitor",
+    "network-monitor", "port-monitor", "process-events", "session-monitor", "usb-monitor", "wmi-integrity",
+    "devices-feature", "file-feature", "http-feature", "insiedr-clipboard-monitor", "insiedr-process-events",
+    # Legacy / generic names seen in stored data and fixtures
+    "tamper", "process", "file", "usb", "device", "dns", "memory", "driver", "registry", "auth", "browser",
+    "keystroke", "clipboard", "persistence", "wmi", "usn", "decoy", "lsass", "file-monitor", "auth-monitor",
+    "process-monitor", "file-collector", "device-collector", "registry-monitor", "auth-burst",
+)
+
+
+def _known_collector_names() -> tuple[str, ...]:
+    names: list[str] = []
+    for base in _KNOWN_COLLECTOR_BASE_NAMES:
+        for variant in (base, base.replace("-", "_"), base.replace("_", "-")):
+            if variant not in names:
+                names.append(variant)
+    return tuple(names)
+
+
+KNOWN_COLLECTOR_NAMES: tuple[str, ...] = _known_collector_names()
+
+
+def collector_names_for_event_type(event_type: str) -> tuple[str, ...]:
+    """Exact collector names matching an event-type filter (see KNOWN_COLLECTOR_NAMES)."""
+    terms = EVENT_TYPE_COLLECTOR_TERMS.get(event_type, (event_type,))
+    out: list[str] = []
+    for term in terms:
+        t = term.lower()
+        for name in (term, *KNOWN_COLLECTOR_NAMES):
+            if t in name.lower() and name not in out:
+                out.append(name)
+    return tuple(out)
+
+
 class TimeRangeInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

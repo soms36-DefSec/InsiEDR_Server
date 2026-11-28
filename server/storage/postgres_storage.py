@@ -12,6 +12,7 @@ from typing import Any
 
 from server.storage.base import BaseStorage
 from server.storage.migration_runner import apply_migrations_dir
+from server.storage.telemetry_projection import PROJECTION_COLUMNS as PROJECTION_COLUMNS_FOR_INSERT
 
 import psycopg2
 from psycopg2.pool import ThreadedConnectionPool, PoolError
@@ -551,6 +552,31 @@ class PostgresStorage(BaseStorage):
         self._cached_has_mt_cols = has_cols
         return has_cols
 
+    def _has_projection_columns(self, cursor, is_sqlite: bool) -> bool:
+        """True when collector_results has the migration 023 projected columns (cached per storage)."""
+        cached = getattr(self, "_cached_has_projection_cols", None)
+        if cached is not None:
+            return cached
+        from server.storage.telemetry_projection import PROJECTION_COLUMNS
+
+        try:
+            if is_sqlite:
+                cursor.execute("PRAGMA table_info(collector_results)")
+                cols = {row[1].lower() for row in cursor.fetchall()}
+            else:
+                cursor.execute(
+                    """
+                    SELECT column_name FROM information_schema.columns
+                    WHERE table_name = 'collector_results'
+                    """
+                )
+                cols = {str(row[0]).lower() for row in cursor.fetchall()}
+            has_cols = all(c in cols for c in PROJECTION_COLUMNS)
+        except Exception:
+            has_cols = False
+        self._cached_has_projection_cols = has_cols
+        return has_cols
+
     def store_raw_payload(self, envelope: dict[str, Any], decrypted_payload: dict[str, Any]) -> bool:
         """Commit telemetry atomically; return False for an already stored payload."""
         payload_id = decrypted_payload.get("payload_id")
@@ -571,6 +597,7 @@ class PostgresStorage(BaseStorage):
             with closing(conn.cursor()) as cursor:
                 is_sqlite = getattr(cursor, "_is_sqlite", False) or hasattr(cursor, "_adapt_sql")
                 has_mt = self._has_multitenant_columns(cursor, is_sqlite)
+                has_proj = self._has_projection_columns(cursor, is_sqlite)
                 try:
                     self._upsert_agent(cursor, decrypted_payload, tenant_id=effective_tenant, has_mt=has_mt)
 
@@ -705,6 +732,10 @@ class PostgresStorage(BaseStorage):
                     collector_results_args = []
                     risk_events_args = []
                     normalized_features_args = []
+                    if has_proj:
+                        from server.storage.telemetry_projection import project_collector_row, projection_tuple
+
+                        ingested_at = datetime.now(timezone.utc)
 
                     for collector_result in decrypted_payload.get("collectors", []):
                         payload = collector_result.get("payload") if isinstance(collector_result, dict) else None
@@ -724,9 +755,23 @@ class PostgresStorage(BaseStorage):
                             source_quality,
                         )
                         if has_mt:
-                            collector_results_args.append(base_col_row + (effective_tenant, ingest_seq))
-                        else:
-                            collector_results_args.append(base_col_row)
+                            base_col_row = base_col_row + (effective_tenant, ingest_seq)
+                        if has_proj:
+                            # Same privacy rule as payload_json and the ClickHouse outbox: without plaintext
+                            # storage only status/collector-derived fields are projected.
+                            proj_payload = payload if config.store_plaintext_payloads else {}
+                            base_col_row = base_col_row + projection_tuple(project_collector_row(
+                                collector_result.get("collector"),
+                                collector_result.get("status"),
+                                proj_payload,
+                                collector_collected_at=collector_result.get("collected_at"),
+                                payload_collected_at=decrypted_payload.get("collected_at"),
+                                received_at=decrypted_payload.get("received_at"),
+                                username=decrypted_payload.get("username"),
+                                payload_id=str(payload_id),
+                                ingested_at=ingested_at,
+                            ), as_text=is_sqlite)
+                        collector_results_args.append(base_col_row)
 
                         if collector_result.get("collector") == "tamper" or collector_result.get("status") == "critical":
                             base_risk_row = (
@@ -767,21 +812,18 @@ class PostgresStorage(BaseStorage):
                             ))
 
                     if collector_results_args:
+                        cr_cols = [
+                            "payload_id", "agent_id", "collector", "collector_collected_at", "hostname",
+                            "status", "payload_json", "error_type", "error_message", "source_quality",
+                        ]
                         if has_mt:
-                            q = """
-                                INSERT INTO collector_results (
-                                    payload_id, agent_id, collector, collector_collected_at, hostname,
-                                    status, payload_json, error_type, error_message, source_quality,
-                                    tenant_id, ingest_seq
-                                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                                """
-                        else:
-                            q = """
-                                INSERT INTO collector_results (
-                                    payload_id, agent_id, collector, collector_collected_at, hostname,
-                                    status, payload_json, error_type, error_message, source_quality
-                                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                                """
+                            cr_cols += ["tenant_id", "ingest_seq"]
+                        if has_proj:
+                            cr_cols += list(PROJECTION_COLUMNS_FOR_INSERT)
+                        q = (
+                            "INSERT INTO collector_results (" + ", ".join(cr_cols) + ") VALUES ("
+                            + ", ".join("%s" for _ in cr_cols) + ")"
+                        )
                         if is_sqlite:
                             cursor.executemany(q, collector_results_args)
                         else:

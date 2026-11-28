@@ -26,12 +26,14 @@ from server.services.filter_compiler import (
     EVENT_TYPE_COLLECTOR_TERMS,
     EventAggregateRequest,
     EventSearchRequest,
+    collector_names_for_event_type,
     compile_search_plan,
 )
 from server.services.query_scheduler import query_scheduler
 from server.services.snapshot_service import issue_snapshot_token, verify_snapshot_token
 from server.storage.telemetry_cursor import decode_cursor_with_snapshot, encode_cursor, filter_key
-from server.storage.watermark import read_tenant_watermark
+from server.storage.telemetry_projection import PROJECTION_COLUMNS
+from server.storage.watermark import read_tenant_watermark, watermark_tracker
 
 logger = logging.getLogger("insiedr.services.event_query")
 
@@ -76,6 +78,82 @@ def _table_has_column(cur: Any, table_name: str, col_name: str, is_sqlite: bool)
         return bool(cur.fetchone())
     except Exception:
         return False
+
+
+TAIL_MAX_LIMIT = 500
+_SCHEMA_CACHE_ATTR = "_insiedr_event_query_schema"
+_PROJECTION_PROBE_TTL_S = 60.0
+
+
+def _is_sqlite_cursor(cur: Any) -> bool:
+    raw_cur = getattr(cur, "_cursor", cur)
+    return type(raw_cur).__module__.startswith("sqlite3") or hasattr(cur, "_adapt_sql")
+
+
+def _schema_cache(pg: Any) -> dict[str, Any]:
+    """Per-storage-object cache (one storage per process in production) for schema probes."""
+    cache = getattr(pg, "__dict__", {}).get(_SCHEMA_CACHE_ATTR)
+    if cache is None:
+        cache = {}
+        try:
+            setattr(pg, _SCHEMA_CACHE_ATTR, cache)
+        except Exception:
+            pass
+    return cache
+
+
+def _collector_results_schema(pg: Any, cur: Any, is_sqlite: bool) -> dict[str, bool]:
+    """Which optional collector_results columns exist; probed once per storage object, not per request."""
+    cache = _schema_cache(pg)
+    schema = cache.get("collector_results")
+    if schema is None:
+        try:
+            if is_sqlite:
+                cur.execute("PRAGMA table_info(collector_results)")
+                cols = {str(r[1]).lower() for r in cur.fetchall()}
+            else:
+                cur.execute(
+                    "SELECT column_name FROM information_schema.columns WHERE table_name = 'collector_results'"
+                )
+                cols = {str(r[0]).lower() for r in cur.fetchall()}
+        except Exception:
+            cols = set()
+            try:
+                cur.connection.rollback()
+            except Exception:
+                pass
+        schema = {
+            "tenant": "tenant_id" in cols,
+            "seq": "ingest_seq" in cols,
+            "projection": all(c in cols for c in PROJECTION_COLUMNS),
+        }
+        if cols:
+            cache["collector_results"] = schema
+    return schema
+
+
+def _projection_complete(pg: Any, cur: Any) -> bool:
+    """True once no collector_results row is waiting for the projection backfill.
+
+    Backed by the partial index idx_collector_results_event_time_pending (migration 023), so the probe is a single
+    index page once the backfill is done. Re-checked at most once a minute; it only ever flips to True.
+    """
+    cache = _schema_cache(pg)
+    if cache.get("projection_complete"):
+        return True
+    now = time.monotonic()
+    checked = cache.get("projection_checked_at")
+    if checked is not None and now - checked < _PROJECTION_PROBE_TTL_S:
+        return False
+    try:
+        cur.execute("SELECT 1 FROM collector_results WHERE event_time IS NULL LIMIT 1")
+        complete = cur.fetchone() is None
+    except Exception:
+        complete = False
+    cache["projection_checked_at"] = now
+    if complete:
+        cache["projection_complete"] = True
+    return complete
 
 
 class EventQueryService:
@@ -391,163 +469,526 @@ class EventQueryService:
         except (TypeError, ValueError):
             return ch._query(sql, params)
 
+    # ------------------------------------------------------------------ PostgreSQL live path (audit L1)
+
+    @staticmethod
+    def _pg_filter_clauses(
+        plan: dict[str, Any],
+        params: list[Any],
+        *,
+        projected: bool,
+        complete: bool,
+    ) -> list[str]:
+        """WHERE clauses for every plan filter except tenant, time range, snapshot and cursor."""
+        clauses: list[str] = []
+
+        def contains(col: str, val: str) -> str:
+            esc = val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            params.append(f"%{esc}%")
+            return f"LOWER({col}) LIKE LOWER(%s) ESCAPE '\\'"
+
+        if plan["endpoint_ids"]:
+            placeholders = ",".join("%s" for _ in plan["endpoint_ids"])
+            clauses.append(f"(cr.agent_id IN ({placeholders}) OR cr.hostname IN ({placeholders}))")
+            params.extend(plan["endpoint_ids"])
+            params.extend(plan["endpoint_ids"])
+
+        if plan["event_types"]:
+            names: list[str] = []
+            for et in plan["event_types"]:
+                for name in collector_names_for_event_type(et):
+                    if name not in names:
+                        names.append(name)
+            clauses.append("cr.collector IN (" + ",".join("%s" for _ in names) + ")")
+            params.extend(names)
+
+        if plan["severity_min"] > 0:
+            if projected and complete:
+                sev_expr = "cr.severity"
+            elif projected:
+                sev_expr = f"COALESCE(cr.severity, {_normalize_severity_sql_pg()})"
+            else:
+                sev_expr = f"({_normalize_severity_sql_pg()})"
+            clauses.append(f"{sev_expr} >= %s")
+            params.append(int(plan["severity_min"]))
+
+        if plan["statuses"]:
+            expanded: list[str] = []
+            for st in plan["statuses"]:
+                if st == "error":
+                    expanded.extend(["error", "failed", "critical", "tampered"])
+                else:
+                    expanded.append(st)
+            expanded = list(dict.fromkeys(expanded))
+            clauses.append("LOWER(cr.status) IN (" + ",".join("%s" for _ in expanded) + ")")
+            params.extend(expanded)
+
+        if plan["user_name"]:
+            clauses.append(contains("COALESCE(cr.username, '')", plan["user_name"]))
+
+        if plan["hostname"]:
+            clauses.append(contains("COALESCE(cr.hostname, '')", plan["hostname"]))
+
+        if plan["process_name"]:
+            clauses.append(contains("COALESCE(cr.process_name, '')", plan["process_name"]))
+
+        if plan["search"]:
+            scols = [
+                "COALESCE(cr.hostname, '')",
+                "COALESCE(cr.username, '')",
+                "COALESCE(cr.collector, '')",
+                "COALESCE(cr.process_name, '')",
+            ]
+            if plan["search_scope"] == "payload":
+                scols.append("COALESCE(CAST(cr.payload_json AS TEXT), '')")
+            clauses.append("(" + " OR ".join(contains(c, plan["search"]) for c in scols) + ")")
+        return clauses
+
+    @staticmethod
+    def _projected_select(ts_expr: str, has_seq: bool) -> str:
+        seq_select = "cr.ingest_seq" if has_seq else "0 AS ingest_seq"
+        return (
+            "cr.id AS event_id, cr.payload_id, cr.agent_id, cr.collector, "
+            f"{ts_expr} AS event_time, COALESCE(cr.ingested_at, {ts_expr}) AS ingest_time, "
+            f"{seq_select}, cr.hostname, COALESCE(cr.username, '') AS username, cr.status, "
+            "cr.severity, cr.event_action, cr.process_name, cr.summary_preview"
+        )
+
+    @staticmethod
+    def _projected_item(row: dict[str, Any]) -> dict[str, Any]:
+        """Build a SecurityEvent item from projected columns (no payload parsing)."""
+        cname = str(row.get("collector") or "")
+        status = str(row.get("status") or "success")
+        pid = str(row.get("payload_id") or "")
+        severity = row.get("severity")
+        event_action = row.get("event_action")
+        summary = row.get("summary_preview")
+        if severity is None or event_action is None or summary is None:
+            # Row not backfilled yet: derive what status/collector alone can tell, without the payload.
+            from server.storage.clickhouse_telemetry_queries import extract_summary_preview
+
+            fallback = extract_soc_fields(cname, status, {}, payload_id=pid)
+            severity = fallback["severity"] if severity is None else severity
+            event_action = fallback["event_action"] if event_action is None else event_action
+            summary = extract_summary_preview(cname, None) if summary is None else summary
+        ev_time = _utc_iso(row.get("event_time"))
+        in_time = _utc_iso(row.get("ingest_time")) or ev_time
+        return {
+            "event_id": str(row.get("event_id") or ""),
+            "payload_id": pid,
+            "event_time": ev_time,
+            "ingest_time": in_time,
+            "ingest_seq": int(row.get("ingest_seq") or 0),
+            "endpoint_id": str(row.get("agent_id") or ""),
+            "hostname": str(row.get("hostname") or ""),
+            "user_name": str(row.get("username") or ""),
+            "event_type": cname,
+            "event_action": str(event_action or "observe"),
+            "severity": int(severity),
+            "process_name": str(row.get("process_name") or ""),
+            # Payload-derived detail fields are not projected; the detail endpoint returns them.
+            "file_path": None,
+            "dest_ip": None,
+            "file_hash": None,
+            "process_guid": None,
+            "usb_device_id": None,
+            "correlation_id": pid or None,
+            "status": status,
+            "summary_preview": str(summary or ""),
+        }
+
     def _search_postgres(
         self,
         plan: dict[str, Any],
         snapshot_seq: int,
         cursor_pos: tuple[str | None, str | int] | None,
     ) -> tuple[list[dict[str, Any]], bool, bool]:
+        """Join-free first-page/cursor search over collector_results' projected columns.
+
+        Filters and orders by event_time (index idx_collector_results_tenant_event_time_id). Until the projection
+        backfill has finished it orders by COALESCE(event_time, collector_collected_at) instead, which is correct
+        for old rows but cannot use the index; see scripts/backfill_collector_projection.py.
+        """
         pg = getattr(self.storage, "pg", self.storage)
         with pg.connection() as conn, closing(conn.cursor()) as cur:
-            raw_cur = getattr(cur, "_cursor", cur)
-            is_sqlite = type(raw_cur).__module__.startswith("sqlite3") or hasattr(cur, "_adapt_sql")
-            has_tenant = _table_has_column(cur, "collector_results", "tenant_id", is_sqlite)
-            has_seq = _table_has_column(cur, "collector_results", "ingest_seq", is_sqlite)
-
-            if not has_tenant and plan["tenant_id"] != DEFAULT_TENANT_ID:
+            is_sqlite = _is_sqlite_cursor(cur)
+            schema = _collector_results_schema(pg, cur, is_sqlite)
+            if not schema["projection"]:
+                return self._search_postgres_legacy(cur, is_sqlite, schema, plan, snapshot_seq, cursor_pos)
+            if not schema["tenant"] and plan["tenant_id"] != DEFAULT_TENANT_ID:
                 return [], False, False
 
-            clauses: list[str] = []
-            params: list[Any] = []
-
-            def contains(col: str, val: str) -> str:
-                esc = val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                params.append(f"%{esc}%")
-                return f"LOWER({col}) LIKE LOWER(%s) ESCAPE '\\'"
-
-            if has_tenant:
-                tvals = _tenant_values_for_query(plan["tenant_id"])
-                clauses.append("cr.tenant_id IN (" + ",".join("%s" for _ in tvals) + ")")
-                params.extend(tvals)
-
-            if has_seq and snapshot_seq > 0:
-                clauses.append("cr.ingest_seq <= %s")
-                params.append(snapshot_seq)
-
-            ts_expr = (
-                "REPLACE(COALESCE(cr.collector_collected_at, rp.received_at), 'T', ' ')"
-                if is_sqlite
-                else "COALESCE(cr.collector_collected_at, rp.received_at)"
-            )
+            complete = _projection_complete(pg, cur)
+            ts_col = "cr.event_time" if complete else "COALESCE(cr.event_time, cr.collector_collected_at)"
+            ts_cmp = f"REPLACE({ts_col}, 'T', ' ')" if is_sqlite else ts_col
             start_bound = plan["start_time"].isoformat(sep=" ") if is_sqlite else plan["start_time"]
             end_bound = plan["end_time"].isoformat(sep=" ") if is_sqlite else plan["end_time"]
-            clauses.append(f"({ts_expr} >= %s AND {ts_expr} < %s)")
-            params.extend([start_bound, end_bound])
-
-            if plan["endpoint_ids"]:
-                placeholders = ",".join("%s" for _ in plan["endpoint_ids"])
-                clauses.append(f"(cr.agent_id IN ({placeholders}) OR cr.hostname IN ({placeholders}))")
-                params.extend(plan["endpoint_ids"])
-                params.extend(plan["endpoint_ids"])
-
-            if plan["event_types"]:
-                et_groups = []
-                for et in plan["event_types"]:
-                    terms = EVENT_TYPE_COLLECTOR_TERMS.get(et, (et,))
-                    et_groups.append("(" + " OR ".join(contains("cr.collector", t) for t in terms) + ")")
-                clauses.append("(" + " OR ".join(et_groups) + ")")
-
-            if plan["severity_min"] > 0:
-                clauses.append(f"({_normalize_severity_sql_pg()}) >= %s")
-                params.append(int(plan["severity_min"]))
-
-            if plan["statuses"]:
-                expanded: list[str] = []
-                for st in plan["statuses"]:
-                    if st == "error":
-                        expanded.extend(["error", "failed", "critical", "tampered"])
-                    else:
-                        expanded.append(st)
-                expanded = list(dict.fromkeys(expanded))
-                clauses.append("LOWER(cr.status) IN (" + ",".join("%s" for _ in expanded) + ")")
-                params.extend(expanded)
-
-            if plan["user_name"]:
-                clauses.append(contains("COALESCE(rp.username, '')", plan["user_name"]))
-
-            if plan["hostname"]:
-                clauses.append(contains("COALESCE(cr.hostname, '')", plan["hostname"]))
-
-            if plan["process_name"]:
-                clauses.append(contains("CAST(cr.payload_json AS TEXT)", plan["process_name"]))
-
-            if plan["search"]:
-                scols = ["COALESCE(cr.hostname, '')", "COALESCE(rp.username, '')", "COALESCE(cr.collector, '')"]
-                if plan["search_scope"] == "payload":
-                    scols.append("COALESCE(CAST(cr.payload_json AS TEXT), '')")
-                clauses.append("(" + " OR ".join(contains(c, plan["search"]) for c in scols) + ")")
-
             desc = plan["sort"] != "event_time_asc"
+            order_dir = "DESC" if desc else "ASC"
+            limit = int(plan["limit"]) + 1
+
+            common: list[Any] = []
+            common_clauses: list[str] = []
+            if schema["seq"] and snapshot_seq > 0:
+                common_clauses.append("cr.ingest_seq <= %s")
+                common.append(snapshot_seq)
+            common_clauses.append(f"{ts_cmp} >= %s AND {ts_cmp} < %s")
+            common.extend([start_bound, end_bound])
+            if not is_sqlite:
+                # event_time equals collector_collected_at whenever the latter is set (insert path, trigger and
+                # backfill all copy it), so this redundant predicate lets PostgreSQL prune weekly partitions.
+                common_clauses.append(
+                    "(cr.collector_collected_at IS NULL OR "
+                    "(cr.collector_collected_at >= %s AND cr.collector_collected_at < %s))"
+                )
+                common.extend([plan["start_time"], plan["end_time"]])
+            common_clauses.extend(self._pg_filter_clauses(plan, common, projected=True, complete=complete))
             if cursor_pos is not None:
                 c_ts, c_id = cursor_pos
-                c_ts_bound = c_ts.replace("T", " ").replace("Z", "") if (is_sqlite and isinstance(c_ts, str)) else c_ts
                 op = "<" if desc else ">"
-                if c_ts_bound is None:
-                    clauses.append(f"(cr.collector_collected_at IS NULL AND cr.id {op} %s)")
-                    params.append(int(c_id))
+                if c_ts is None:
+                    common_clauses.append(f"cr.id {op} %s")
+                    common.append(int(c_id))
                 else:
-                    clauses.append(f"(({ts_expr}, cr.id) {op} (%s, %s))")
-                    params.extend([c_ts_bound, int(c_id)])
+                    c_bound = (
+                        c_ts.replace("T", " ").replace("Z", "") if (is_sqlite and isinstance(c_ts, str)) else c_ts
+                    )
+                    common_clauses.append(f"({ts_cmp}, cr.id) {op} (%s, %s)")
+                    common.extend([c_bound, int(c_id)])
 
-            where = " WHERE " + " AND ".join(clauses) if clauses else ""
-            order_dir = "DESC" if desc else "ASC"
-            seq_select = "cr.ingest_seq" if has_seq else "0 AS ingest_seq"
-
-            sql = (
-                f"SELECT cr.id AS event_id, cr.payload_id, cr.agent_id, cr.collector, "
-                f"COALESCE(cr.collector_collected_at, rp.received_at) AS event_time, "
-                f"COALESCE(rp.received_at, cr.collector_collected_at) AS ingest_time, "
-                f"{seq_select}, cr.hostname, COALESCE(rp.username, '') AS username, "
-                f"cr.status, cr.payload_json "
-                f"FROM collector_results cr "
-                f"LEFT JOIN raw_payloads rp ON cr.payload_id = rp.payload_id"
-                f"{where} "
-                f"ORDER BY COALESCE(cr.collector_collected_at, rp.received_at) {order_dir}, cr.id {order_dir} "
-                f"LIMIT %s"
+            select_cols = self._projected_select(ts_col, schema["seq"])
+            tenant_values: list[str | None] = (
+                list(_tenant_values_for_query(plan["tenant_id"])) if schema["tenant"] else [None]
             )
-            params.append(int(plan["limit"]) + 1)
+            params: list[Any] = []
+            parts: list[str] = []
+            for idx, tval in enumerate(tenant_values):
+                where = list(common_clauses)
+                if tval is not None:
+                    where.insert(0, "cr.tenant_id = %s")
+                    params.append(tval)
+                params.extend(common)
+                params.append(limit)
+                # One ordered, limited branch per tenant value keeps each branch on the
+                # (tenant_id, event_time DESC, id DESC) index; an IN list would force a sort.
+                parts.append(
+                    f"SELECT * FROM (SELECT {select_cols} FROM collector_results cr "
+                    f"WHERE {' AND '.join(where)} "
+                    f"ORDER BY {ts_cmp} {order_dir}, cr.id {order_dir} LIMIT %s) AS b{idx}"
+                )
+            if len(parts) == 1:
+                sql = parts[0]
+            else:
+                outer_ts = "REPLACE(u.event_time, 'T', ' ')" if is_sqlite else "u.event_time"
+                sql = (
+                    "SELECT * FROM (" + " UNION ALL ".join(parts) + ") AS u "
+                    f"ORDER BY {outer_ts} {order_dir}, u.event_id {order_dir} LIMIT %s"
+                )
+                params.append(limit)
             cur.execute(sql, tuple(params))
             col_names = [c[0] for c in cur.description or []]
             raw_rows = [dict(zip(col_names, r)) for r in cur.fetchall()]
             has_more = len(raw_rows) > int(plan["limit"])
             raw_rows = raw_rows[: int(plan["limit"])]
+            return [self._projected_item(r) for r in raw_rows], has_more, False
 
-            from server.storage.clickhouse_telemetry_queries import extract_summary_preview
+    def tail_events(
+        self,
+        principal: OperatorPrincipal,
+        req: EventSearchRequest,
+        after_seq: int,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        """Rows committed after ``after_seq`` in ingest order, for the dashboard's live prepend.
 
-            items: list[dict[str, Any]] = []
-            for row in raw_rows:
-                cname = str(row.get("collector") or "")
-                status = str(row.get("status") or "success")
-                raw_payload = row.get("payload_json")
-                pid = str(row.get("payload_id") or "")
-                fields = extract_soc_fields(cname, status, raw_payload, payload_id=pid)
-                ev_time = _utc_iso(row.get("event_time"))
-                in_time = _utc_iso(row.get("ingest_time")) or ev_time
-                items.append(
-                    {
-                        "event_id": str(row.get("event_id") or ""),
-                        "payload_id": pid,
-                        "event_time": ev_time,
-                        "ingest_time": in_time,
-                        "ingest_seq": int(row.get("ingest_seq") or 0),
-                        "endpoint_id": str(row.get("agent_id") or ""),
-                        "hostname": str(row.get("hostname") or ""),
-                        "user_name": str(row.get("username") or ""),
-                        "event_type": cname,
-                        "event_action": fields["event_action"],
-                        "severity": fields["severity"],
-                        "process_name": fields["process_name"],
-                        "file_path": fields["file_path"] or None,
-                        "dest_ip": fields["dest_ip"] or None,
-                        "file_hash": fields["file_hash"] or None,
-                        "process_guid": fields["process_guid"] or None,
-                        "usb_device_id": fields["usb_device_id"] or None,
-                        "correlation_id": fields["correlation_id"] or None,
-                        "status": status,
-                        "summary_preview": extract_summary_preview(cname, raw_payload),
-                    }
-                )
-            return items, has_more, False
+        The time range of ``req`` is ignored; its filters apply. Results never pass the tenant's contiguous
+        in-memory watermark, so a row whose sequence commits late is not skipped by the client.
+        """
+        t0 = time.monotonic()
+        plan = compile_search_plan(principal, req)
+        tenant_id = plan["tenant_id"]
+        after = max(0, int(after_seq))
+        lim = max(1, min(int(limit), TAIL_MAX_LIMIT))
+        watermark = watermark_tracker.current(tenant_id)
+
+        pg = getattr(self.storage, "pg", self.storage)
+        rows: list[dict[str, Any]] = []
+        with query_scheduler.admit("recent_endpoint_search", storage=self.storage):
+            with pg.connection() as conn, closing(conn.cursor()) as cur:
+                is_sqlite = _is_sqlite_cursor(cur)
+                schema = _collector_results_schema(pg, cur, is_sqlite)
+                if schema["seq"] and (schema["tenant"] or tenant_id == DEFAULT_TENANT_ID):
+                    projected = schema["projection"]
+                    complete = _projection_complete(pg, cur) if projected else False
+                    params: list[Any] = []
+                    clauses: list[str] = []
+                    if schema["tenant"]:
+                        tvals = _tenant_values_for_query(tenant_id)
+                        clauses.append("cr.tenant_id IN (" + ",".join("%s" for _ in tvals) + ")")
+                        params.extend(tvals)
+                    clauses.append("cr.ingest_seq > %s")
+                    params.append(after)
+                    if watermark > 0:
+                        clauses.append("cr.ingest_seq <= %s")
+                        params.append(watermark)
+                    if projected:
+                        clauses.extend(self._pg_filter_clauses(plan, params, projected=True, complete=complete))
+                        ts_col = "cr.event_time" if complete else "COALESCE(cr.event_time, cr.collector_collected_at)"
+                        select_cols = self._projected_select(ts_col, True)
+                    else:
+                        # Old schema: no username/process columns to filter on; parse payload_json per row.
+                        legacy_plan = dict(plan, user_name=None, process_name=None, search="")
+                        clauses.extend(self._pg_filter_clauses(legacy_plan, params, projected=False, complete=False))
+                        select_cols = (
+                            "cr.id AS event_id, cr.payload_id, cr.agent_id, cr.collector, "
+                            "cr.collector_collected_at AS event_time, cr.collector_collected_at AS ingest_time, "
+                            "cr.ingest_seq, cr.hostname, '' AS username, cr.status, cr.payload_json"
+                        )
+                    params.append(lim + 1)
+                    sql = (
+                        f"SELECT {select_cols} FROM collector_results cr WHERE {' AND '.join(clauses)} "
+                        "ORDER BY cr.ingest_seq ASC, cr.id ASC LIMIT %s"
+                    )
+                    cur.execute(sql, tuple(params))
+                    col_names = [c[0] for c in cur.description or []]
+                    rows = [dict(zip(col_names, r)) for r in cur.fetchall()]
+
+        has_more = len(rows) > lim
+        partial_group = False
+        if has_more:
+            next_seq = int(rows[lim].get("ingest_seq") or 0)
+            rows = rows[:lim]
+            cut_seq = int(rows[-1].get("ingest_seq") or 0)
+            if next_seq == cut_seq:
+                # Never hand out a partial ingest_seq group: the client resumes from last_seq.
+                complete_rows = [r for r in rows if int(r.get("ingest_seq") or 0) < cut_seq]
+                if complete_rows:
+                    rows = complete_rows
+                else:
+                    partial_group = True
+        items = [self._legacy_item(r) if "payload_json" in r else self._projected_item(r) for r in rows]
+        if items:
+            last_seq = max(i["ingest_seq"] for i in items)
+            if partial_group:
+                last_seq -= 1  # one oversized group: the client re-reads it (de-duplicated by event_id)
+        else:
+            last_seq = after
+        if not has_more and watermark > last_seq:
+            # Everything up to the contiguous watermark was scanned (rows past the last item did not match the
+            # filters), so the client can resume from there instead of re-reading them.
+            last_seq = watermark
+        lag_ms = 0
+        if items:
+            try:
+                ev_dt = datetime.fromisoformat(items[-1]["event_time"].replace("Z", "+00:00"))
+                in_dt = datetime.fromisoformat(items[-1]["ingest_time"].replace("Z", "+00:00"))
+                lag_ms = max(0, int((in_dt - ev_dt).total_seconds() * 1000))
+            except Exception:
+                pass
+        return {
+            "items": items,
+            "last_seq": last_seq,
+            "has_more": has_more,
+            "watermark": max(watermark, last_seq),
+            "meta": {
+                "query_time_ms": max(1, int((time.monotonic() - t0) * 1000)),
+                "data_lag_ms": lag_ms,
+                "backend": "postgres",
+            },
+        }
+
+    @staticmethod
+    def _legacy_item(row: dict[str, Any]) -> dict[str, Any]:
+        """Build an item by parsing payload_json (schemas without the migration 023 columns)."""
+        from server.storage.clickhouse_telemetry_queries import extract_summary_preview
+
+        cname = str(row.get("collector") or "")
+        status = str(row.get("status") or "success")
+        raw_payload = row.get("payload_json")
+        pid = str(row.get("payload_id") or "")
+        fields = extract_soc_fields(cname, status, raw_payload, payload_id=pid)
+        ev_time = _utc_iso(row.get("event_time"))
+        in_time = _utc_iso(row.get("ingest_time")) or ev_time
+        return {
+            "event_id": str(row.get("event_id") or ""),
+            "payload_id": pid,
+            "event_time": ev_time,
+            "ingest_time": in_time,
+            "ingest_seq": int(row.get("ingest_seq") or 0),
+            "endpoint_id": str(row.get("agent_id") or ""),
+            "hostname": str(row.get("hostname") or ""),
+            "user_name": str(row.get("username") or ""),
+            "event_type": cname,
+            "event_action": fields["event_action"],
+            "severity": fields["severity"],
+            "process_name": fields["process_name"],
+            "file_path": fields["file_path"] or None,
+            "dest_ip": fields["dest_ip"] or None,
+            "file_hash": fields["file_hash"] or None,
+            "process_guid": fields["process_guid"] or None,
+            "usb_device_id": fields["usb_device_id"] or None,
+            "correlation_id": fields["correlation_id"] or None,
+            "status": status,
+            "summary_preview": extract_summary_preview(cname, raw_payload),
+        }
+
+    def _search_postgres_legacy(
+        self,
+        cur: Any,
+        is_sqlite: bool,
+        schema: dict[str, bool],
+        plan: dict[str, Any],
+        snapshot_seq: int,
+        cursor_pos: tuple[str | None, str | int] | None,
+    ) -> tuple[list[dict[str, Any]], bool, bool]:
+        """Pre-migration-023 search (joins raw_payloads, parses payload_json). Kept for old schemas only."""
+        has_tenant = schema["tenant"]
+        has_seq = schema["seq"]
+
+        if not has_tenant and plan["tenant_id"] != DEFAULT_TENANT_ID:
+            return [], False, False
+
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        def contains(col: str, val: str) -> str:
+            esc = val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            params.append(f"%{esc}%")
+            return f"LOWER({col}) LIKE LOWER(%s) ESCAPE '\\'"
+
+        if has_tenant:
+            tvals = _tenant_values_for_query(plan["tenant_id"])
+            clauses.append("cr.tenant_id IN (" + ",".join("%s" for _ in tvals) + ")")
+            params.extend(tvals)
+
+        if has_seq and snapshot_seq > 0:
+            clauses.append("cr.ingest_seq <= %s")
+            params.append(snapshot_seq)
+
+        ts_expr = (
+            "REPLACE(COALESCE(cr.collector_collected_at, rp.received_at), 'T', ' ')"
+            if is_sqlite
+            else "COALESCE(cr.collector_collected_at, rp.received_at)"
+        )
+        start_bound = plan["start_time"].isoformat(sep=" ") if is_sqlite else plan["start_time"]
+        end_bound = plan["end_time"].isoformat(sep=" ") if is_sqlite else plan["end_time"]
+        clauses.append(f"({ts_expr} >= %s AND {ts_expr} < %s)")
+        params.extend([start_bound, end_bound])
+
+        if plan["endpoint_ids"]:
+            placeholders = ",".join("%s" for _ in plan["endpoint_ids"])
+            clauses.append(f"(cr.agent_id IN ({placeholders}) OR cr.hostname IN ({placeholders}))")
+            params.extend(plan["endpoint_ids"])
+            params.extend(plan["endpoint_ids"])
+
+        if plan["event_types"]:
+            et_groups = []
+            for et in plan["event_types"]:
+                terms = EVENT_TYPE_COLLECTOR_TERMS.get(et, (et,))
+                et_groups.append("(" + " OR ".join(contains("cr.collector", t) for t in terms) + ")")
+            clauses.append("(" + " OR ".join(et_groups) + ")")
+
+        if plan["severity_min"] > 0:
+            clauses.append(f"({_normalize_severity_sql_pg()}) >= %s")
+            params.append(int(plan["severity_min"]))
+
+        if plan["statuses"]:
+            expanded: list[str] = []
+            for st in plan["statuses"]:
+                if st == "error":
+                    expanded.extend(["error", "failed", "critical", "tampered"])
+                else:
+                    expanded.append(st)
+            expanded = list(dict.fromkeys(expanded))
+            clauses.append("LOWER(cr.status) IN (" + ",".join("%s" for _ in expanded) + ")")
+            params.extend(expanded)
+
+        if plan["user_name"]:
+            clauses.append(contains("COALESCE(rp.username, '')", plan["user_name"]))
+
+        if plan["hostname"]:
+            clauses.append(contains("COALESCE(cr.hostname, '')", plan["hostname"]))
+
+        if plan["process_name"]:
+            clauses.append(contains("CAST(cr.payload_json AS TEXT)", plan["process_name"]))
+
+        if plan["search"]:
+            scols = ["COALESCE(cr.hostname, '')", "COALESCE(rp.username, '')", "COALESCE(cr.collector, '')"]
+            if plan["search_scope"] == "payload":
+                scols.append("COALESCE(CAST(cr.payload_json AS TEXT), '')")
+            clauses.append("(" + " OR ".join(contains(c, plan["search"]) for c in scols) + ")")
+
+        desc = plan["sort"] != "event_time_asc"
+        if cursor_pos is not None:
+            c_ts, c_id = cursor_pos
+            c_ts_bound = c_ts.replace("T", " ").replace("Z", "") if (is_sqlite and isinstance(c_ts, str)) else c_ts
+            op = "<" if desc else ">"
+            if c_ts_bound is None:
+                clauses.append(f"(cr.collector_collected_at IS NULL AND cr.id {op} %s)")
+                params.append(int(c_id))
+            else:
+                clauses.append(f"(({ts_expr}, cr.id) {op} (%s, %s))")
+                params.extend([c_ts_bound, int(c_id)])
+
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        order_dir = "DESC" if desc else "ASC"
+        seq_select = "cr.ingest_seq" if has_seq else "0 AS ingest_seq"
+
+        sql = (
+            f"SELECT cr.id AS event_id, cr.payload_id, cr.agent_id, cr.collector, "
+            f"COALESCE(cr.collector_collected_at, rp.received_at) AS event_time, "
+            f"COALESCE(rp.received_at, cr.collector_collected_at) AS ingest_time, "
+            f"{seq_select}, cr.hostname, COALESCE(rp.username, '') AS username, "
+            f"cr.status, cr.payload_json "
+            f"FROM collector_results cr "
+            f"LEFT JOIN raw_payloads rp ON cr.payload_id = rp.payload_id"
+            f"{where} "
+            f"ORDER BY COALESCE(cr.collector_collected_at, rp.received_at) {order_dir}, cr.id {order_dir} "
+            f"LIMIT %s"
+        )
+        params.append(int(plan["limit"]) + 1)
+        cur.execute(sql, tuple(params))
+        col_names = [c[0] for c in cur.description or []]
+        raw_rows = [dict(zip(col_names, r)) for r in cur.fetchall()]
+        has_more = len(raw_rows) > int(plan["limit"])
+        raw_rows = raw_rows[: int(plan["limit"])]
+
+        from server.storage.clickhouse_telemetry_queries import extract_summary_preview
+
+        items: list[dict[str, Any]] = []
+        for row in raw_rows:
+            cname = str(row.get("collector") or "")
+            status = str(row.get("status") or "success")
+            raw_payload = row.get("payload_json")
+            pid = str(row.get("payload_id") or "")
+            fields = extract_soc_fields(cname, status, raw_payload, payload_id=pid)
+            ev_time = _utc_iso(row.get("event_time"))
+            in_time = _utc_iso(row.get("ingest_time")) or ev_time
+            items.append(
+                {
+                    "event_id": str(row.get("event_id") or ""),
+                    "payload_id": pid,
+                    "event_time": ev_time,
+                    "ingest_time": in_time,
+                    "ingest_seq": int(row.get("ingest_seq") or 0),
+                    "endpoint_id": str(row.get("agent_id") or ""),
+                    "hostname": str(row.get("hostname") or ""),
+                    "user_name": str(row.get("username") or ""),
+                    "event_type": cname,
+                    "event_action": fields["event_action"],
+                    "severity": fields["severity"],
+                    "process_name": fields["process_name"],
+                    "file_path": fields["file_path"] or None,
+                    "dest_ip": fields["dest_ip"] or None,
+                    "file_hash": fields["file_hash"] or None,
+                    "process_guid": fields["process_guid"] or None,
+                    "usb_device_id": fields["usb_device_id"] or None,
+                    "correlation_id": fields["correlation_id"] or None,
+                    "status": status,
+                    "summary_preview": extract_summary_preview(cname, raw_payload),
+                }
+            )
+        return items, has_more, False
 
     def get_event_detail(self, principal: OperatorPrincipal, event_id: str) -> dict[str, Any]:
         clean_id = (event_id or "").strip()
@@ -584,9 +1025,8 @@ class EventQueryService:
             pg = getattr(self.storage, "pg", self.storage)
             if callable(getattr(pg, "connection", None)) and clean_id.isdigit():
                 with pg.connection() as conn, closing(conn.cursor()) as cur:
-                    raw_cur = getattr(cur, "_cursor", cur)
-                    is_sqlite = type(raw_cur).__module__.startswith("sqlite3") or hasattr(cur, "_adapt_sql")
-                    if _table_has_column(cur, "collector_results", "tenant_id", is_sqlite):
+                    is_sqlite = _is_sqlite_cursor(cur)
+                    if _collector_results_schema(pg, cur, is_sqlite)["tenant"]:
                         cur.execute("SELECT tenant_id FROM collector_results WHERE id = %s LIMIT 1", (int(clean_id),))
                         t_row = cur.fetchone()
                         if t_row:
@@ -736,9 +1176,9 @@ class EventQueryService:
         substr_map = {"1m": 16, "5m": 16, "10m": 16, "15m": 16, "1h": 13, "2h": 13, "1d": 10}
         slen = substr_map.get(interval, 16)
         with pg.connection() as conn, closing(conn.cursor()) as cur:
-            raw_cur = getattr(cur, "_cursor", cur)
-            is_sqlite = type(raw_cur).__module__.startswith("sqlite3") or hasattr(cur, "_adapt_sql")
-            has_tenant = _table_has_column(cur, "collector_results", "tenant_id", is_sqlite)
+            is_sqlite = _is_sqlite_cursor(cur)
+            schema = _collector_results_schema(pg, cur, is_sqlite)
+            has_tenant = schema["tenant"]
             if not has_tenant and plan["tenant_id"] != DEFAULT_TENANT_ID:
                 return []
             clauses: list[str] = []
@@ -830,9 +1270,9 @@ class EventQueryService:
     def _facets_postgres(self, plan: dict[str, Any]) -> dict[str, Any]:
         pg = getattr(self.storage, "pg", self.storage)
         with pg.connection() as conn, closing(conn.cursor()) as cur:
-            raw_cur = getattr(cur, "_cursor", cur)
-            is_sqlite = type(raw_cur).__module__.startswith("sqlite3") or hasattr(cur, "_adapt_sql")
-            has_tenant = _table_has_column(cur, "collector_results", "tenant_id", is_sqlite)
+            is_sqlite = _is_sqlite_cursor(cur)
+            schema = _collector_results_schema(pg, cur, is_sqlite)
+            has_tenant = schema["tenant"]
             if not has_tenant and plan["tenant_id"] != DEFAULT_TENANT_ID:
                 return {"event_types": [], "hostnames": [], "users": [], "statuses": [], "processes": []}
 
@@ -861,7 +1301,11 @@ class EventQueryService:
             return {
                 "event_types": query_dim("cr.collector", lim=20),
                 "hostnames": query_dim("cr.hostname", lim=15),
-                "users": query_dim("rp.username", join_rp=True, lim=15),
+                "users": (
+                    query_dim("cr.username", lim=15)
+                    if schema["projection"]
+                    else query_dim("rp.username", join_rp=True, lim=15)
+                ),
                 "statuses": query_dim("cr.status", lim=10),
-                "processes": [],
+                "processes": query_dim("cr.process_name", lim=15) if schema["projection"] else [],
             }
