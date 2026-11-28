@@ -463,6 +463,40 @@ efficiently on the 16 GB HDD host. The model is out of scope here.
   exceeds 30 s.
 
 ### L3: Server-side caching and fan-out
+> **Status: done in aaa25ad (backend) and aa51f87 (dashboard)** (branch `perf/live-telemetry-l3`).
+> `server/services/live_query_cache.py`: in-process `SingleFlightCache` (thread-safe, LRU, expired entries swept on
+> insert) for the live first page (a search with no cursor/snapshot whose range ends within 5 s of the server
+> clock), the tail, and live histogram/facets. Keys: tenant, permissions, normalized filters, window length
+> (search/aggregates) or `after_seq` + `limit` (tail), backend and storage; never the exact timestamps, which
+> differ by milliseconds per dashboard (that, more than `snapshot_seq`, is why the old cache never hit).
+> Concurrent identical requests wait on one query. Freshness: every `telemetry.available` bumps the tenant's
+> announcement generation, and entries or in-flight queries started before it are not reused, so a dashboard
+> reacting to a notification always gets a query that began after it. A cached page never passes the committed
+> watermark (its snapshot was read before its query) and the tail's `last_seq` logic is unchanged. Shared pages get
+> a `next_cursor` re-encoded for each requester's own time range. Cursor/snapshot pages and historical ranges keep
+> the `api_cache` path. Responses carry `meta.cache` (`hit` / `miss` / `coalesced`).
+> Watermarks: `LiveWatermarkCache` merges `watermark_tracker` (this process's commits, instant) with the last
+> PostgreSQL read, refreshed every 3 s by a daemon thread for tenants read in the last 10 minutes; a cold or stale
+> (older than 10 s) entry falls back to `read_tenant_watermark`. The tail reads memory only, as before.
+> Metrics at `/internal/metrics`: `insiedr_live_cache_requests_total{cache,result}` (hit, miss = ran the query,
+> coalesced, stale), `insiedr_live_cache_entries`, `insiedr_live_cache_evictions_total`,
+> `insiedr_watermark_reads_total{source=memory|database|refresh}`.
+> Dashboard: in live mode the histogram and facets refresh at most every 15 s (with one trailing refresh). Before,
+> they did not follow live updates at all and refreshed only on `staleTime` + window focus or a filter change.
+> **Memory bounds:** 64 entries per cache (`INSIEDR_LIVE_CACHE_MAX_ENTRIES`), 1,024 tenants for generations, 256 for
+> watermarks. Rows are projected (no `payload_json`), roughly 1 KB each, so the worst case is about 16 MB for search
+> (64 × 250 rows) plus 13 MB for tail (64 × 200); with a 1 s TTL the steady state is a few entries (well under 1 MB).
+> **Benchmark** (`scripts/bench/query_bench.py --rows 100000 --clients 10 --refreshes 20`, SQLite in-memory, one
+> connection behind a lock): with L3, 1.0 database query per refresh for both the first page and the tail, first
+> page p95 143 ms, tail p95 6 ms, 0 rejections. Without the cache, the tail ran 10 queries per refresh (p95 26 ms) and
+> the first page was rejected 160 of 200 times with `QueryBusyError` (HTTP 429) by the `fleet_historical_search`
+> limit (concurrency 1, 0.2 s wait), leaving 2 queries per refresh and p95 287 ms for the requests that got through.
+> **PostgreSQL numbers are unmeasured** (no PostgreSQL in the dev environment).
+> **Deploy:** no migration and no new service. Optional settings in `.env.example` (`INSIEDR_LIVE_CACHE_SECONDS=1`,
+> `INSIEDR_LIVE_AGGREGATE_CACHE_SECONDS=15`, `INSIEDR_LIVE_CACHE_MAX_ENTRIES=64`,
+> `INSIEDR_WATERMARK_REFRESH_SECONDS=3`). Rebuild the dashboard on the host as for L5
+> (`cd frontend && npm ci && npm run build`), then `docker compose up -d --build`. The caches are per process; if the
+> backend ever runs more than one uvicorn worker, each worker coalesces only its own requests.
 - Single-flight plus a 1 s shared cache for the **live first page and tail per tenant and filter**, so 10 open
   dashboards cause one query instead of ten.
 - Read watermarks from the in-memory `watermark_tracker`, refreshed from PostgreSQL in the background, not once per request.
