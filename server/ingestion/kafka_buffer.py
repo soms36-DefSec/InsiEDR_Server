@@ -53,6 +53,8 @@ class KafkaBuffer:
         self.encoders = threading.BoundedSemaphore(2)
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self._run, name="kafka-ingest", daemon=True)
+        # E2: partition -> monotonic time of the first failed delivery since its last success.
+        self._paused_since = {}
 
     @classmethod
     def from_environment(cls, storage):
@@ -204,6 +206,7 @@ class KafkaBuffer:
         def revoked(_consumer, partitions):
             for partition in partitions:
                 retries.pop((partition.topic, partition.partition), None)
+                self._paused_since.pop((partition.topic, partition.partition), None)
 
         consumer.subscribe([self.topic], on_revoke=revoked)
         while not self.stopping.is_set():
@@ -230,16 +233,26 @@ class KafkaBuffer:
                         ingestion_metrics.inc("kafka_consumer_retries_total")
                         consumer.pause([TopicPartition(*location)])
                         retries[location] = (message.offset(), time.monotonic() + 2)
+                        self._paused_since.setdefault(location, time.monotonic())
                     else:
                         consumer.store_offsets(message=message)
+                        self._paused_since.pop(location, None)
                         processed += 1
                 if self.stopping.is_set():
                     break
+            self._publish_pause_gauges()
             if processed:
                 offsets = consumer.commit(asynchronous=False)
                 if any(partition.error for partition in offsets):
                     raise RuntimeError("Kafka offset commit failed")
                 ingestion_metrics.inc("kafka_consumed_batches_total", processed)
+
+    def _publish_pause_gauges(self):
+        """E2: partitions stuck in the pause/retry loop, and the longest stall, for alerting."""
+        now = time.monotonic()
+        stalls = [now - since for since in self._paused_since.values()]
+        ingestion_metrics.set_gauge("kafka_paused_partitions", len(stalls))
+        ingestion_metrics.set_gauge("kafka_paused_max_seconds", max(stalls, default=0.0))
 
     def _run(self):
         while not self.stopping.is_set():

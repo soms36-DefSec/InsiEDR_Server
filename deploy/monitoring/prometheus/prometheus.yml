@@ -1,0 +1,62 @@
+# E2: Prometheus for the single SASTRA VM. 30 s scrape, 15 d retention (set on the command line).
+global:
+  scrape_interval: 30s
+  scrape_timeout: 10s
+  evaluation_interval: 30s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # Scraped directly on the internal network; nginx returns 404 for /internal/ from outside.
+  - job_name: backend
+    metrics_path: /internal/metrics
+    static_configs:
+      - targets: ["backend:5000"]
+
+  # deploy/clickhouse/prometheus.xml
+  - job_name: clickhouse
+    static_configs:
+      - targets: ["clickhouse:9363"]
+
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+
+  - job_name: redis
+    static_configs:
+      - targets: ["redis-exporter:9121"]
+
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]
+
+  - job_name: cadvisor
+    static_configs:
+      - targets: ["cadvisor:8080"]
+    metric_relabel_configs:
+      # Keep only what the dashboards and alerts use.
+      - source_labels: [__name__]
+        regex: container_(memory_working_set_bytes|memory_usage_bytes|memory_rss|spec_memory_limit_bytes|cpu_usage_seconds_total|oom_events_total|last_seen)|machine_memory_bytes
+        action: keep
+
+  - job_name: health-probes
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets:
+          - http://backend:5000/api/health/ready
+          - http://backend:5000/api/health/live
+          - http://nginx/api/health/live
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox-exporter:9115

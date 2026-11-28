@@ -1,0 +1,8 @@
+<clickhouse>
+    <!-- E1: scripts/ops/backup.sh runs BACKUP DATABASE ... TO File('/backups/<name>.zip').
+         docker-compose.yml bind-mounts ${INSIEDR_BACKUP_DIR}/clickhouse at /backups; keep that on a
+         different disk from the data volume. The directory must be writable by UID 101 (clickhouse). -->
+    <backups>
+        <allowed_path>/backups/</allowed_path>
+    </backups>
+</clickhouse>

@@ -1,0 +1,59 @@
+# E2: InsiEDR pipeline gauges read from PostgreSQL by postgres_exporter (--extend.query-path).
+# Every query is index-backed and cached for 60 s to keep HDD reads low.
+insiedr_outbox:
+  query: |
+    SELECT
+      (SELECT count(*) FROM clickhouse_outbox WHERE status IN ('pending', 'processing')) AS backlog_rows,
+      COALESCE(EXTRACT(EPOCH FROM now() - (
+        SELECT min(created_at) FROM (
+          (SELECT created_at FROM clickhouse_outbox WHERE status = 'pending' ORDER BY outbox_id LIMIT 1)
+          UNION ALL
+          (SELECT created_at FROM clickhouse_outbox WHERE status = 'processing' ORDER BY outbox_id LIMIT 1)
+        ) heads
+      )), 0) AS oldest_pending_seconds,
+      (SELECT count(*) FROM clickhouse_outbox_quarantine) AS quarantine_rows
+  cache_seconds: 60
+  metrics:
+    - backlog_rows:
+        usage: GAUGE
+        description: Outbox rows waiting for ClickHouse (pending or processing).
+    - oldest_pending_seconds:
+        usage: GAUGE
+        description: Age of the oldest unreplicated outbox row.
+    - quarantine_rows:
+        usage: GAUGE
+        description: Rows in clickhouse_outbox_quarantine (F13).
+
+insiedr_risk_events:
+  query: |
+    SELECT COALESCE(risk_level, 'unknown') AS risk_level, count(*) AS last_hour
+    FROM risk_events
+    WHERE created_at > now() - interval '1 hour'
+    GROUP BY 1
+  cache_seconds: 60
+  metrics:
+    - risk_level:
+        usage: LABEL
+        description: Risk level.
+    - last_hour:
+        usage: GAUGE
+        description: Risk events created in the last hour.
+
+insiedr_agents:
+  query: |
+    SELECT
+      count(*) FILTER (WHERE last_seen_at > now() - interval '15 minutes') AS active_15m,
+      count(*) AS total,
+      COALESCE(EXTRACT(EPOCH FROM now() - max(last_seen_at)), -1) AS newest_seen_age_seconds
+    FROM agents
+  cache_seconds: 60
+  metrics:
+    - active_15m:
+        usage: GAUGE
+        description: Agents seen in the last 15 minutes.
+    - total:
+        usage: GAUGE
+        description: Registered agents.
+    - newest_seen_age_seconds:
+        usage: GAUGE
+        description: Seconds since any agent was last seen.

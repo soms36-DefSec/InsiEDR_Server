@@ -1,0 +1,17 @@
+# E1: nightly backup (PostgreSQL pg_dump -Fc + ClickHouse BACKUP). Triggered by insiedr-backup.timer.
+[Unit]
+Description=InsiEDR nightly backup
+Requires=docker.service
+After=docker.service insiedr.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/insiedr
+# Set BACKUP_DIR (a different disk) and KEEP here or in /etc/default/insiedr.
+Environment=BACKUP_DIR=/mnt/backup/insiedr
+Environment=KEEP=7
+Environment=COMPOSE_FILE=docker-compose.yml
+EnvironmentFile=-/etc/default/insiedr
+ExecStart=/bin/sh /opt/insiedr/scripts/ops/backup.sh
+Nice=10
+IOSchedulingClass=idle

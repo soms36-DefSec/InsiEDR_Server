@@ -50,6 +50,10 @@ deploy/clickhouse/*
 !deploy/clickhouse/low-memory.xml
 !deploy/clickhouse/query-limits.xml
 !deploy/clickhouse/sds-storage.xml
+!deploy/clickhouse/backups.xml
+!deploy/clickhouse/prometheus.xml
+!deploy/monitoring/
+!deploy/systemd/
 !deploy/sds/
 !deploy/kubernetes/
 
@@ -66,3 +70,6 @@ desktop.ini
 
 # Large raw datasets
 model/INPUT_LOGS/
+
+# E1 local backup target (default INSIEDR_BACKUP_DIR)
+/backups/
