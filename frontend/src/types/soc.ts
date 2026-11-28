@@ -59,6 +59,21 @@ export const EventDetailSchema = SecurityEventSchema.extend({
 });
 export type EventDetail = z.infer<typeof EventDetailSchema>;
 
+/**
+ * Which store answered a telemetry query (audit L2 hot/cold routing): `postgres`, `clickhouse`, or `hybrid`
+ * (ClickHouse for older data plus PostgreSQL for the hot window). `replication_lag_seconds` is the age of the oldest
+ * row not yet replicated to ClickHouse (null when unknown).
+ */
+export const QueryRouteMetaSchema = z.object({
+  backend: z.string().default('postgres'),
+  replication_lag_seconds: z.number().nullable().optional(),
+  route_reason: z.string().optional(),
+  fallback: z.boolean().optional(),
+  approximate: z.boolean().optional(),
+  query_time_ms: z.number().optional(),
+});
+export type QueryRouteMeta = z.infer<typeof QueryRouteMetaSchema>;
+
 export const EventSearchResponseSchema = z.object({
   items: z.array(SecurityEventSchema),
   pagination: z.object({
@@ -74,6 +89,9 @@ export const EventSearchResponseSchema = z.object({
     latest_seq: z.number(),
     watermark: z.string(),
     backend: z.string(),
+    replication_lag_seconds: z.number().nullable().optional(),
+    route_reason: z.string().optional(),
+    fallback: z.boolean().optional(),
   }),
 });
 export type EventSearchResponse = z.infer<typeof EventSearchResponseSchema>;
@@ -106,6 +124,7 @@ export const HistogramResponseSchema = z.object({
   end: z.string(),
   total_events: z.number(),
   buckets: z.array(HistogramBucketSchema),
+  meta: QueryRouteMetaSchema.optional(),
 });
 export type HistogramResponse = z.infer<typeof HistogramResponseSchema>;
 
@@ -121,6 +140,7 @@ export const FacetsResponseSchema = z.object({
   users: z.array(FacetItemSchema).default([]),
   statuses: z.array(FacetItemSchema).default([]),
   processes: z.array(FacetItemSchema).default([]),
+  meta: QueryRouteMetaSchema.optional(),
 });
 export type FacetsResponse = z.infer<typeof FacetsResponseSchema>;
 

@@ -206,6 +206,11 @@ export const LogExplorerPage: React.FC = () => {
           dataLagMs={firstPage?.meta.data_lag_ms}
           showTimeline={showTimeline}
           onToggleTimeline={() => setShowTimeline((s) => !s)}
+          routeSources={[
+            { label: 'Rows', meta: firstPage?.meta },
+            { label: 'Chart', meta: histogramQuery.data?.meta },
+            { label: 'Facets', meta: facetsQuery.data?.meta },
+          ]}
         />
 
         <FilterBuilder

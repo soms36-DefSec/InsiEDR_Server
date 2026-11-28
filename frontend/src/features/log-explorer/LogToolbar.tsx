@@ -18,6 +18,7 @@ import { FOCUS_RING_CLASS } from '../../styles/monochrome';
 import type { EventQueryState, SavedView, TimePreset } from './event.types';
 import { useDeleteViewMutation, useSavedViews, useSaveViewMutation, useStartExportMutation } from './useEventQuery';
 import { buildEventSearchBody } from './filterParams';
+import { analyticsDelaySeconds, backendLabel, type RouteSource } from './routeMeta';
 
 export interface LogToolbarProps {
   queryState: EventQueryState;
@@ -32,6 +33,8 @@ export interface LogToolbarProps {
   dataLagMs?: number;
   showTimeline?: boolean;
   onToggleTimeline?: () => void;
+  /** Which backend answered rows, chart and facets (L2), for the PG/CH badges and the analytics delay badge. */
+  routeSources?: RouteSource[];
 }
 
 function formatMs(ms: number): string {
@@ -60,7 +63,12 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
   dataLagMs,
   showTimeline = true,
   onToggleTimeline,
+  routeSources = [],
 }) => {
+  const delayedSeconds = analyticsDelaySeconds(routeSources);
+  const backendBadges = routeSources
+    .map((src) => ({ label: src.label, short: backendLabel(src.meta?.backend) }))
+    .filter((b): b is { label: string; short: string } => b.short !== null);
   const hasPermission = useSessionStore((s) => s.hasPermission);
   const canSaveViews = hasPermission('saved_views:write');
   const canExport = hasPermission('exports:create');
@@ -242,6 +250,31 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
           >
             {formatMs(queryTimeMs)} query
             {dataLagMs !== undefined ? ` · ${formatMs(dataLagMs)} lag` : ''}
+          </span>
+        )}
+
+        {backendBadges.length > 0 && (
+          <span
+            className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[11px] text-neutral-600"
+            data-testid="toolbar-backends"
+            title="Which database answered: PG = PostgreSQL (live, authoritative), CH = ClickHouse (analytics replica), CH+PG = both"
+          >
+            {backendBadges.map((b) => (
+              <span key={b.label} className="rounded border border-neutral-300 px-1 py-px">
+                {b.label} {b.short}
+              </span>
+            ))}
+          </span>
+        )}
+
+        {delayedSeconds !== null && (
+          <span
+            role="status"
+            className="whitespace-nowrap rounded border border-black bg-neutral-100 px-1.5 py-px text-[11px] font-semibold text-black"
+            data-testid="toolbar-analytics-delayed"
+            title="ClickHouse replication is behind PostgreSQL; the newest events may be missing from ClickHouse-served results"
+          >
+            analytics delayed {formatMs(delayedSeconds * 1000)}
           </span>
         )}
 
