@@ -342,6 +342,17 @@ These come after the core pipeline fixes. Each is sized for one chat and checked
   5. **Keep inserts batched:** keep the batcher limits (15,000 rows or 5 s) and verify ClickHouse sees fewer than 1 insert per second per table.
 - **Accept when:** inserting a duplicate collapses after `OPTIMIZE ... FINAL`, compressed size drops (measure before and after),
   and a critical LSASS fixture appears in `critical_alerts`.
+- **Progress (2026-11-28, with L2, commit 16ea3e2):** done for `telemetry_events` only, through ClickHouse
+  migration `003_telemetry_events_time_order.sql`: monthly partitions kept plus `ttl_only_drop_parts = 1` (item 2);
+  `Delta(8)` + `ZSTD(1)` on `event_time`, `ingested_at`, `ingest_time` and `ingest_seq` (item 3; `hostname`, `username`,
+  `collector_name`, `status` and `event_action` were already `LowCardinality(String)`); the time-ordered projection,
+  projected columns and hourly rollup described under L2. The `timestamp` key column keeps its codec (changing
+  codecs on sort-key columns is avoided). **Remaining:** item 1 (`ReplacingMergeTree` with `FINAL`/`argMax` for
+  `collector_results` and `risk_events`), item 3 for the other tables and `ZSTD(3)` on cold data, item 4
+  (`critical_alerts` view), item 5 (verify fewer than 1 insert/s per table), and the before/after compressed-size
+  measurement. `telemetry_events` stays `ReplacingMergeTree()`; reads drop replayed duplicates within a page.
+  **Upgrade note:** ClickHouse 24.8+ refuses projections on `ReplacingMergeTree` unless the table sets
+  `deduplicate_merge_projection_mode` (`'drop'` or `'rebuild'`); set it before upgrading past 24.3.
 
 ### E4: Unified retention policy
 
@@ -452,6 +463,63 @@ efficiently on the 16 GB HDD host. The model is out of scope here.
   at p95, and a new batch appears in the dashboard within 2 s.
 
 ### L2: Hot/cold query routing between PostgreSQL and ClickHouse
+> **Status: done in 16ea3e2 (ClickHouse schema), e0ff7c9 (routing) and c1b7788 (dashboard)** (branch
+> `perf/live-telemetry-l2`).
+> **Replication path (verified):** the batch endpoint (`persist_batch` → `_store_batch`) and the legacy endpoint both
+> call `HybridStorage.store_raw_payload` → `PostgresStorage.store_raw_payload`, which writes one `raw_payloads`
+> outbox row per payload in the same transaction (`tenant_id`/`ingest_seq` as columns and as `_tenant_id`/
+> `_ingest_seq` in the JSON). `ReplicationReconciler` claims it, `ClickHouseStorage.replicate_outbox_batch` rebuilds
+> the rows through `store_raw_payload(_sink=...)` and inserts `telemetry_events` (plus collector/feature tables), then
+> `_advance_replicated_watermarks` moves `soc_ingest_watermarks.replicated_seq`. The claim's `RETURNING` lacks the
+> `tenant_id`/`ingest_seq` columns, but both readers fall back to the JSON fields, so nothing is lost. Gap fixed:
+> ClickHouse derived `username`/`severity`/`summary_preview`/details with its own code (untruncated preview, no
+> `event_time`); it now uses `telemetry_projection.project_collector_row` like PostgreSQL, and writes `event_time` and
+> `ingested_at`. Without plaintext storage both stores project status/collector-derived fields only.
+> **Schema:** see E3 progress. Projection `p_tenant_time (tenant_id, event_time, event_id)` instead of a new table:
+> it needs no swap, dual write or startup copy, works per part before it is materialized, and leaves out
+> `raw_payload_json`. The 002 hourly view reads `endpoint_events` (opt-in, not filled by default), so 003 adds
+> `telemetry_events_hourly` + `mv_telemetry_events_hourly` with the histogram's filter columns; hours before
+> `telemetry_rollup_state.valid_from` (the first full hour after the migration) are counted from raw rows.
+> **Routing** (`server/services/telemetry_router.py`, `INSIEDR_TELEMETRY_READ_BACKEND=auto`): PostgreSQL for the
+> tail, the live first page, searches that reach into the last `INSIEDR_HOT_WINDOW_MINUTES` (30) and everything while
+> ClickHouse is down; ClickHouse for searches entirely older than the hot window and for payload-scope search;
+> **hybrid** for histograms/facets longer than the hot window (ClickHouse counts up to `now - 30 min`, PostgreSQL the
+> rest, added per bucket/value; facets merge each side's top 200 and set `meta.approximate` if a side was cut).
+> ClickHouse is used only if it is connected **and** the tenant's replication frontier (oldest `event_time` among rows
+> with `ingest_seq > replicated_seq`, read through the `(tenant_id, ingest_seq)` index, cached 3 s; unknown above
+> `INSIEDR_CH_ROUTE_MAX_LAG_SEQ`=5000 sequences) is at or after the range end. A late upload of old events moves the
+> frontier back, so those periods return to PostgreSQL until replicated. Otherwise, and when ClickHouse raises,
+> PostgreSQL serves with strict limits (`INSIEDR_PG_FALLBACK_MAX_LIMIT`=100 rows, `INSIEDR_PG_FALLBACK_TIMEOUT_MS`=5000
+> statement timeout, then HTTP 504). All of it runs inside the existing `query_scheduler` admission, and ClickHouse
+> queries keep the workload's `max_execution_time`/`max_threads`.
+> **Cursors:** a paginated query stays on the backend of its first page (the signed cursor already names it; ids and
+> keysets differ between stores). If a ClickHouse-pinned query's backend fails, the next page returns 503 and the
+> dashboard restarts from page 1; a first page falls back to PostgreSQL. Event detail picks the store from the id
+> (integer = PostgreSQL, UUID = ClickHouse).
+> **Meta and dashboard:** search, histogram and facets responses carry `meta.backend` (`postgres`/`clickhouse`/
+> `hybrid`), `meta.replication_lag_seconds` (age of the oldest unreplicated row; null if unknown), `route_reason` and
+> `fallback`. The toolbar shows badges such as "Rows PG", "Chart CH+PG", "Facets CH+PG" and "analytics delayed N s" when a
+> ClickHouse-served part lags more than 30 s. L3 compatibility: live and `api_cache` keys include the routed backend.
+> **Behaviour changes:** histograms now apply the severity filter on PostgreSQL too (it was ClickHouse-only) and
+> PostgreSQL buckets are floored to the requested interval (a 15 m interval used to return 1 m buckets). With
+> `auto`, live searches are unchanged (PostgreSQL); 24 h / 7 d timelines and facets become hybrid.
+> **Tests:** `tests/test_hot_cold_routing_l2.py` (22). **Not run against a real ClickHouse or PostgreSQL** (none in
+> the dev environment): ClickHouse is a recording fake/Mock, PostgreSQL is SQLite. Still to check on the VM: the
+> migration on ClickHouse 24.3 (`ADD PROJECTION IF NOT EXISTS`, codec changes), that `EXPLAIN indexes = 1` picks
+> `p_tenant_time` for the search, and PostgreSQL p95.
+> **Deploy (SASTRA VM):**
+> 1. Rebuild the dashboard on the host (`cd frontend && npm ci && npm run build && cd ..`), then
+>    `docker compose up -d --build`. Migration 003 runs when the backend connects to ClickHouse; every statement is
+>    metadata-only and should finish in seconds. Check: `docker compose exec clickhouse clickhouse-client -q
+>    "SELECT name FROM insiedr_analytics.ch_schema_migrations"` lists `003_telemetry_events_time_order.sql`.
+> 2. Optional, when the HDD is quiet: build the projection for existing data one month at a time (each is a
+>    background mutation that rewrites that month's parts, roughly the size of the projected columns):
+>    `ALTER TABLE insiedr_analytics.telemetry_events MATERIALIZE PROJECTION p_tenant_time IN PARTITION 202611`
+>    (repeat for older months; watch `SELECT * FROM system.mutations WHERE is_done = 0`). Until then old parts are read
+>    from the main table, which is correct but slower. No hourly-rollup backfill is needed.
+> 3. Routing: compose now defaults to `auto`. If `.env` on the VM sets `INSIEDR_TELEMETRY_READ_BACKEND=postgres`,
+>    change it to `auto` (or delete the line) and run `docker compose up -d backend`. Roll back with `postgres`.
+>    `GET /api/v1/events/watermark` shows `replicated_seq` vs `committed_seq`.
 - The live tail and the last ~30 minutes come from **PostgreSQL** (authoritative and immediate). Longer historical
   ranges, histograms, facets and full-payload text search go to **ClickHouse** `telemetry_events`, once
   `replicated_seq` covers the range. Otherwise fall back to PostgreSQL with strict limits.
