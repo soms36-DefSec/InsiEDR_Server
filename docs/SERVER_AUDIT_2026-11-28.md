@@ -1,0 +1,422 @@
+# InsiEDR Server Audit: Logs → Model → Risk Score → Dashboard (2026-11-28)
+
+Scope: `InsiEDR_Server` at `main` (`f8c1983`, Kafka + protobuf integration), checked against the
+shipping Rust agent in `InsiEDR_agent` (`src/transport/client.rs`, `src/core/config.rs`,
+`src/protocol/payload.rs`). This was a static code audit. No tests or containers were run.
+
+## Deployment target (all plans must fit this)
+
+| | |
+|---|---|
+| Host | SASTRA private VM, `172.16.22.198` |
+| CPU / RAM / Disk | 12 cores / **16 GB** / 512 GB **mechanical HDD** |
+| Runtime | **Docker Compose behind nginx** (ports 80/443). Not bare uvicorn. |
+| Agents | Windows lab PCs on the 172.16.x campus LAN |
+
+Constraints this creates: memory is the first limit and disk random I/O the second. Software that runs on
+Java (Elasticsearch, Spark, Flink) is out. Heavy jobs run at night. Storage on the same HDD is never treated as a backup.
+
+### RAM budget (container limits)
+
+| Service | Today | After this plan |
+|---|---|---|
+| PostgreSQL | 2.0 GB | 2.0 GB |
+| ClickHouse | 3.5 GB | 3.5 GB |
+| Redis | 1.5 GB | 1.0 GB (maxmemory is 512 MB; 1 GB limit is enough) |
+| Backend (FastAPI) | 1.8 GB | 1.8 GB |
+| nginx | 0.25 GB | 0.25 GB |
+| Kafka (overlay) | 1.0 GB | 1.0 GB |
+| Prometheus + Grafana + exporters | n/a | 1.0 GB |
+| MinIO (cold storage) | n/a | 0.5 GB |
+| Auto-heal watcher + scheduler | n/a | 0.1 GB |
+| Model worker (nightly only, ~01:00 UTC) | n/a | 2.0 GB peak, 0 the rest of the day |
+| **Total** | **≈ 10 GB** | **≈ 11.2 GB steady, ≈ 13.2 GB nightly peak** |
+
+This leaves about 2.5–3 GB of headroom for the OS and page cache. Rule: no new always-on service is added
+without updating this table. Every service must have `mem_limit`, a healthcheck and log rotation.
+
+## End-to-end flow as it actually runs today
+
+```
+Rust agent (default: use_batch_ingest=true, protobuf, AES-GCM)
+  └─ POST /api/v1/ingest/batch  (or WS /api/v1/ingest/ws)
+       └─ ingestion.py: auth → decode → admission → submit_telemetry
+            └─ (Kafka overlay? → KafkaBuffer → consumer) → persist_batch()
+                 └─ HybridStorage.store_raw_payload → PG + clickhouse_outbox   ✅ stored
+                 └─ risk pipeline                                              ❌ NEVER CALLED (F1)
+  └─ POST /api/logs (legacy, only if use_batch_ingest=false)
+       └─ persist_legacy() → process_telemetry_risk()   (only if detection pipeline enabled: F4)
+            └─ extract_features skips status="critical" collectors        ❌ (F2)
+            └─ get_cached_ml_detector → Redis key never written            ❌ (F3)
+            └─ save_risk_event (CH first, then PG)                          ⚠️ (F12)
+Dashboard
+  └─ /api/v1/endpoints → latest risk_events (PG) → shows 0 / LOW when no risk events exist
+  └─ Log Explorer /api/v1/events/search → collector_results (PG)            ✅ works
+  └─ /ws/soc ← "soc" topic only; risk events go to "threats"               ⚠️ (F16)
+```
+
+**Bottom line:** logs are received, stored, and visible in the Log Explorer table. With the default
+agent and default config, **no risk score is ever computed**, and the model never scores real
+telemetry. The dashboard risk column is therefore always 0 / LOW.
+
+---
+
+## Confidence score
+
+| | Before patch | After all P0 + P1 fixes |
+|---|---|---|
+| Logs received and stored | 85% | 95% |
+| Logs reach the scoring pipeline | **10%** (legacy route only, off by default) | 90% |
+| Model (V3) contributes to the score | **0%** (no producer, no scheduler, not in image) | 75% (needs 22 days of history by design) |
+| Risk score correct on dashboard | **15%** | 85% |
+| Logs shown in the dashboard log table | 80% | 90% |
+| Middleware / deployment correctness | 55% | 85% |
+| Security posture of the integration | 45% | 85% |
+| **Overall end-to-end confidence** | **≈ 30 / 100** | **≈ 85 / 100** |
+
+The remaining ~15% after the fixes: the model needs 22 consecutive complete days before it emits
+anything; the "attested daily40" feature contract must be validated with real agents; and live
+load or soak tests have not been run.
+
+---
+
+## Findings and fix plans
+
+Severity: **P0** breaks the core pipeline · **P1** security or reliability defect · **P2** correctness or hygiene.
+Each item is sized for one chat session.
+
+### F1 (P0): The batch ingest route never runs risk scoring
+- **Status:** fixed in f9d5e90 (`server/risk/dispatch.py` queued `risk_eval` job; batch, WS, Kafka and legacy routes share it; inline fallback without a queue; `tests/test_batch_risk_pipeline.py`).
+- **Where:** `server/api/ingestion.py:383` `persist_batch()`. Only `server/api/ingest.py:496`
+  (legacy `/api/logs`) and RAM mode (`server/storage/ram_telemetry.py:637`) call `process_telemetry_risk`.
+- **Impact:** The Rust agent defaults to `use_batch_ingest=true` (`InsiEDR_agent/src/core/config.rs:252`), so
+  every production batch is stored without being scored. No `risk_events` are written, and the dashboard shows 0/LOW.
+- **Plan:**
+  1. Extract a shared `post_persist_risk(storage, payload, tenant_id)` helper from `persist_legacy`
+     (risk evaluation plus the `alert.created` notification).
+  2. Call it from `persist_batch` when `persisted` is true and `risk_in_replay` is false.
+  3. Run it **off the ACK path**. Enqueue a `risk_eval` job on the existing `TaskWorker`
+     (`server/task_queue.py`, which currently registers only `webhook_alert`) with handler
+     `process_telemetry_risk`. This keeps the 10s Kafka receipt and the agent ACK latency bounded.
+     Keep a synchronous fallback for tests.
+  4. Point the legacy route at the same queued path.
+- **Accept when:** a protobuf batch posted to `/api/v1/ingest/batch` produces a `risk_events` row, and
+  `/api/v1/endpoints` returns a non-zero `risk_score` for an LSASS fixture. Add `tests/test_batch_risk_pipeline.py`.
+
+### F2 (P0): Critical collectors are dropped from feature extraction
+- **Where:** `server/risk/pipeline.py:69` (`if col.get("status") != "success": continue`) and
+  `server/ingestion/models.py:198`, which defaults events with critical priority to `status="critical"`.
+- **Impact:** The agent marks LSASS dumps (`lsass.rs:199`), memory injection (`memory_scanner.rs:363`),
+  WMI persistence (`wmi_activity.rs:489`) and IOA alerts (`insiedr-service.rs:1158`) as
+  `status="critical"`. As a result `credential_dumping_suspected`, `threats_detected` and similar features never reach
+  `heuristics/detector.py`, so S1_CRED_DUMP (100) and S1_INJECTION (85) cannot fire. The legacy
+  validator also counts "critical" as a failure.
+- **Plan:**
+  1. Treat `status in ("success", "critical")` as data-bearing in `extract_features_from_payload`.
+  2. In `batch_to_internal_payload`, keep `priority` and `status` separate. Do not derive a
+     "critical" status from priority alone.
+  3. Align `validate_collector_results` summary counting with the agent's `payload.rs:261`, or document
+     "critical = success with alert" in `shared/protocol` and on both sides.
+- **Accept when:** fixture tests show that an LSASS critical collector yields `S1_CRED_DUMP` with risk ≥ 90 through both routes.
+
+### F3 (P0): Model V3 is not connected to live telemetry
+- **Where:** `server/risk/daily_rollup.py` reads `endpoint_daily_feature_rollups`, but **nothing writes it**
+  (only `scripts/demo_simulate_model_v3.py`). `scripts/run_daily_model_pipeline.py` has no scheduler.
+  The `Dockerfile` copies only `model/run/schema.json`, not `predict.py`, `core.py`, the artifacts or
+  `model/.venv`. `ModelV3Worker` therefore raises `FileNotFoundError`.
+- **Impact:** `get_cached_ml_detector()` always returns `None`, so the model never contributes to the score.
+- **Plan:**
+  1. Build the **daily40 producer**: a nightly job that aggregates `collector_results` and `telemetry_events` per
+     `(agent_id, UTC day)` into `endpoint_daily_feature_rollups`, with `observation_complete`, coverage flags
+     and `feature_contract_version` filled in. Follow `model/INPUT_DATA_REQUIREMENTS.md` and
+     `server/risk/daily_adapter.py` `RAW_FEATURES`. Never write zeros for missing sensors.
+  2. Add a `model-worker` image (or a stage in `Dockerfile`) that installs `model/requirements.txt` into
+     `/app/model/.venv` and copies `model/*.py` and the artifacts.
+  3. Add a single-instance scheduler service in compose (supercronic or a loop container) that runs the
+     producer at 00:30 UTC and `run_daily_model_pipeline.py` at 01:00 UTC.
+  4. Use a Redis client with normal timeouts for the writer. The script reuses
+     `ml_cache._redis_client`, which has a 20 ms socket timeout, so `hset` can silently fail.
+- **Accept when:** after a seeded 22-day replay, `insiedr:ml:endpoint:<id>` exists and the `ml_pipeline`
+  detector appears in `correlated_signals_json`.
+
+### F4 (P0): The detection pipeline is off by default and nothing checks it
+- **Where:** `.env.example:126` `INSIEDR_ENABLE_DETECTION_PIPELINE=false`. `docker-compose.yml` does not set it.
+  `config.validate_production_readiness` does not check it.
+- **Plan:** Default it to `true` in compose and the template. Log a loud startup warning and expose
+  `detection_pipeline: disabled` in `/api/v1/system/health` and the dashboard health banner when it is off.
+  Add a production readiness check that requires `INSIEDR_ACKNOWLEDGE_DETECTION_DISABLED=true` to run with it off.
+- **Accept when:** a fresh `docker compose up` scores the first batch.
+
+### F5 (P1): Agent registration can take over existing identities
+- **Where:** `server/api/ingestion.py:636` and `server/storage/repositories/fleet_repo.py:1086`.
+- **Impact:** Anyone holding the shared enrollment token can register an **existing** `endpoint_id`. The
+  server issues a new token and also sets `revoked = FALSE`, which revives revoked agents. With auth not
+  enforced, registration is fully unauthenticated.
+- **Plan:** Reject enrollment-token registration when the credential already exists (409), unless the
+  caller authenticates with the current agent token (rotation) or an operator token with
+  `operator:containment`. Never clear `revoked` on rotation. Audit-log every issuance in
+  `command_audit_log`. Optionally use one-time enrollment tokens.
+- **Accept when:** tests cover re-registration with the enrollment token → 409, revoked agent → 403, and self-rotation → 200.
+
+### F6 (P1): One dashboard for everyone, with no roles and no login (owner decision, 2026-11-28)
+- **Decision:** Remove the admin and analyst roles and the dashboard token login entirely.
+  Everyone who opens the dashboard gets the same full view and actions.
+- **Where:** `server/security/rbac.py` (roles and permissions), `server/api/deps.py` `require_operator`,
+  `server/api/auth.py` and `server/api/operator_sessions.py` (session login),
+  `frontend/src/app/App.tsx` (the "Enter your analyst or admin token" prompt),
+  `frontend/src/components/auth/OperatorGate.tsx`, `frontend/src/stores/session.store.ts`,
+  `INSIEDR_OPERATOR_API_KEY` / `INSIEDR_OPERATOR_ROLES` in config and `.env.example`, and the per-role checks
+  in `server/api/agents.py`, the `server/api/v1/*` routers, `model_review.py` and `/ws/soc`.
+- **Plan:**
+  1. Replace `require_operator(...)` with one `dashboard_principal()` dependency. It always returns a single
+     principal (`actor="dashboard"`, default tenant) and records the client IP. Delete the role tables
+     and permission checks.
+  2. Remove the login, logout and session API, the `OperatorGate` component and the token prompt. The dashboard
+     opens directly on the overview page.
+  3. Remove the operator key and role settings from config, `.env.example`, the production readiness check,
+     the Kubernetes `app.env` and the tests. Rewrite the RBAC tests to assert that there is a single principal.
+  4. **Replace the login with network-level safety, because the dashboard can isolate and terminate endpoints:**
+     - In nginx, allow dashboard paths (`/`, `/dashboard/`, `/api/*` except agent ingest, and `/ws/soc`) only from a
+       configurable SOC IP list (`DASHBOARD_ALLOW_CIDRS`, for example the admin PCs) and deny everyone else.
+       Agent paths (`/api/v1/ingest/*`, `/api/v1/agent/*`, `/api/agent/*`, `/api/logs`) stay open to the lab LAN.
+     - Keep `command_audit_log` for every containment or remediation action, recorded with the real client
+       IP (shared with F7).
+     - Add a confirmation dialog in the UI before isolate, terminate, lock and rollback.
+- **Accept when:** the dashboard loads with no prompt from an allowed IP, returns 403 from a lab PC IP, and agents
+  keep ingesting. Every action appears in the audit log with its source IP.
+
+### F7 (P1): Forwarded headers are trusted from untrusted peers
+- **Where:** `server/api/deps.py:71` `extract_client_ip` trusts the first `X-Forwarded-For` entry unconditionally (it
+  feeds the audit log). `ingestion.py:167` and `ingest.py:293` trust `X-Forwarded-Proto` from **any** RFC1918
+  peer, which includes LAN agents when the backend is reached directly. `nginx.conf` uses
+  `$proxy_add_x_forwarded_for`, which passes through client-supplied values.
+- **Plan:** Add `INSIEDR_TRUSTED_PROXIES` (a CIDR list that defaults to the compose network) and one shared
+  `resolve_client(request)` helper used everywhere. In nginx, set `X-Forwarded-For $remote_addr`. Remove the
+  duplicated `_is_https_request` and inline checks.
+
+### F8 (P1): Edge and TLS configuration gaps
+- **Where:** `nginx/nginx.conf`. Port 80 serves the full dashboard and the ingest API in plaintext. There is
+  no HSTS or security headers. `limit_conn_zone` is declared but never applied. Certificates are mounted read-write, and the entrypoint
+  runs `apk add` at runtime.
+- **Also:** `config.py:376` production readiness *requires* static `INSIEDR_AGENT_TOKENS` or a bearer token, but the agent
+  enrolls through DB credentials. Production startup therefore fails, or forces a shared token.
+- **Plan:** Port 80 should return a 301 to 443 (keep `/api/health/live` for the probe). Add HSTS,
+  `X-Content-Type-Options`, `frame-ancestors` and a CSP. Apply `limit_conn agent_connections` on the ingest locations.
+  Mount certificates read-only. Change readiness to accept static tokens **or** `INSIEDR_ENROLLMENT_TOKEN` plus DB credentials.
+
+### F9 (P1): The batch route skips replay and freshness checks
+- **Where:** `server/api/ingestion.py` and `server/ingestion/models.py`. The legacy route enforces `_validate_age`
+  (`ingest.py:76`). The batch route accepts any `event_time`, including future ones. Plain (unencrypted) JSON and protobuf
+  batches (`tls-batch-v1`, `tls-protobuf-v1`) are accepted whatever `INSIEDR_ENABLE_PLAINTEXT_CRYPTO` says.
+- **Plan:** Clamp or reject events outside `[now - replay_window, now + 5 min]` and report rejected
+  counts in the ACK. Add `INSIEDR_REQUIRE_PAYLOAD_ENCRYPTION` (default true in production) so that unencrypted batches are
+  rejected unless TLS client auth is in place.
+
+### F10 (P1): Event-loop blocking on the legacy ingest route
+- **Where:** `server/api/ingest.py:214`. `threading.BoundedSemaphore.acquire(timeout=2.0)` runs **on the event loop**,
+  so under load every request, WebSocket and SSE stalls for up to 2s. `server/app.py` also calls `time.sleep(2)` and runs migrations in the async lifespan.
+- **Plan:** Replace it with an `anyio.CapacityLimiter` or `asyncio.Semaphore` plus `wait_for`. Move the startup retry
+  loop and `ensure_migrations` to `anyio.to_thread.run_sync`.
+
+### F11 (P1): Kafka consumer poison pill and thread starvation
+- **Where:** `server/ingestion/kafka_buffer.py:740`. Any non-`ValueError` exception (AES `InvalidTag`,
+  `KeyError` from a malformed record, IngestError ≥ 500) pauses the partition and retries **forever**, with no
+  attempt cap and no DLQ. One bad record blocks every agent hashed to that partition, and those agents get 503s.
+  Separately, `submit()` blocks an anyio worker thread for up to 10s per request (the default limiter is 40 threads),
+  and the legacy path runs risk scoring synchronously inside the consumer, inside that same 10s budget.
+- **Plan:**
+  1. Classify errors. Decrypt, decode and validation errors go to `insiedr.telemetry.dlq.v1` (or the existing file DLQ) and the
+     offset is committed. Transient storage errors keep the retry with capped backoff and a metric.
+  2. Move risk scoring off the consumer (shared with F1).
+  3. Size a dedicated `CapacityLimiter` for Kafka submits so they cannot starve DB reads.
+  4. Add a readiness signal when a partition has been paused longer than N seconds.
+
+### F12 (P1): Risk event persistence order defeats the authoritative store
+- **Where:** `server/storage/repositories/threat_repo.py:42`. It writes ClickHouse first. If that raises, the
+  **PostgreSQL write never happens**, and the pipeline swallows the error. Risk events also bypass the
+  transactional outbox. `list_risk_events` prefers ClickHouse, which can be stale or partial compared with PostgreSQL.
+- **Plan:** Write to PostgreSQL first, inside a transaction that also enqueues a `risk_events` outbox row. Let the
+  reconciler replicate it to ClickHouse. Read the dashboard and fleet views from PostgreSQL, and keep ClickHouse for analytics.
+
+### F13 (P2): Reconciler head-of-line blocking
+- **Where:** `server/storage/reconciler.py:113`. One poison outbox row fails the whole claimed batch on every retry
+  (up to a 300s backoff), so ClickHouse replication, `telemetry_events` and analytics freeze.
+- **Plan:** When a batch fails, bisect it to isolate the bad rows. After N attempts with a non-transient error class, move the row to
+  `quarantined` and raise an operations alert. Healthy rows keep flowing.
+
+### F14 (P1): Batch username fallback "SYSTEM" pollutes user baselines
+- **Where:** `server/ingestion/models.py:180`. Payloads without a username become `"SYSTEM"`, and
+  `BaselineEngine` keys user baselines by username, so every host shares one "SYSTEM" baseline. This produces cross-host
+  contamination and inflated or deflated z-scores.
+- **Plan:** Leave `username` empty (or use the agent's `active_username`) when it is unknown. Skip the user baseline when
+  the username is empty or a system account (`SYSTEM`, `LOCAL SERVICE`, `NETWORK SERVICE`, names ending in `$`). Confirm the agent sends
+  `active_username` in the batch header.
+
+### F15 (P2): Route shadowing hides the tamper-alerts endpoint
+- **Where:** `server/api/agents.py:114` `GET /agents/{agent_id}` is registered before `:685`
+  `GET /agents/tamper-alerts`, so the second route is unreachable.
+- **Plan:** Register static routes before parameterized ones, or rename the route to `/agents/_/tamper-alerts`. Add a route-table test.
+
+### F16 (P2): Live dashboard updates do not cover risk on the batch route
+- **Status:** fixed in f9d5e90 (`risk.updated` + `alert.created` on `/ws/soc` after scoring, `endpoint.status` from the batch route; dashboard invalidates endpoint/risk/alert queries in `SOCLayout`).
+- **Where:** `server/api/events.py:227` publishes risk to the `threats` topic, but `/ws/soc` subscribes to `soc` only.
+  `persist_batch` emits no `endpoint.status` or `alert.created`. The dashboard therefore refreshes risk only by polling.
+- **Plan:** After risk evaluation (F1), publish `alert.created` or a new `risk.updated` SOC message with
+  `{endpoint_id, risk_score, risk_level}` from one shared helper. Add `endpoint.status` to the batch route as well.
+  Update `SOC_MESSAGE_TYPES` and the front-end handler to invalidate the endpoints query.
+
+### F17 (P1): Deployment drift in compose
+- **Where:** `docker-compose.yml` backend volumes. Host `./server/dashboard/dist` is bind-mounted **over** the
+  frontend assets built in the image, which is stale or fails if missing (`create_host_path: false`). A single file,
+  `server/storage/telemetry_queries.py`, is also bind-mounted over the image. `Dockerfile.backend` and `Dockerfile.frontend`
+  are unused. There is no model worker or scheduler service (F3), and no Kafka in the base stack.
+- **Plan:** Remove both source bind mounts so the image is the source of truth. Delete or wire up the unused Dockerfiles.
+  Add the `model-worker` and scheduler services. Document the overlay order
+  (`-f docker-compose.yml -f docker-compose.kafka.yml [-f docker-compose.sds.yml]`).
+
+### F18 (P2): Architecture documentation does not match the code
+- **Where:** `docs/ARCHITECTURE.md` §2 claims "8x ML background workers" via `task_queue.py`. The task queue
+  handles only `webhook_alert`, and `app.state.ml_executor` is always `None`. The ML boundary description also omits the
+  daily40 / Redis cache design.
+- **Plan:** Update it after F1 and F3 land so it describes the real flow. Use the diagram at the top of this file.
+
+### F19 (P2): The WebSocket ingest heartbeat drops tenant scope
+- **Where:** `server/api/ingestion.py:794`. The HTTP route passes `tenant_id` to `upsert_agent_heartbeat`, but the WebSocket route does not.
+- **Plan:** Factor the piggyback handling into one function that both routes call.
+
+### F20 (P2): Runtime DDL in the request path
+- **Where:** `fleet_repo.py:1098` runs `CREATE TABLE` / `ALTER TABLE agent_credentials` inside `register_agent_credential`,
+  in parallel with migration `018_agent_credentials_and_batches_pg.sql`.
+- **Plan:** Rely on migrations only, and fail readiness if the table is missing.
+
+---
+
+## Architecture enhancements (agreed 2026-11-28)
+
+These come after the core pipeline fixes. Each is sized for one chat and checked against the RAM budget above.
+
+### E1: Self-healing on Compose (instead of Kubernetes for now)
+- **Why not Kubernetes yet:** on one VM it can't survive the VM failing, k3s costs about 1 GB of RAM, and the
+  single-owner pieces (ingest journal, outbox reconciler) would need re-testing. The existing
+  `deploy/kubernetes/` manifests stay for when a second machine exists. Moving to k3s then is phase E8.
+- **Plan:**
+  1. Add an auto-heal watcher container. It restarts any container whose healthcheck reports `unhealthy`;
+     `restart: unless-stopped` only restarts containers that exit.
+  2. Give every service (including Kafka, MinIO, the scheduler and monitoring) a healthcheck, `mem_limit`,
+     `restart` and log rotation.
+  3. Add a systemd unit on the VM that runs `docker compose up -d` at boot with the agreed overlays.
+  4. Add `scripts/ops/backup.sh` (nightly `pg_dump` plus ClickHouse `BACKUP` to off-host storage) and a restore runbook.
+- **Accept when:** killing the backend process or making its health endpoint fail causes a restart within 60 s,
+  and the stack comes back after a VM reboot.
+
+### E2: Monitoring with Prometheus and Grafana (about 1 GB)
+- **Plan:**
+  1. Add Prometheus (15-day retention, 30 s scrape interval) and Grafana to compose on an internal network.
+     Grafana is published through nginx at `/grafana/`, behind the same SOC IP allow-list as the dashboard.
+  2. Scrape the backend's `/internal/metrics`, ClickHouse's built-in Prometheus endpoint, plus `postgres_exporter`,
+     `redis_exporter`, `node_exporter` (host RAM, disk I/O and HDD usage), cAdvisor (per-container RAM) and Kafka lag.
+  3. Add dashboards for: ingest rate and ACK latency, Kafka consumer lag and paused partitions, outbox backlog,
+     risk events per hour, container RAM against limits, and disk usage.
+  4. Add alert rules for: container RAM above 90% of its limit, disk above 80%, outbox older than 5 min, any Kafka
+     partition paused longer than 2 min, no telemetry from any agent for 15 min, and the nightly model job failing.
+- **Accept when:** every panel shows data, and stopping ClickHouse fires an alert.
+
+### E3: ClickHouse storage tuning
+- **Plan:**
+  1. **Duplicate removal:** move `collector_results` and `risk_events` to `ReplacingMergeTree`, with the event or payload
+     ID in the sort key. Dashboard queries use `FINAL` or `argMax`. Migrate with a new table plus
+     `INSERT SELECT` and a swap, never in place.
+  2. **Partitioning:** keep **monthly** partitions in ClickHouse. With 30–60 PCs, daily partitions create many tiny files on the HDD.
+     PostgreSQL already partitions daily (`004_table_partitioning.sql`). Add
+     `ttl_only_drop_parts = 1` so expired months are dropped whole.
+  3. **Compression:** `Delta` + `ZSTD` codecs on timestamps, `LowCardinality(String)` on hostname, username,
+     collector, status and risk level, and `ZSTD(3)` on cold data.
+  4. **Critical alerts view:** a materialized view from `telemetry_events` (where status is `critical` or priority is
+     `critical`) into a `critical_alerts` table with 365-day retention, for alert history and analytics.
+     Real-time alerting stays in the backend risk pipeline (F1).
+  5. **Keep inserts batched:** keep the batcher limits (15,000 rows or 5 s) and verify ClickHouse sees fewer than 1 insert per second per table.
+- **Accept when:** inserting a duplicate collapses after `OPTIMIZE ... FINAL`, compressed size drops (measure before and after),
+  and a critical LSASS fixture appears in `critical_alerts`.
+
+### E4: Unified retention policy
+
+| Data | Hot (PostgreSQL / ClickHouse) | Cold (MinIO) | Delete |
+|---|---|---|---|
+| Raw encrypted payloads | 14 days in PostgreSQL, 30 days in ClickHouse | 90 days | after 90 days |
+| Collector events / telemetry | 30 days in PostgreSQL, 90 days in ClickHouse | 1 year | after 1 year |
+| Risk events, critical alerts | 180 days (365 for critical) | 3 years, immutable | after 3 years |
+| Model V3 daily scores | 1 year | 3 years, as Parquet | after 3 years |
+| Command audit log | 1 year | 3 years, immutable | never automatic |
+
+- **Plan:** make the existing TTLs and maintenance worker match this table, read the values from one config block,
+  and show the current settings on the dashboard's storage health page.
+
+### E5: Automated cold storage, model output archive and immutable storage (MinIO, about 0.5 GB)
+- **Plan:**
+  1. Turn on the existing `docker-compose.sds.yml` overlay. Point MinIO's data at **a separate disk or NAS**, because
+     MinIO on the same HDD gives no protection against disk failure.
+  2. ClickHouse moves old data automatically with `TTL ... TO VOLUME 'cold'` (from `deploy/clickhouse/sds-storage.xml`).
+  3. **Model output archive:** the nightly job writes each day's Model V3 results to
+     `s3://insiedr-archive/model-v3/date=YYYY-MM-DD/*.parquet`. This replaces the vector database idea: Model V3 outputs
+     scores and probabilities, not embeddings, so a vector database would cost 2–4 GB of RAM for no benefit.
+  4. **Immutable storage:** create the audit and alert buckets with MinIO object lock in compliance mode, so archived
+     evidence cannot be changed or deleted before its retention date.
+- **Accept when:** data older than the hot period appears in MinIO, and deleting a locked object is refused.
+
+### E6: Internal certificates and HTTPS for agents
+- **Plan:**
+  1. Let's Encrypt can't issue a certificate for the private IP `172.16.22.198`. Create an internal certificate
+     authority (`scripts/ops/make_ca.sh`) and issue the nginx certificate with `172.16.22.198` in its SubjectAltName.
+  2. Ship the CA certificate with the agent package and change agent configs from `http://...:5000` to `https://172.16.22.198`,
+     with certificate checking on. Coordinate with the agent repo.
+  3. Port 80 redirects to 443, except `/api/health/live`. Then set `INSIEDR_REQUIRE_HTTPS=true` (F8).
+  4. Add a renewal reminder alert in Prometheus for 30 days before the certificate expires.
+- **Accept when:** an agent ingests over HTTPS with certificate checking on, and plain HTTP is redirected.
+
+### E7: Protobuf inside the server's Kafka records (optional)
+- Agent-to-server traffic already uses protobuf. Inside the server, `kafka_buffer.py` re-encodes records as JSON. Switching
+  them to protobuf saves CPU and space, but it is optional and low priority.
+
+### E8: Kubernetes (k3s), only when a second machine is available
+- Reuse `deploy/kubernetes/`. Before adding replicas, test that the outbox reconciler and the ingest journal behave correctly
+  when two backend pods run at once.
+
+### Not recommended for this server
+
+| Suggestion | Reason |
+|---|---|
+| Elasticsearch | Does the same job as ClickHouse (log search). Needs 2–4 GB or more of Java memory and is hard on an HDD. |
+| Apache Spark / Flink | Built for clusters and large data. At 30–60 PCs, ClickHouse and the Kafka consumer are faster and use far less memory. Use Spark only for offline training on another machine. |
+| Vector database for model output | Model V3 has no embeddings. Parquet files in MinIO cover the cold-storage need (E5). |
+| Extra load balancer | The backend runs one process by design (single journal owner). nginx already handles proxying and TLS. |
+
+---
+
+## Execution order (one chat each)
+
+**Phase A: make the pipeline score logs (do first)**
+1. **F1 + F16**: score the batch route through a queued risk job, and publish live risk updates
+2. **F2 + F14**: fix the critical-collector and username contract (coordinate with the agent repo)
+3. **F4**: turn the detection pipeline on with config guards
+4. **F12 + F13**: make risk persistence authoritative and harden the reconciler
+
+**Phase B: one dashboard and a safe edge**
+5. **F6**: remove roles and login, one dashboard for everyone, nginx IP allow-list, action confirmations
+6. **F5 + F7 + F9**: fix the identity takeover, proxy trust and batch freshness
+7. **E6 + F8**: internal CA, HTTPS for agents, port 80 redirect and security headers
+
+**Phase C: reliability and operations**
+8. **F10 + F11**: harden the event loop and Kafka
+9. **E1 + F17**: auto-heal, healthchecks, boot unit, backups and compose cleanup
+10. **E2**: Prometheus and Grafana
+
+**Phase D: model and storage**
+11. **F3**: daily40 producer, model worker image and nightly scheduler
+12. **E3 + E4**: ClickHouse tuning, critical alerts view and the unified retention policy
+13. **E5**: MinIO cold storage, model output archive and immutable buckets
+
+**Phase E: hygiene**
+14. **F15, F19, F20, F18, E7**: route fix, WebSocket tenant, migrations only, docs update, optional protobuf in Kafka
+
+Before each chat, run `python -m pytest tests/ -v` to record a baseline. After each fix, add the listed acceptance
+test and update the RAM budget table if a service was added.
