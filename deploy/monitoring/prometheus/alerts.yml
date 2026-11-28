@@ -1,0 +1,73 @@
+# E2 alert rules. Visible in Prometheus and on the Grafana "InsiEDR Pipeline" dashboard (Firing alerts).
+# No Alertmanager yet: add one with an email or webhook receiver when a notification channel exists.
+groups:
+  - name: insiedr-platform
+    rules:
+      - alert: ScrapeTargetDown
+        expr: up == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.job }} ({{ $labels.instance }}) is not answering Prometheus"
+          description: "Stopped or unhealthy container. Check docker compose ps and the autoheal logs."
+
+      - alert: ContainerMemoryNearLimit
+        expr: |
+          (
+            container_memory_working_set_bytes{container_label_com_docker_compose_service!=""}
+            / (container_spec_memory_limit_bytes{container_label_com_docker_compose_service!=""} > 0)
+          ) > 0.90
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.container_label_com_docker_compose_service }} uses {{ $value | humanizePercentage }} of its memory limit"
+
+      - alert: DiskUsageHigh
+        expr: |
+          (1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs|ramfs"}
+               / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|nsfs|ramfs"}) > 0.80
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Disk {{ $labels.mountpoint }} is {{ $value | humanizePercentage }} full"
+
+      - alert: BackendHealthProbeFailing
+        expr: probe_success{job="health-probes"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "Health probe {{ $labels.instance }} is failing"
+          description: "/api/health/ready failing usually means PostgreSQL (or Kafka) is unreachable from the backend."
+
+  - name: insiedr-pipeline
+    rules:
+      - alert: OutboxOldestRowStale
+        expr: insiedr_outbox_oldest_pending_seconds > 300
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Oldest ClickHouse outbox row is {{ $value | humanizeDuration }} old"
+          description: "Replication to ClickHouse is behind or stuck (reconciler, ClickHouse health)."
+
+      - alert: ReplicationQuarantineNonZero
+        expr: insiedr_outbox_quarantine_rows > 0 or increase(insiedr_replication_quarantined_total[15m]) > 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Outbox rows are in clickhouse_outbox_quarantine (F13)"
+          description: "Inspect clickhouse_outbox_quarantine.error_reason, fix, then replay or clear the rows."
+
+      - alert: KafkaPartitionPaused
+        expr: kafka_paused_max_seconds > 120
+        labels: {severity: critical}
+        annotations:
+          summary: "A Kafka partition has been paused for {{ $value | humanizeDuration }}"
+          description: "The consumer keeps failing to store one record; ingest on that partition is stalled."
+
+      - alert: NoTelemetryFromAnyAgent
+        expr: sum(increase(ingest_accepted_events_total{job="backend"}[15m])) == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "No telemetry accepted from any agent for 15 minutes"
+          description: "Check nginx, the agent ingest paths, the backend logs and the lab network."

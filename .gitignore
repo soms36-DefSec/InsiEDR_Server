@@ -50,6 +50,10 @@ deploy/clickhouse/*
 !deploy/clickhouse/low-memory.xml
 !deploy/clickhouse/query-limits.xml
 !deploy/clickhouse/sds-storage.xml
+!deploy/clickhouse/backups.xml
+!deploy/clickhouse/prometheus.xml
+!deploy/monitoring/
+!deploy/systemd/
 !deploy/sds/
 !deploy/kubernetes/
 
