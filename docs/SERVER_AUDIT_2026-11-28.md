@@ -237,6 +237,20 @@ Each item is sized for one chat session.
   4. Add a readiness signal when a partition has been paused longer than N seconds.
 
 ### F12 (P1): Risk event persistence order defeats the authoritative store
+> **Status: done in d3136f3** (branch `claude/live-telemetry-l4-1435fb`, on top of L2). `PostgresStorage.save_risk_event`
+> inserts the `risk_events` row (`RETURNING id, created_at`) and a `risk_events` row in `clickhouse_outbox` in the same
+> transaction; if the outbox insert fails on PostgreSQL, both roll back and the caller sees the error. SQLite demo
+> databases without a usable outbox keep the risk row. `ThreatRepository.save_risk_event` writes PostgreSQL only;
+> the reconciler replicates the row (`ClickHouseStorage.replicate_outbox_batch` turns the JSON `created_at` back into a
+> datetime). The ClickHouse id is `uuid5(namespace, "risk_events:<pg id>")`, so a replay inserts the same id, ready for
+> the `ReplacingMergeTree` move in E3. `list_risk_events` (alerts, fleet, endpoints, stats, export) reads PostgreSQL.
+> F1 pipeline check: `dispatch.evaluate_and_notify` → `process_telemetry_risk` → `storage.save_risk_event` →
+> `HybridStorage` → `ThreatRepository` → PostgreSQL; `risk.updated`/`alert.created` are published after that commit,
+> so a dashboard refetch on `risk.updated` now finds the row (before, the list preferred ClickHouse, which received
+> risk events through the async batcher and could lag or miss them). A PostgreSQL save failure is still caught by
+> the pipeline, now logged at ERROR. `get_user_risk_scores` and `list_anomalies` still prefer ClickHouse (analytics;
+> follow-up if they need to be exact). `save_model_output` keeps its ClickHouse-then-PostgreSQL order (model code,
+> out of scope here).
 - **Where:** `server/storage/repositories/threat_repo.py:42`. It writes ClickHouse first. If that raises, the
   **PostgreSQL write never happens**, and the pipeline swallows the error. Risk events also bypass the
   transactional outbox. `list_risk_events` prefers ClickHouse, which can be stale or partial compared with PostgreSQL.
@@ -244,6 +258,29 @@ Each item is sized for one chat session.
   reconciler replicate it to ClickHouse. Read the dashboard and fleet views from PostgreSQL, and keep ClickHouse for analytics.
 
 ### F13 (P2): Reconciler head-of-line blocking
+> **Status: done in d3136f3.** `ReplicationReconciler.reconcile_once` classifies a failed claim
+> (`classify_replication_error`): **transient** (connection/timeout/OS errors, `OperationalError`, "unavailable",
+> ClickHouse codes such as 159/209/210/241/243/252) releases the whole claim with the usual backoff and never
+> quarantines, whatever the attempt count; **data** (`ValueError`/`TypeError`/`KeyError`, `DataError`, ClickHouse codes
+> such as 6/27/41/53/70/117/376) and **unknown** errors bisect the claim: only segments known to fail are split, so one
+> poison row in n costs about 2·log2(n) extra inserts, capped by `INSIEDR_OUTBOX_MAX_BISECT_INSERTS` (32); rows left
+> untried go back to pending with no delay. Healthy rows complete under the same fenced claim and advance the
+> watermark. An isolated row is quarantined through `OutboxRepository.quarantine` (into
+> `clickhouse_outbox_quarantine`) only when its error is a **data** error and it has reached
+> `INSIEDR_OUTBOX_QUARANTINE_AFTER` (5) attempts; otherwise it is released alone with backoff
+> (`OutboxRepository.release(..., ids=...)`). A transient error during bisection keeps the completed rows and
+> releases the rest. Visibility: `/internal/metrics` gains `insiedr_replication_quarantined_total`,
+> `insiedr_replication_bisected_batches_total`, `insiedr_replication_bisect_inserts_total`,
+> `insiedr_replication_failures_total{class}` and `insiedr_replication_rows_completed_total`; the operations snapshot
+> (`/api/v1/operations/health`, `/api/v1/system/health`) raises `replication_quarantine` while any outbox row is
+> quarantined, and quarantined rows no longer hold `replication_lag` on. The storage health page shows the count.
+> Note: the replicated watermark skips a quarantined telemetry row (it is no longer pending), so the L2 router may
+> serve that period from ClickHouse without it until the row is replayed.
+> **Operator commands** (inspect, then replay or discard):
+> `SELECT quarantine_id, outbox_id, target_table, attempts, error_reason, quarantined_at FROM clickhouse_outbox_quarantine ORDER BY quarantined_at DESC LIMIT 20;`
+> replay after fixing the cause: `UPDATE clickhouse_outbox SET status = 'pending', attempts = 0, next_attempt_at = NULL WHERE status = 'quarantined' AND outbox_id IN (...);`
+> discard: `DELETE FROM clickhouse_outbox WHERE status = 'quarantined' AND outbox_id IN (...);` (the copy in
+> `clickhouse_outbox_quarantine` stays as evidence).
 - **Where:** `server/storage/reconciler.py:113`. One poison outbox row fails the whole claimed batch on every retry
   (up to a 300s backoff), so ClickHouse replication, `telemetry_events` and analytics freeze.
 - **Plan:** When a batch fails, bisect it to isolate the bad rows. After N attempts with a non-transient error class, move the row to
@@ -355,6 +392,33 @@ These come after the core pipeline fixes. Each is sized for one chat and checked
   `deduplicate_merge_projection_mode` (`'drop'` or `'rebuild'`); set it before upgrading past 24.3.
 
 ### E4: Unified retention policy
+> **Status: done in a8e4aad (policy, maintenance, ClickHouse TTLs) and bc715ab (dashboard)**, except the cold
+> column: the MinIO tier (E5) is **not active**, so data is deleted when its hot period ends and the cold/"delete
+> after" columns are the target only (the dashboard says so). The single config block is
+> `server/storage/retention_policy.py` (`RetentionPolicy.from_env()`, `INSIEDR_RETENTION_*` variables listed in
+> `.env.example`; `INSIEDR_PAYLOAD_RETENTION_DAYS`/`INSIEDR_FEATURE_RETENTION_DAYS` remain aliases for raw payloads and
+> features). Consumers: the PostgreSQL maintenance worker (L4), ClickHouse TTLs (`clickhouse_ttl_statements()`,
+> mirrored by ClickHouse migration `004_retention_policy_ttl.sql` and checked by a test), the cold-tier rules
+> (`clickhouse_tiering.TABLE_RULES`) and `GET /api/v1/system/health` → `retention` (policy rows, maintenance worker
+> state, ClickHouse TTL actual vs expected), shown as the **Retention Policy** card on Storage & Pipeline Health.
+> Mapping: raw payloads 14 d PostgreSQL / 30 d ClickHouse; telemetry 30 d / 90 d (`payload_json` 14 d in
+> PostgreSQL); risk events, anomalies and model outputs 180 d, critical risk events and anomalies 365 d (PostgreSQL
+> row deletes and ClickHouse `TTL ... , ... WHERE risk_level != 'critical'`); Model V3 daily scores
+> (`endpoint_daily_model_scores`) 365 d; command audit log never deleted automatically.
+> **Behaviour changes:** before, the maintenance worker deleted `risk_events`, `anomalies` and `model_outputs` with the
+> payload cutoff (14 d in `.env.example`, 30 d by default), and `collector_results` with the payload cutoff; now
+> 180/365 d and 30 d. ClickHouse `anomalies` drop from 365 d to 180 d for non-critical rows. Partition granularity adds
+> slack: up to 7 more days in PostgreSQL (weekly partitions are dropped only once the whole week expired) and up to a
+> month in ClickHouse (`ttl_only_drop_parts` on monthly partitions).
+> **Deploy:** ClickHouse migration 004 runs at backend start; every statement is metadata-only (the runner sends
+> `materialize_ttl_after_modify = 0` with each ALTER because of the file's `-- insiedr:settings` line), so it finishes
+> in seconds and rewrites no parts. Check with
+> `docker compose exec clickhouse clickhouse-client -q "SELECT name FROM insiedr_analytics.ch_schema_migrations"`.
+> After changing a `*_CH_DAYS` value: `docker compose exec backend python scripts/apply_retention_ttls.py --dry-run`,
+> then without `--dry-run`. **Rollback:** set the previous periods in `.env` and re-run that script (or apply the old
+> `TTL` clauses from `clickhouse_schema.sql` with `SETTINGS materialize_ttl_after_modify = 0`);
+> `ALTER TABLE <t> MODIFY SETTING ttl_only_drop_parts = 0` restores row-level TTL merges. If the E5 tiering DDL had been
+> applied, run `configure_tiering` again after 004.
 
 | Data | Hot (PostgreSQL / ClickHouse) | Cold (MinIO) | Delete |
 |---|---|---|---|
@@ -571,6 +635,62 @@ efficiently on the 16 GB HDD host. The model is out of scope here.
 - Rate-limit histogram and facet refreshes to once every 15 s in live mode.
 
 ### L4: Database management on the HDD
+> **Status: done in a8e4aad** (with E4, F12 and F13; dashboard in bc715ab). Maintenance worker
+> (`server/storage/maintenance.py`, hourly, 120 s budget, `INSIEDR_MAINTENANCE_ENABLED`):
+> - **Retention drops whole weekly partitions** of `raw_payloads` (14 d) and `collector_results` (30 d), including
+>   `*_old_data`, once a partition's upper bound is past the cutoff. There is no `DELETE` on these parents any more; only
+>   stray rows in the `DEFAULT` partition are deleted in 5,000-row batches. Unpartitioned tables keep bounded batched
+>   `DELETE`s (risk events, anomalies, model outputs, features, model scores).
+> - **BRIN** `(event_time) WITH (pages_per_range = 32)` on each `collector_results` week that ended more than 7 days ago
+>   (`<partition>_event_time_brin`). Plain `CREATE INDEX` on the partition: one sequential read, blocks writes to that
+>   old partition only (late uploads wait at most the 300 s statement timeout; `lock_timeout` 1 s means it skips a busy
+>   partition and retries next hour).
+> - **Per-partition autovacuum**: current/future weeks get `vacuum_scale_factor 0.05`, `analyze 0.02`,
+>   `vacuum_insert_scale_factor 0.05` (fresh statistics and visibility map for index-only scans); older weeks get
+>   `0.2 / 0.1 / 0.5` and `autovacuum_vacuum_cost_delay = 10` (rare, throttled visits). `ALTER TABLE ... SET` takes
+>   `SHARE UPDATE EXCLUSIVE`: reads and inserts continue. Only changed settings are written.
+> - **`payload_json` for the hot window only** (E4, 14 d): weeks that ended before the window are walked in primary-key
+>   order, `UPDATE ... SET payload_json = NULL` in 5,000-id batches with a pause, progress in `retention_progress`
+>   (resumes after restarts; dropped partitions forget their cursor). With `INSIEDR_STORE_PLAINTEXT_PAYLOADS=false` (the
+>   default) the column is already NULL and no row is rewritten. Log Explorer rows use the projected columns (L1); the
+>   details drawer shows no raw payload for PostgreSQL rows older than 14 days.
+> - **GIN `payload_json` index dropped** by PostgreSQL migration `024_db_management_l4_pg.sql`
+>   (`idx_collector_results_payload_json_part` on the partitioned table, `idx_collector_results_payload_json` from 003).
+>   **Not gated on `auto` mode, on purpose:** `jsonb_path_ops` serves only `@>`, `@?` and `@@`, and no server query
+>   uses them (payload search is `CAST(payload_json AS TEXT) LIKE`, guarded by a test). The index never sped up a
+>   search in any mode; it only cost write I/O and disk. With `auto`, payload search runs on ClickHouse once
+>   replication covers the range (L2); **PostgreSQL payload-search fallbacks stay slow** (a scan of the time-pruned weekly
+>   partitions, capped at 100 rows / 5 s in auto mode, uncapped in `postgres` mode, as before).
+> **Tests:** `tests/test_db_management_l4.py` (38: F12, F13, E4, L4, migrations well formed). **Not run against a real
+> PostgreSQL or ClickHouse** (none in the dev environment): PostgreSQL is SQLite or a scripted fake connection,
+> ClickHouse a Mock. Still to check on the VM: migration 024's lock wait, the BRIN build time per partition, that
+> ClickHouse 24.3 accepts the two-rule `TTL ... WHERE` on `risk_events`/`anomalies`, and that `system.tables` shows the
+> new TTLs.
+> **Deploy (SASTRA VM):**
+> 1. Rebuild the dashboard on the host (`cd frontend && npm ci && npm run build && cd ..`), then
+>    `docker compose up -d --build`. PostgreSQL migration 024 runs at backend start: `DROP INDEX` on the partitioned
+>    index takes `ACCESS EXCLUSIVE` on `collector_results` and all its partitions until commit; the drop itself only
+>    unlinks files (well under a second), but it must wait for running queries on the table. `lock_timeout = 5s`
+>    makes it fail fast instead of blocking ingest behind a long query; the backend then fails its startup migration
+>    and Compose restarts it, which retries. To avoid that, apply it in a quiet minute first:
+>    `docker compose exec db psql -U insiedr -d insiedr_db -c "SET lock_timeout='5s'; DROP INDEX IF EXISTS idx_collector_results_payload_json_part; DROP INDEX IF EXISTS idx_collector_results_payload_json;"`
+>    (the migration's `IF EXISTS` then does nothing). ClickHouse migration 004: see E4 (metadata-only, seconds).
+> 2. The first maintenance run after deploy does the one-off catch-up within its 120 s budget per hour: drops
+>    partitions that only the old row-delete path was trimming, BRIN on older weeks one by one, and autovacuum settings.
+>    To run it at a chosen time instead: `docker compose exec backend python scripts/retention_cleanup.py --max-run-seconds 600`
+>    (repeat until `status` is `ok`). Check `SELECT status, finished_at, details_json FROM maintenance_runs;`.
+> 3. Optional, to return the GIN index's disk space to the OS sooner: nothing to do (dropping an index frees its files
+>    immediately). Space freed by `payload_json = NULL` is reused by new rows after autovacuum; it shrinks on disk only
+>    when the partition is dropped at 30 days.
+> **Rollback:** code: redeploy the previous image (the old maintenance worker ignores `retention_progress` and the BRIN
+> indexes). GIN index (only if a feature needs JSON containment): build it per partition with
+> `CREATE INDEX CONCURRENTLY <partition>_payload_json_gin ON <partition> USING gin (payload_json jsonb_path_ops);`
+> for each partition, then `CREATE INDEX idx_collector_results_payload_json_part ON ONLY collector_results USING gin
+> (payload_json jsonb_path_ops);` and `ALTER INDEX idx_collector_results_payload_json_part ATTACH PARTITION
+> <partition>_payload_json_gin;` for each (no long write lock). BRIN: `DROP INDEX CONCURRENTLY <partition>_event_time_brin;`.
+> Autovacuum: `ALTER TABLE <partition> RESET (autovacuum_vacuum_scale_factor, autovacuum_analyze_scale_factor,
+> autovacuum_vacuum_insert_scale_factor, autovacuum_vacuum_cost_delay);`. NULLed `payload_json` values cannot be
+> restored from PostgreSQL (ClickHouse keeps `payload_json` for 90 days when plaintext storage is on).
 - PostgreSQL:
   - Retention drops whole weekly partitions instead of running `DELETE`.
   - Add BRIN indexes on `event_time` for partitions older than 7 days.
@@ -698,13 +818,13 @@ prepares inputs, runs the model in isolation, validates outputs, stores them and
 1. **F1 + F16**: score the batch route through a queued risk job, and publish live risk updates
 2. **F2 + F14**: fix the critical-collector and username contract (coordinate with the agent repo)
 3. ~~F4~~: deferred by owner
-4. **F12 + F13**: make risk persistence authoritative and harden the reconciler
+4. ~~**F12 + F13**~~: make risk persistence authoritative and harden the reconciler (done with L4)
 
 **Phase L: fast live telemetry (owner priority, 2026-11-28; runs next)**
 - **L1 + L5**: projected columns, join-free search, `/events/tail`, dashboard prepend-tail
 - **L3**: shared cache and single-flight
 - **L2 + E3**: hot/cold routing and the ClickHouse schema
-- **L4 + E4 + F12 + F13**: database management and retention
+- ~~**L4 + E4 + F12 + F13**~~: database management and retention (done: d3136f3, a8e4aad, bc715ab)
 - **L6**: benchmarks, run alongside each step
 
 **Phase B: one dashboard and a safe edge**
