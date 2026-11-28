@@ -5,6 +5,7 @@ import { socWebSocket } from '../../services/websocket.client';
 import { useConnectionStore } from '../../stores/connection.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import type { WSMessage } from '../../types/soc';
+import { EVENT_FACETS_QUERY_KEY, EVENT_HISTOGRAM_QUERY_KEY, LIVE_AGGREGATE_REFRESH_MS } from './useEventQuery';
 
 const LIVE_THROTTLE_MS = 1_500;
 
@@ -40,6 +41,8 @@ export function useLiveEvents({
   const hiddenDirtyRef = useRef<boolean>(false);
   const tailInFlightRef = useRef<boolean>(false);
   const tailRerunRef = useRef<boolean>(false);
+  const lastAggregateRefreshRef = useRef<number>(0);
+  const aggregateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const latestPropsRef = useRef({
     mode,
@@ -76,8 +79,47 @@ export function useLiveEvents({
     );
   }, []);
 
+  useEffect(() => {
+    // The histogram and facets were just fetched with the page; the first live refresh comes a full window later.
+    lastAggregateRefreshRef.current = Date.now();
+    return () => {
+      if (aggregateTimerRef.current) {
+        clearTimeout(aggregateTimerRef.current);
+        aggregateTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  /**
+   * Live updates refresh the histogram and facets at most every LIVE_AGGREGATE_REFRESH_MS. An update inside the
+   * window schedules one trailing refresh at its end, so the counts still catch up once ingestion goes quiet.
+   */
+  const refreshAggregatesThrottled = useCallback(() => {
+    const refresh = () => {
+      lastAggregateRefreshRef.current = Date.now();
+      void qc.invalidateQueries({ queryKey: EVENT_HISTOGRAM_QUERY_KEY });
+      void qc.invalidateQueries({ queryKey: EVENT_FACETS_QUERY_KEY });
+    };
+    const elapsed = Date.now() - lastAggregateRefreshRef.current;
+    if (elapsed >= LIVE_AGGREGATE_REFRESH_MS) {
+      if (aggregateTimerRef.current) {
+        clearTimeout(aggregateTimerRef.current);
+        aggregateTimerRef.current = null;
+      }
+      refresh();
+      return;
+    }
+    if (!aggregateTimerRef.current) {
+      aggregateTimerRef.current = setTimeout(() => {
+        aggregateTimerRef.current = null;
+        if (latestPropsRef.current.mode === 'live') refresh();
+      }, LIVE_AGGREGATE_REFRESH_MS - elapsed);
+    }
+  }, [qc]);
+
   /** Apply a live update: the incremental tail when available, else (or on its failure) the full refresh. */
   const runLiveUpdate = useCallback(() => {
+    refreshAggregatesThrottled();
     const props = latestPropsRef.current;
     if (!props.onLiveTail) {
       props.onLiveRefreshNeeded();
@@ -104,7 +146,7 @@ export function useLiveEvents({
         tailRerunRef.current = false;
       }
     })();
-  }, [canAutoApply]);
+  }, [canAutoApply, refreshAggregatesThrottled]);
 
   const scheduleThrottledRefresh = useCallback(() => {
     const elapsed = Date.now() - lastRefreshAtRef.current;

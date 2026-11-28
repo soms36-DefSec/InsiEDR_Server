@@ -212,4 +212,65 @@ describe('useLiveEvents state machine', () => {
     expect(onRefresh).not.toHaveBeenCalled();
     expect(useWorkspaceStore.getState().pendingEvents).toBe(3);
   });
+
+  it('refreshes histogram and facets at most every 15 s in live mode, with one trailing refresh', async () => {
+    vi.useFakeTimers();
+    try {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const invalidate = vi.spyOn(qc, 'invalidateQueries').mockResolvedValue(undefined);
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+      const onTail = vi.fn().mockResolvedValue(true);
+      renderHook(
+        () =>
+          useLiveEvents({
+            isAtTop: true,
+            loadedPagesCount: 1,
+            isHistoricalRange: false,
+            onLiveRefreshNeeded: vi.fn(),
+            onLiveTail: onTail,
+          }),
+        { wrapper },
+      );
+      const aggregateCalls = () =>
+        invalidate.mock.calls.filter(([filters]) => {
+          const key = (filters as { queryKey?: readonly unknown[] } | undefined)?.queryKey ?? [];
+          return key[0] === 'events' && (key[1] === 'histogram' || key[1] === 'facets');
+        }).length;
+
+      // Live refreshes every 1.5 s for 12 s: rows update each time, aggregates not at all yet.
+      for (let i = 0; i < 8; i++) {
+        act(() => {
+          listener?.(telemetryMsg(100 + i));
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1_500);
+        });
+      }
+      expect(onTail.mock.calls.length).toBeGreaterThanOrEqual(7);
+      expect(aggregateCalls()).toBe(0);
+
+      // The window ends (15 s after mount): one trailing refresh of both, even with no new notification.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_100);
+      });
+      expect(aggregateCalls()).toBe(2);
+
+      // Another burst inside the next window does not refresh them again immediately.
+      act(() => {
+        listener?.(telemetryMsg(200));
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(aggregateCalls()).toBe(2);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(14_000);
+      });
+      expect(aggregateCalls()).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

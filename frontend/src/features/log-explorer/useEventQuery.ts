@@ -41,6 +41,13 @@ interface EventPageCursorParam {
 /** Rows kept in memory by the live prepend before it falls back to a full first-page refresh. */
 export const LIVE_ROW_CAP = 2_000;
 export const LIVE_TAIL_LIMIT = 200;
+/**
+ * In live mode the histogram and facets refresh at most this often (the server also caches live aggregates for
+ * 15 s per tenant and filter), instead of on every live row update.
+ */
+export const LIVE_AGGREGATE_REFRESH_MS = 15_000;
+export const EVENT_HISTOGRAM_QUERY_KEY = ['events', 'histogram'] as const;
+export const EVENT_FACETS_QUERY_KEY = ['events', 'facets'] as const;
 
 export function eventSearchQueryKey(queryState: EventQueryState, pageSize = 100) {
   const filterKey = JSON.stringify({
@@ -233,7 +240,6 @@ export function useLiveTail(queryState: EventQueryState, pageSize = 100) {
 }
 
 export function useEventHistogram(queryState: EventQueryState, enabled = true) {
-  const body = buildEventSearchBody(queryState);
   const key = JSON.stringify({
     timePreset: queryState.timePreset,
     startTime: queryState.startTime,
@@ -242,22 +248,18 @@ export function useEventHistogram(queryState: EventQueryState, enabled = true) {
   });
 
   return useQuery<HistogramResponse, Error>({
-    queryKey: ['events', 'histogram', key],
+    queryKey: [...EVENT_HISTOGRAM_QUERY_KEY, key],
     enabled,
-    staleTime: 15_000,
-    queryFn: ({ signal }) =>
-      fetchEventsHistogram(
-        {
-          time_range: body.time_range,
-          filters: body.filters,
-        },
-        signal,
-      ),
+    staleTime: LIVE_AGGREGATE_REFRESH_MS,
+    queryFn: ({ signal }) => {
+      // Built at fetch time so a relative range ("last 15 minutes") ends now, not at the last render.
+      const body = buildEventSearchBody(queryState);
+      return fetchEventsHistogram({ time_range: body.time_range, filters: body.filters }, signal);
+    },
   });
 }
 
 export function useEventFacets(queryState: EventQueryState, enabled = true) {
-  const body = buildEventSearchBody(queryState);
   const key = JSON.stringify({
     timePreset: queryState.timePreset,
     startTime: queryState.startTime,
@@ -269,17 +271,13 @@ export function useEventFacets(queryState: EventQueryState, enabled = true) {
   });
 
   return useQuery<FacetsResponse, Error>({
-    queryKey: ['events', 'facets', key],
+    queryKey: [...EVENT_FACETS_QUERY_KEY, key],
     enabled,
-    staleTime: 20_000,
-    queryFn: ({ signal }) =>
-      fetchEventsFacets(
-        {
-          time_range: body.time_range,
-          filters: body.filters,
-        },
-        signal,
-      ),
+    staleTime: LIVE_AGGREGATE_REFRESH_MS,
+    queryFn: ({ signal }) => {
+      const body = buildEventSearchBody(queryState);
+      return fetchEventsFacets({ time_range: body.time_range, filters: body.filters }, signal);
+    },
   });
 }
 
