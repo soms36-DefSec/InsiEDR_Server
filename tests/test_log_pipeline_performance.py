@@ -530,8 +530,12 @@ def test_cache_invalidation_on_telemetry_ingest(monkeypatch):
     )
     conn.commit()
     dispatch_telemetry_event("p-9999")
+    # Ingest announces the commit to dashboards (telemetry.available); since L3 that is what makes the shared
+    # live first-page cache re-query instead of reusing the page from a moment ago.
+    from server.services.notification_service import notification_service
+    notification_service.notify_telemetry_committed(committed_events=1, immediate=True)
 
-    r2 = client.post("/api/v1/events/search", json={"limit": 10})
+    r2 =client.post("/api/v1/events/search", json={"limit": 10})
     assert r2.status_code == 200
     assert any(item["hostname"] == "FRESH-HOST" for item in r2.json()["items"])
     conn.close()

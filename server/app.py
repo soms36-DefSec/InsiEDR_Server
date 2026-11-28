@@ -224,6 +224,12 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
             app.state.operations_monitor = OperationsMonitor(storage, app.state)
             app.state.operations_monitor.start()
 
+        if storage is not None:
+            # L3: keep tenant watermarks in memory so live searches do not query PostgreSQL per request.
+            from server.services.live_query_cache import live_watermarks
+            live_watermarks.start()
+            app.state.watermark_refresher = live_watermarks
+
         from server.ingestion.kafka_buffer import KafkaBuffer
         kafka = KafkaBuffer.from_environment(storage)
         app.state.kafka_buffer = kafka
@@ -238,6 +244,8 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
 
         # Shutdown phase
         app.state.shutting_down = True
+        if getattr(app.state, 'watermark_refresher', None) is not None:
+            app.state.watermark_refresher.stop()
         if hasattr(app.state, 'operations_monitor'):
             app.state.operations_monitor.stop()
         if hasattr(app.state, 'maintenance_worker'):

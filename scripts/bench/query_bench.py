@@ -4,7 +4,12 @@ Measures p50/p95 of:
   * first_page_legacy   - the pre-L1 search (collector_results LEFT JOIN raw_payloads, payload_json parsed per row)
   * first_page          - the L1 join-free search over projected columns
   * first_page_filtered - L1 search with an event-type filter (exact collector IN list)
-  * tail                - GET /events/tail equivalent (rows after a recent ingest_seq)
+  * tail                - GET /events/tail equivalent (rows after a recent ingest_seq), live cache bypassed
+
+--clients N (Phase L3) adds a fan-out run: N simulated dashboards issue the live first page and the tail at the
+same moment after each announced commit, once with the L3 single-flight cache and once with it bypassed. It
+reports database queries per refresh and per-request p50/p95. All queries share one connection behind a lock,
+so the "without" numbers show queueing on one database connection, not PostgreSQL pool behaviour.
 
 Backends:
   * sqlite   (default): self-contained, seeds an in-memory database. Useful to compare the two query shapes on one
@@ -15,6 +20,7 @@ Backends:
 
 Examples:
     python scripts/bench/query_bench.py --rows 200000
+    python scripts/bench/query_bench.py --rows 100000 --clients 10 --refreshes 20
     python scripts/bench/query_bench.py --backend postgres --dsn postgresql://... --seed 5000000 --iterations 50
 """
 from __future__ import annotations
@@ -26,6 +32,7 @@ import random
 import sqlite3
 import statistics
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -35,12 +42,14 @@ from typing import Any, Callable
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from server.api.deps import OperatorPrincipal  # noqa: E402
+from server.api.errors import QueryBusyError  # noqa: E402
 from server.security.tenant_scope import normalize_tenant_id  # noqa: E402
 from server.services.event_query_service import EventQueryService, _collector_results_schema  # noqa: E402
 from server.services.filter_compiler import EventSearchRequest, compile_search_plan  # noqa: E402
 from server.storage.postgres_storage import _SQLiteParamAdapter  # noqa: E402
 from server.storage.telemetry_projection import project_collector_row  # noqa: E402
 from server.storage.watermark import watermark_tracker  # noqa: E402
+from server.services import live_query_cache as lqc  # noqa: E402
 
 TENANT = "bench-tenant"
 COLLECTORS = [
@@ -143,16 +152,22 @@ def _seed_sqlite(rows: int) -> sqlite3.Connection:
     return conn
 
 
-def run_sqlite(rows: int, iterations: int) -> dict[str, Any]:
+def run_sqlite(rows: int, iterations: int, clients: int = 0, refreshes: int = 20) -> dict[str, Any]:
     t0 = time.perf_counter()
     conn = _seed_sqlite(rows)
     seed_s = time.perf_counter() - t0
+    lock = threading.Lock()  # one sqlite3 connection must not be used by two threads at once
 
     @contextmanager
     def factory():
-        yield _SQLiteParamAdapter(conn)
+        with lock:
+            yield _SQLiteParamAdapter(conn)
 
-    return {"seed_seconds": round(seed_s, 1), **_run_suite(_Storage(factory), iterations)}
+    storage = _Storage(factory)
+    out: dict[str, Any] = {"seed_seconds": round(seed_s, 1), **_run_suite(storage, iterations)}
+    if clients:
+        out["fan_out"] = _run_fan_out(storage, clients, refreshes)
+    return out
 
 
 # --------------------------------------------------------------------------------------------- PostgreSQL
@@ -199,7 +214,7 @@ def _seed_postgres(dsn: str, rows: int, batch: int = 100_000) -> None:
         conn.close()
 
 
-def run_postgres(dsn: str, iterations: int, seed: int) -> dict[str, Any]:
+def run_postgres(dsn: str, iterations: int, seed: int, clients: int = 0, refreshes: int = 20) -> dict[str, Any]:
     import psycopg2
 
     if seed:
@@ -212,11 +227,18 @@ def run_postgres(dsn: str, iterations: int, seed: int) -> dict[str, Any]:
         max_seq, count = cur.fetchone()
     watermark_tracker._watermark[tid] = int(max_seq)
 
+    lock = threading.Lock()  # one psycopg2 connection; the server itself uses a pool
+
     @contextmanager
     def factory():
-        yield conn
+        with lock:
+            yield conn
 
-    return {"tenant_rows": int(count), **_run_suite(_Storage(factory), iterations)}
+    storage = _Storage(factory)
+    out: dict[str, Any] = {"tenant_rows": int(count), **_run_suite(storage, iterations)}
+    if clients:
+        out["fan_out"] = _run_fan_out(storage, clients, refreshes)
+    return out
 
 
 # ------------------------------------------------------------------------------------------------- Suite
@@ -245,11 +267,100 @@ def _run_suite(storage: _Storage, iterations: int) -> dict[str, Any]:
         "first_page_legacy": _measure(legacy, iterations),
         "first_page": _measure(lambda: svc._search_postgres(plan, 0, None), iterations),
         "first_page_filtered": _measure(lambda: svc._search_postgres(plan_filtered, 0, None), iterations),
-        "tail": _measure(lambda: svc.tail_events(principal, EventSearchRequest(), tail_after, 200), iterations),
+        "tail": _measure(
+            lambda: (lqc.live_tail_cache.clear(), svc.tail_events(principal, EventSearchRequest(), tail_after, 200)),
+            iterations,
+        ),
     }
     sample = svc._search_postgres(plan, 0, None)[0]
     results["first_page_rows"] = len(sample)
     return results
+
+
+def _run_fan_out(storage: _Storage, clients: int, refreshes: int) -> dict[str, Any]:
+    """N dashboards refresh at once after each announced commit; count database queries and request latency."""
+    principal = OperatorPrincipal(actor="bench", roles={"admin"}, tenant_id=normalize_tenant_id(TENANT))
+    tid = normalize_tenant_id(TENANT)
+    svc = EventQueryService(storage)
+    counter = {"n": 0}
+    count_lock = threading.Lock()
+    orig_search, orig_tail = EventQueryService._search_postgres, EventQueryService._tail_uncached
+
+    def counted(fn):
+        def wrapper(self, *a, **k):
+            with count_lock:
+                counter["n"] += 1
+            return fn(self, *a, **k)
+        return wrapper
+
+    EventQueryService._search_postgres = counted(orig_search)
+    EventQueryService._tail_uncached = counted(orig_tail)
+    tail_after = max(0, watermark_tracker.current(tid) - 50)
+
+    def one_mode(use_cache: bool) -> dict[str, Any]:
+        caches = (lqc.live_search_cache, lqc.live_tail_cache)
+        if not use_cache:
+            for c in caches:
+                c.get_or_compute = lambda key, compute, **kw: (compute(), "miss")  # type: ignore[method-assign]
+        lqc.reset_live_caches()
+        out: dict[str, Any] = {}
+        try:
+            for name, call in (
+                ("first_page", lambda: svc.search_events(principal, _live_request())),
+                ("tail", lambda: svc.tail_events(principal, EventSearchRequest(), tail_after, 200)),
+            ):
+                latencies: list[float] = []
+                busy = {"n": 0}
+                counter["n"] = 0
+                for _ in range(refreshes):
+                    lqc.note_announced_watermark(tid)  # a commit was announced: every dashboard refreshes
+                    barrier = threading.Barrier(clients)
+
+                    def worker() -> None:
+                        barrier.wait()
+                        t0 = time.perf_counter()
+                        try:
+                            call()
+                        except QueryBusyError:
+                            # The HDD query scheduler's workload limit: the API answers 429 and the dashboard retries.
+                            with count_lock:
+                                busy["n"] += 1
+                            return
+                        lat = (time.perf_counter() - t0) * 1000
+                        with count_lock:
+                            latencies.append(lat)
+
+                    threads = [threading.Thread(target=worker) for _ in range(clients)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join()
+                out[name] = {
+                    "db_queries_per_refresh": round(counter["n"] / refreshes, 2),
+                    "rejected_busy_429": busy["n"],
+                    "requests": clients * refreshes,
+                    "p50_ms": round(statistics.median(latencies), 2) if latencies else None,
+                    "p95_ms": round(_pct(latencies, 0.95), 2) if latencies else None,
+                }
+        finally:
+            for c in caches:
+                c.__dict__.pop("get_or_compute", None)
+        return out
+
+    try:
+        return {
+            "clients": clients,
+            "refreshes": refreshes,
+            "with_l3_cache": one_mode(True),
+            "without_cache": one_mode(False),
+        }
+    finally:
+        EventQueryService._search_postgres, EventQueryService._tail_uncached = orig_search, orig_tail
+
+
+def _live_request() -> EventSearchRequest:
+    end = datetime.now(timezone.utc)
+    return EventSearchRequest(time_range={"start": end - timedelta(minutes=15), "end": end}, limit=100)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -259,6 +370,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dsn", default=os.environ.get("INSIEDR_TEST_POSTGRES_DSN"))
     parser.add_argument("--seed", type=int, default=0, help="postgres: synthetic rows to insert first")
     parser.add_argument("--iterations", type=int, default=30)
+    parser.add_argument("--clients", type=int, default=0, help="L3 fan-out: concurrent dashboards per refresh")
+    parser.add_argument("--refreshes", type=int, default=20, help="L3 fan-out: refresh rounds")
     args = parser.parse_args(argv)
     random.seed(7)
 
@@ -266,9 +379,11 @@ def main(argv: list[str] | None = None) -> int:
         if not args.dsn:
             print("PostgreSQL DSN missing (--dsn or INSIEDR_TEST_POSTGRES_DSN); nothing measured.", file=sys.stderr)
             return 2
-        out = {"backend": "postgres", **run_postgres(args.dsn, args.iterations, args.seed)}
+        out = {"backend": "postgres",
+               **run_postgres(args.dsn, args.iterations, args.seed, args.clients, args.refreshes)}
     else:
-        out = {"backend": "sqlite", "rows": args.rows, **run_sqlite(args.rows, args.iterations)}
+        out = {"backend": "sqlite", "rows": args.rows,
+               **run_sqlite(args.rows, args.iterations, args.clients, args.refreshes)}
     print(json.dumps(out, indent=2))
     return 0
 

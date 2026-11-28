@@ -33,7 +33,16 @@ from server.services.query_scheduler import query_scheduler
 from server.services.snapshot_service import issue_snapshot_token, verify_snapshot_token
 from server.storage.telemetry_cursor import decode_cursor_with_snapshot, encode_cursor, filter_key
 from server.storage.telemetry_projection import PROJECTION_COLUMNS
-from server.storage.watermark import read_tenant_watermark, watermark_tracker
+from server.services.live_query_cache import (
+    announced_generation,
+    cache_key as live_cache_key,
+    live_aggregate_cache,
+    live_search_cache,
+    live_tail_cache,
+    live_watermarks,
+    live_window_seconds,
+    storage_cache_token,
+)
 
 logger = logging.getLogger("insiedr.services.event_query")
 
@@ -181,6 +190,20 @@ class EventQueryService:
         rev = getattr(type(self.storage), "cache_revision", 0)
         return f"v1:{prefix}:{principal.tenant_id}:{rev}:{digest}"
 
+    def _live_key(self, prefix: str, principal: OperatorPrincipal, plan: dict[str, Any], **extra: Any) -> str:
+        """Key for the shared live caches: tenant, permissions and normalized filters, never exact timestamps."""
+        dropped = {"start_time", "end_time", "cursor", "snapshot", "workload"}
+        parts = {
+            "tenant": principal.tenant_id,
+            "perms": sorted(principal.permissions),
+            "plan": {k: v for k, v in plan.items() if k not in dropped},
+            "backend": self.backend,
+            "rev": getattr(type(self.storage), "cache_revision", 0),
+            "storage": storage_cache_token(self.storage),
+        }
+        parts.update(extra)
+        return live_cache_key(prefix, parts)
+
     def search_events(
         self,
         principal: OperatorPrincipal,
@@ -190,7 +213,10 @@ class EventQueryService:
         plan = compile_search_plan(principal, req)
         tenant_id = plan["tenant_id"]
 
-        watermark = read_tenant_watermark(self.storage, tenant_id)
+        # Read the announcement generation before the watermark: an entry tagged with generation g then holds
+        # every row announced up to g.
+        generation = announced_generation(tenant_id)
+        watermark = live_watermarks.read(self.storage, tenant_id)
         latest_seq = int(watermark["ingest_seq"])
 
         if plan["snapshot"]:
@@ -214,6 +240,17 @@ class EventQueryService:
             sort=plan["sort"],
         )
 
+        window = None if plan["cursor"] or plan["snapshot"] else live_window_seconds(plan)
+        if window is not None:
+            # Live first page (L3): one shared query per tenant + filter + window length, reused for ~1 s.
+            key = self._live_key("search", principal, plan, window=window)
+            shared, status = live_search_cache.get_or_compute(
+                key,
+                lambda: self._execute_search(plan, watermark, snapshot_seq, None, fkey, t0),
+                generation=generation,
+            )
+            return self._personalize_live_page(shared, status, fkey, tenant_id, t0)
+
         cursor_pos = None
         if plan["cursor"]:
             try:
@@ -234,6 +271,45 @@ class EventQueryService:
         if cached is not None:
             return cached
 
+        response = self._execute_search(plan, watermark, snapshot_seq, cursor_pos, fkey, t0)
+        ttl = 30.0 if plan["cursor"] or plan["snapshot"] else 3.0
+        api_cache.set(cache_key, response, ttl=ttl)
+        return response
+
+    def _personalize_live_page(
+        self, shared: dict[str, Any], status: str, fkey: str, tenant_id: str, t0: float
+    ) -> dict[str, Any]:
+        """Copy a shared live page for one requester: its own cursor binding and timing. Items stay shared."""
+        meta = dict(shared["meta"])
+        meta["cache"] = status
+        if status != "miss":
+            meta["query_time_ms"] = max(1, int((time.monotonic() - t0) * 1000))
+        pagination = dict(shared["pagination"])
+        items = shared["items"]
+        if pagination.get("next_cursor") and items:
+            # A cursor is bound to the requester's exact time range (filter key), which differs per dashboard.
+            last = items[-1]
+            pagination["next_cursor"] = encode_cursor(
+                self.backend,
+                fkey,
+                last["event_time"],
+                last["event_id"],
+                snapshot_seq=meta["snapshot_seq"],
+                tenant_id=tenant_id,
+            )
+        return {"items": items, "pagination": pagination, "meta": meta}
+
+    def _execute_search(
+        self,
+        plan: dict[str, Any],
+        watermark: dict[str, Any],
+        snapshot_seq: int,
+        cursor_pos: Any,
+        fkey: str,
+        t0: float,
+    ) -> dict[str, Any]:
+        tenant_id = plan["tenant_id"]
+        latest_seq = int(watermark["ingest_seq"])
         with query_scheduler.admit(plan["workload"], storage=self.storage) as (policy, qid):
             if self.backend == "clickhouse":
                 items, has_more, partial = self._search_clickhouse(
@@ -267,7 +343,7 @@ class EventQueryService:
             except Exception:
                 pass
 
-        response = {
+        return {
             "items": items,
             "pagination": {
                 "next_cursor": next_cursor,
@@ -284,9 +360,6 @@ class EventQueryService:
                 "backend": self.backend,
             },
         }
-        ttl = 30.0 if plan["cursor"] or plan["snapshot"] else 3.0
-        api_cache.set(cache_key, response, ttl=ttl)
-        return response
 
     def _search_clickhouse(
         self,
@@ -709,7 +782,24 @@ class EventQueryService:
         tenant_id = plan["tenant_id"]
         after = max(0, int(after_seq))
         lim = max(1, min(int(limit), TAIL_MAX_LIMIT))
-        watermark = watermark_tracker.current(tenant_id)
+        # L3: identical tails (same tenant, filters, after_seq and limit) share one query for ~1 s.
+        key = self._live_key("tail", principal, plan, after=after, limit=lim)
+        shared, status = live_tail_cache.get_or_compute(
+            key,
+            lambda: self._tail_uncached(plan, after, lim, t0),
+            generation=announced_generation(tenant_id),
+        )
+        meta = dict(shared["meta"])
+        meta["cache"] = status
+        if status != "miss":
+            meta["query_time_ms"] = max(1, int((time.monotonic() - t0) * 1000))
+        return {**shared, "meta": meta}
+
+    def _tail_uncached(
+        self, plan: dict[str, Any], after: int, lim: int, t0: float
+    ) -> dict[str, Any]:
+        tenant_id = plan["tenant_id"]
+        watermark = live_watermarks.peek_committed(self.storage, tenant_id)
 
         pg = getattr(self.storage, "pg", self.storage)
         rows: list[dict[str, Any]] = []
@@ -1094,15 +1184,35 @@ class EventQueryService:
             "related_events": related_events,
         }
 
-    def get_histogram(self, principal: OperatorPrincipal, req: EventAggregateRequest) -> dict[str, Any]:
-        plan = compile_search_plan(principal, req)
+    def _aggregate(
+        self,
+        prefix: str,
+        principal: OperatorPrincipal,
+        plan: dict[str, Any],
+        compute: Any,
+    ) -> dict[str, Any]:
+        """Histogram/facets caching. A live window (range ending now) is shared per tenant + filter for
+        ``INSIEDR_LIVE_AGGREGATE_CACHE_SECONDS`` (15 s), so live refreshes cannot re-run it more often."""
         tenant_id = plan["tenant_id"]
-        watermark = read_tenant_watermark(self.storage, tenant_id)
-        cache_key = self._cache_key("histogram", principal, plan, int(watermark["ingest_seq"]))
+        window = live_window_seconds(plan)
+        if window is not None:
+            key = self._live_key(prefix, principal, plan, window=window)
+            value, _status = live_aggregate_cache.get_or_compute(key, compute)
+            return value
+        watermark = live_watermarks.read(self.storage, tenant_id)
+        cache_key = self._cache_key(prefix, principal, plan, int(watermark["ingest_seq"]))
         hit = api_cache.get(cache_key)
         if hit is not None:
             return hit
+        value = compute()
+        api_cache.set(cache_key, value, ttl=15.0)
+        return value
 
+    def get_histogram(self, principal: OperatorPrincipal, req: EventAggregateRequest) -> dict[str, Any]:
+        plan = compile_search_plan(principal, req)
+        return self._aggregate("histogram", principal, plan, lambda: self._histogram_uncached(plan))
+
+    def _histogram_uncached(self, plan: dict[str, Any]) -> dict[str, Any]:
         window_sec = (plan["end_time"] - plan["start_time"]).total_seconds()
         if plan["interval"]:
             interval = plan["interval"]
@@ -1128,7 +1238,6 @@ class EventQueryService:
             "total_events": sum(b["count"] for b in buckets),
             "buckets": buckets,
         }
-        api_cache.set(cache_key, res, ttl=15.0)
         return res
 
     def _histogram_clickhouse(
@@ -1218,20 +1327,13 @@ class EventQueryService:
 
     def get_facets(self, principal: OperatorPrincipal, req: EventAggregateRequest) -> dict[str, Any]:
         plan = compile_search_plan(principal, req)
-        tenant_id = plan["tenant_id"]
-        watermark = read_tenant_watermark(self.storage, tenant_id)
-        cache_key = self._cache_key("facets", principal, plan, int(watermark["ingest_seq"]))
-        hit = api_cache.get(cache_key)
-        if hit is not None:
-            return hit
+        return self._aggregate("facets", principal, plan, lambda: self._facets_uncached(plan))
 
+    def _facets_uncached(self, plan: dict[str, Any]) -> dict[str, Any]:
         with query_scheduler.admit("dashboard_aggregate", storage=self.storage) as (policy, qid):
             if self.backend == "clickhouse":
-                facets = self._facets_clickhouse(plan, policy.max_execution_time, policy.max_threads, qid)
-            else:
-                facets = self._facets_postgres(plan)
-        api_cache.set(cache_key, facets, ttl=15.0)
-        return facets
+                return self._facets_clickhouse(plan, policy.max_execution_time, policy.max_threads, qid)
+            return self._facets_postgres(plan)
 
     def _facets_clickhouse(
         self,

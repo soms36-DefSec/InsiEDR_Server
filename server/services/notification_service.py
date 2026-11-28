@@ -78,6 +78,11 @@ class SOCNotificationService:
         scope: str = "tenant",
     ) -> dict[str, Any]:
         envelope = self.build_envelope(msg_type, tenant_id=tenant_id, payload=payload, scope=scope)
+        if msg_type == "telemetry.available" and payload:
+            # L3: shared live caches never serve a page older than what dashboards were just told about.
+            from server.services.live_query_cache import note_announced_watermark
+
+            note_announced_watermark(tenant_id, payload.get("watermark"))
         from server.api.events import broadcaster
 
         broadcaster.publish("soc", msg_type, envelope)

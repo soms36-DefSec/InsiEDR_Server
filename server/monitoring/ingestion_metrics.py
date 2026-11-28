@@ -102,6 +102,12 @@ class IngestionMetricsRegistry:
                 lines.append(f'{name}_bucket{{le="+Inf"}} {cumulative}')
                 lines.append(f"{name}_sum {hist.total:.6f}")
                 lines.append(f"{name}_count {hist.observations}")
+        try:  # Phase L3 live query caches and in-memory watermarks (labelled, low cardinality).
+            from server.services.live_query_cache import render_prometheus_lines
+
+            lines.extend(render_prometheus_lines())
+        except Exception:
+            pass
         return "\n".join(lines) + "\n"
 
 

@@ -301,6 +301,7 @@ class TieredCache:
         self.default_ttl = default_ttl
         self.l1 = InMemoryCacheProvider(default_ttl=default_ttl, max_items=l1_max_items)
         self.l2: Optional[Redis7CacheProvider] = None
+        self._clear_listeners: list[Callable[[], None]] = []
         if redis_url:
             self.l2 = Redis7CacheProvider(redis_url=redis_url, default_ttl=default_ttl)
 
@@ -333,10 +334,19 @@ class TieredCache:
         if self.l2 and self.l2.is_alive():
             self.l2.invalidate(key)
 
+    def add_clear_listener(self, fn: Callable[[], None]) -> None:
+        """Call ``fn`` on every :meth:`clear` (e.g. the in-process live query caches)."""
+        self._clear_listeners.append(fn)
+
     def clear(self) -> None:
         self.l1.clear()
         if self.l2 and self.l2.is_alive():
             self.l2.clear()
+        for fn in list(self._clear_listeners):
+            try:
+                fn()
+            except Exception:
+                logger.debug("Cache clear listener failed", exc_info=True)
 
     def clear_pattern(self, pattern: str) -> int:
         c1 = self.l1.clear_pattern(pattern)
