@@ -558,6 +558,10 @@ class EventQueryService:
                 et_clauses.append("(" + " OR ".join(term_checks) + ")")
             clauses.append("(" + " OR ".join(et_clauses) + ")")
 
+        if plan.get("collector_names"):
+            params["collector_names"] = tuple(plan["collector_names"])
+            clauses.append("collector_name IN %(collector_names)s")
+
         if plan["severity_min"] > 0:
             params["severity_min"] = int(plan["severity_min"])
             clauses.append("severity >= %(severity_min)s")
@@ -733,6 +737,11 @@ class EventQueryService:
             clauses.append("cr.collector IN (" + ",".join("%s" for _ in names) + ")")
             params.extend(names)
 
+        if plan.get("collector_names"):
+            # Exact collector names (the legacy export URLs' ?collector=); Log Explorer requests never set it.
+            clauses.append("cr.collector IN (" + ",".join("%s" for _ in plan["collector_names"]) + ")")
+            params.extend(plan["collector_names"])
+
         if plan["severity_min"] > 0:
             if projected and complete:
                 sev_expr = "cr.severity"
@@ -835,6 +844,7 @@ class EventQueryService:
         cursor_pos: tuple[str | None, str | int] | None,
         *,
         timeout_ms: int | None = None,
+        keyset_out: list[Any] | None = None,
     ) -> tuple[list[dict[str, Any]], bool, bool]:
         """Join-free first-page/cursor search over collector_results' projected columns.
 
@@ -842,9 +852,11 @@ class EventQueryService:
         backfill has finished it orders by COALESCE(event_time, collector_collected_at) instead, which is correct
         for old rows but cannot use the index; see scripts/backfill_collector_projection.py.
         ``timeout_ms`` is the strict statement timeout of a fallback from ClickHouse (L2).
+        ``keyset_out`` (exports, audit Phase X) receives the last row's raw ``(event_time, id)``: the item's
+        millisecond ISO time would skip rows that share the millisecond in a microsecond-precision keyset.
         """
         try:
-            return self._search_postgres_inner(plan, snapshot_seq, cursor_pos, timeout_ms)
+            return self._search_postgres_inner(plan, snapshot_seq, cursor_pos, timeout_ms, keyset_out)
         except QueryTimeoutError:
             raise
         except Exception as exc:
@@ -857,6 +869,7 @@ class EventQueryService:
         snapshot_seq: int,
         cursor_pos: tuple[str | None, str | int] | None,
         timeout_ms: int | None,
+        keyset_out: list[Any] | None = None,
     ) -> tuple[list[dict[str, Any]], bool, bool]:
         pg = getattr(self.storage, "pg", self.storage)
         with pg.connection() as conn, closing(conn.cursor()) as cur:
@@ -940,6 +953,8 @@ class EventQueryService:
             raw_rows = [dict(zip(col_names, r)) for r in cur.fetchall()]
             has_more = len(raw_rows) > int(plan["limit"])
             raw_rows = raw_rows[: int(plan["limit"])]
+            if keyset_out is not None and raw_rows:
+                keyset_out.append((raw_rows[-1]["event_time"], raw_rows[-1]["event_id"]))
             return [self._projected_item(r) for r in raw_rows], has_more, False
 
     def tail_events(
@@ -1147,6 +1162,10 @@ class EventQueryService:
             clauses.append(f"(cr.agent_id IN ({placeholders}) OR cr.hostname IN ({placeholders}))")
             params.extend(plan["endpoint_ids"])
             params.extend(plan["endpoint_ids"])
+
+        if plan.get("collector_names"):
+            clauses.append("cr.collector IN (" + ",".join("%s" for _ in plan["collector_names"]) + ")")
+            params.extend(plan["collector_names"])
 
         if plan["event_types"]:
             et_groups = []

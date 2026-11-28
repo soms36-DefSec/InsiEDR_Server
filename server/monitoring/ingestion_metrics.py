@@ -35,6 +35,9 @@ class IngestionMetricsRegistry:
         self._lock = threading.Lock()
         self.counters: dict[str, int] = {
             "ingest_received_events_total": 0,
+            "export_jobs_completed_total": 0,
+            "export_jobs_failed_total": 0,
+            "export_rows_total": 0,
             "ingest_accepted_events_total": 0,
             "ingest_committed_events_total": 0,
             "ingest_duplicate_events_total": 0,

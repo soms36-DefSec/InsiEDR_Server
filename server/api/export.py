@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import re
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Generator
 from fastapi import APIRouter, Depends, Query, Request
@@ -242,10 +243,16 @@ async def export_logs(
     search: str | None = None,
     start_time: str | None = None,
     end_time: str | None = None,
+    include_payload: str | None = None,
     storage=Depends(get_storage),
     operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
-    """Stream telemetry logs in CSV or JSON format with constant memory usage."""
+    """Stream telemetry logs in CSV or JSON format with constant memory usage.
+
+    Audit Phase X: with SQL storage this reads Log Explorer's projected rows through the export engine
+    (5,000-row keyset chunks, PostgreSQL hot window + ClickHouse for replicated older ranges, payloads from
+    PostgreSQL within 14 days and from ClickHouse after). The CSV header and NDJSON aliases are unchanged.
+    """
     if storage is None:
         return JSONResponse({"ok": False, "error": "Storage is not configured"}, status_code=503)
 
@@ -258,6 +265,28 @@ async def export_logs(
         export_format = format.lower()
 
     bounded_limit = min(max(1, limit), 200000)
+    timestamp_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    is_json = export_format in ("json", "jsonl")
+    mimetype = "application/x-ndjson" if is_json else "text/csv; charset=utf-8"
+    filename = f"insiedr_telemetry_{timestamp_str}.{'jsonl' if is_json else 'csv'}"
+    headers = {"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-cache"}
+
+    pg = getattr(storage, "pg", storage)
+    if callable(getattr(pg, "connection", None)):
+        from server.services import export_engine as engine
+
+        req = engine.legacy_search_request(
+            agent_id=agent_id, hostname=hostname, username=username, status=status, search=search,
+            start_time=start_time, end_time=end_time,
+        )
+        # Validate before the 200 status line goes out; the generator only fetches rows.
+        plan = engine.plan_export(operator, req, collector_names=[collector] if collector else None)
+        include_payload = include_payload_flag(include_payload)
+        chunks = engine.iter_export_chunks(storage, operator, plan, max_rows=bounded_limit,
+                                           include_payload=include_payload)
+        writer = engine.iter_ndjson if is_json else engine.iter_csv
+        return StreamingResponse(writer(chunks, include_payload=include_payload, legacy=True),
+                                 media_type=mimetype, headers=headers)
 
     filters = {
         k: v for k, v in {
@@ -271,26 +300,17 @@ async def export_logs(
             "end_time": end_time,
         }.items() if v
     }
+    # Storage without SQL (RAM telemetry, tests): the pre-Phase-X page loop.
+    generator = _stream_json_logs(storage, filters, bounded_limit) if is_json else _stream_csv_logs(
+        storage, filters, bounded_limit)
+    return StreamingResponse(generator, media_type=mimetype, headers=headers)
 
-    timestamp_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
-    if export_format in ("json", "jsonl"):
-        generator = _stream_json_logs(storage, filters, bounded_limit)
-        mimetype = "application/x-ndjson"
-        filename = f"insiedr_telemetry_{timestamp_str}.jsonl"
-    else:
-        generator = _stream_csv_logs(storage, filters, bounded_limit)
-        mimetype = "text/csv; charset=utf-8"
-        filename = f"insiedr_telemetry_{timestamp_str}.csv"
-
-    return StreamingResponse(
-        generator,
-        media_type=mimetype,
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "Cache-Control": "no-cache",
-        },
-    )
+def include_payload_flag(value: str | None) -> bool:
+    """``include_payload`` defaults to on for the legacy URLs: their CSV always had a payload_json column."""
+    if value is None:
+        return True
+    return str(value).strip().lower() not in ("0", "false", "no", "off")
 
 
 @router.get("/v1/export/threats")
@@ -475,29 +495,39 @@ def _build_excel_training_dataset(
     limit: int,
     days: int,
     username: str | None,
-) -> bytes:
-    """Build multi-tab Excel spreadsheet (.xlsx) for ML training dataset."""
-    import openpyxl
-    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-    from openpyxl.utils import get_column_letter
+    dest: str | None = None,
+) -> bytes | str:
+    """Build multi-tab Excel spreadsheet (.xlsx) for ML training dataset.
 
-    wb = openpyxl.Workbook()
+    Audit Phase X: a write-only workbook (rows stream to a spill file in the export directory, not the 64 MB
+    ``/tmp`` tmpfs) instead of a styled in-memory workbook, which needed hundreds of MB at the 50k-row cap.
+    Header rows keep their styling; data rows are plain. With ``dest`` the workbook is saved there and the path
+    returned; otherwise the bytes are returned.
+    """
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    from server.services import export_engine as engine
+
+    engine._patch_openpyxl_tempdir()
+    wb = Workbook(write_only=True)
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    center_align = Alignment(horizontal="center", vertical="center")
+
+    def header_row(ws, names: list[str], color: str) -> list[Any]:
+        fill = PatternFill(start_color=color, end_color=color, fill_type="solid")
+        cells = []
+        for name in names:
+            cell = WriteOnlyCell(ws, value=name)
+            cell.font = header_font
+            cell.fill = fill
+            cell.alignment = center_align
+            cells.append(cell)
+        return cells
 
     # Sheet 1: Dataset Overview (User, Collected At, Parameters, Raw Logs, Metadata)
-    ws1 = wb.active
-    ws1.title = "Dataset_Overview"
-
-    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-    header_fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
-    center_align = Alignment(horizontal="center", vertical="center")
-    left_align = Alignment(horizontal="left", vertical="center")
-    thin_border = Border(
-        left=Side(style="thin", color="E2E8F0"),
-        right=Side(style="thin", color="E2E8F0"),
-        top=Side(style="thin", color="E2E8F0"),
-        bottom=Side(style="thin", color="E2E8F0"),
-    )
-
+    ws1 = wb.create_sheet("Dataset_Overview")
     headers_ws1 = [
         "User",
         "Collected At",
@@ -507,16 +537,10 @@ def _build_excel_training_dataset(
         "Hostname",
         "Payload ID",
     ]
-    ws1.append(headers_ws1)
-
-    for col_idx in range(1, len(headers_ws1) + 1):
-        cell = ws1.cell(row=1, column=col_idx)
-        cell.font = header_font
-        cell.fill = header_fill
-        cell.alignment = center_align
-        cell.border = thin_border
-    ws1.row_dimensions[1].height = 26
+    for letter, width in zip("ABCDEFG", (18, 24, 45, 50, 18, 20, 36)):
+        ws1.column_dimensions[letter].width = width
     ws1.freeze_panes = "A2"
+    ws1.append(header_row(ws1, headers_ws1, "1E3A8A"))
 
     offset = 0
     exported = 0
@@ -549,15 +573,9 @@ def _build_excel_training_dataset(
             all_feature_keys.update(parameters.keys())
             parameters_str = json.dumps(parameters, default=str)
 
-            ws1.append([
-                user,
-                collected_at,
-                parameters_str,
-                raw_logs_str,
-                agent_id,
-                hostname,
-                payload_id,
-            ])
+            ws1.append([engine._xlsx_value(v) for v in (
+                user, collected_at, parameters_str, raw_logs_str, agent_id, hostname, payload_id,
+            )])
             all_rows_data.append((user, collected_at, agent_id, hostname, parameters))
 
         count = len(rows)
@@ -566,40 +584,16 @@ def _build_excel_training_dataset(
         if count < batch_limit:
             break
 
-    # Format data rows in Sheet 1
-    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
-    for row_idx in range(2, ws1.max_row + 1):
-        is_even = (row_idx % 2 == 0)
-        for col_idx in range(1, len(headers_ws1) + 1):
-            cell = ws1.cell(row=row_idx, column=col_idx)
-            cell.border = thin_border
-            cell.alignment = left_align
-            if is_even:
-                cell.fill = zebra_fill
-
-    ws1.column_dimensions["A"].width = 18
-    ws1.column_dimensions["B"].width = 24
-    ws1.column_dimensions["C"].width = 45
-    ws1.column_dimensions["D"].width = 50
-    ws1.column_dimensions["E"].width = 18
-    ws1.column_dimensions["F"].width = 20
-    ws1.column_dimensions["G"].width = 36
-
     # Sheet 2: Tabular Feature Matrix (Exploded parameter columns for ML training)
-    ws2 = wb.create_sheet(title="Tabular_Feature_Matrix")
+    ws2 = wb.create_sheet("Tabular_Feature_Matrix")
     sorted_features = sorted(list(all_feature_keys))
     headers_ws2 = ["User", "Collected At", "Agent ID", "Hostname"] + sorted_features
-    ws2.append(headers_ws2)
-
-    header2_fill = PatternFill(start_color="0F766E", end_color="0F766E", fill_type="solid")
-    for col_idx in range(1, len(headers_ws2) + 1):
-        cell = ws2.cell(row=1, column=col_idx)
-        cell.font = header_font
-        cell.fill = header2_fill
-        cell.alignment = center_align
-        cell.border = thin_border
-    ws2.row_dimensions[1].height = 26
+    for letter, width in zip("ABCD", (18, 24, 18, 20)):
+        ws2.column_dimensions[letter].width = width
+    for col_idx, f_name in enumerate(sorted_features, start=5):
+        ws2.column_dimensions[get_column_letter(col_idx)].width = max(len(f_name) + 3, 14)
     ws2.freeze_panes = "E2"
+    ws2.append(header_row(ws2, headers_ws2, "0F766E"))
 
     for user, collected_at, agent_id, hostname, params in all_rows_data:
         row_vals = [user, collected_at, agent_id, hostname]
@@ -608,35 +602,14 @@ def _build_excel_training_dataset(
             try:
                 row_vals.append(float(val) if val is not None else 0.0)
             except (ValueError, TypeError):
-                row_vals.append(str(val))
+                row_vals.append(engine._xlsx_value(str(val)))
         ws2.append(row_vals)
 
-    for row_idx in range(2, ws2.max_row + 1):
-        is_even = (row_idx % 2 == 0)
-        for col_idx in range(1, len(headers_ws2) + 1):
-            cell = ws2.cell(row=row_idx, column=col_idx)
-            cell.border = thin_border
-            if is_even:
-                cell.fill = zebra_fill
-
-    ws2.column_dimensions["A"].width = 18
-    ws2.column_dimensions["B"].width = 24
-    ws2.column_dimensions["C"].width = 18
-    ws2.column_dimensions["D"].width = 20
-    for col_idx, f_name in enumerate(sorted_features, start=5):
-        col_letter = get_column_letter(col_idx)
-        ws2.column_dimensions[col_letter].width = max(len(f_name) + 3, 14)
-
     # Sheet 3: Dataset Metadata
-    ws3 = wb.create_sheet(title="Dataset_Metadata")
-    meta_fill = PatternFill(start_color="334155", end_color="334155", fill_type="solid")
-    ws3.append(["Metadata Field", "Value", "Description"])
-    for col_idx in range(1, 4):
-        c = ws3.cell(row=1, column=col_idx)
-        c.font = header_font
-        c.fill = meta_fill
-        c.alignment = center_align
-    ws3.row_dimensions[1].height = 24
+    ws3 = wb.create_sheet("Dataset_Metadata")
+    for letter, width in zip("ABC", (28, 40, 55)):
+        ws3.column_dimensions[letter].width = width
+    ws3.append(header_row(ws3, ["Metadata Field", "Value", "Description"], "334155"))
 
     metadata_entries = [
         ("Dataset Purpose", "InsiEDR Machine Learning Model Training (Domain IF, XGBoost, RedRVFL)", "Telemetry parameter and raw log dataset"),
@@ -650,10 +623,10 @@ def _build_excel_training_dataset(
     ]
     for m_row in metadata_entries:
         ws3.append(list(m_row))
-    ws3.column_dimensions["A"].width = 28
-    ws3.column_dimensions["B"].width = 40
-    ws3.column_dimensions["C"].width = 55
 
+    if dest is not None:
+        wb.save(dest)
+        return dest
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
@@ -828,24 +801,27 @@ async def export_training_dataset(
 
     if export_format == "xlsx":
         try:
-            excel_bytes = await anyio.to_thread.run_sync(
+            from starlette.background import BackgroundTask
+            from server.api.v1.exports import file_download_response
+            from server.services import export_engine as engine
+
+            spill = engine.exports_dir() / f"export_training_{timestamp_str}_{uuid.uuid4().hex[:8]}.xlsx"
+            await anyio.to_thread.run_sync(
                 lambda: _build_excel_training_dataset(
                     storage=storage,
                     filters=filters,
                     limit=bounded_limit,
                     days=days,
                     username=username,
+                    dest=str(spill),
                 )
             )
             filename = f"insiedr_training_dataset_{user_label}_{days}d_{timestamp_str}.xlsx"
-            return Response(
-                content=excel_bytes,
-                media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                headers={
-                    "Content-Disposition": f'attachment; filename="{filename}"',
-                    "Cache-Control": "no-cache",
-                },
+            response = file_download_response(
+                spill, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", filename, None
             )
+            response.background = BackgroundTask(lambda: spill.unlink(missing_ok=True))
+            return response
         except Exception as exc:
             import logging
             logging.getLogger("insiedr.export").error("Failed to generate Excel dataset: %s", exc, exc_info=True)
