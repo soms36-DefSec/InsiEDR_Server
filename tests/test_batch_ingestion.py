@@ -46,6 +46,38 @@ from server.storage.telemetry_archive import PostgresArchive
 from tests.test_ram_telemetry import PG, Source
 
 
+# SQLite stand-ins for migrations 018 + 025 (agent_credentials) and 012 (command_audit_log). The server no longer
+# creates these at request time (audit F20), so fixtures must.
+AGENT_CREDENTIALS_DDL = """
+    CREATE TABLE IF NOT EXISTS agent_credentials (
+        agent_id TEXT PRIMARY KEY,
+        token_hash TEXT UNIQUE NOT NULL,
+        previous_token_hash TEXT,
+        previous_token_expires_at TIMESTAMP,
+        hostname TEXT,
+        agent_epoch TEXT,
+        policy_group TEXT NOT NULL DEFAULT 'default',
+        revoked BOOLEAN NOT NULL DEFAULT FALSE,
+        enrolled_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        rotated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+"""
+COMMAND_AUDIT_DDL = """
+    CREATE TABLE IF NOT EXISTS command_audit_log (
+        audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        command TEXT NOT NULL,
+        params_json TEXT NOT NULL DEFAULT '{}',
+        actor_id TEXT NOT NULL,
+        actor_role TEXT,
+        ip_address TEXT,
+        status TEXT NOT NULL DEFAULT 'queued',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+"""
+
+
 def _zstd_compress(data: bytes) -> bytes:
     comp = _zstd_mod.ZstdCompressor(level=3)
     return comp.compress(data) + comp.flush()
@@ -339,20 +371,8 @@ def batch_app(tmp_path, monkeypatch):
                 )
                 """
             )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS agent_credentials (
-                    agent_id TEXT PRIMARY KEY,
-                    token_hash TEXT UNIQUE NOT NULL,
-                    hostname TEXT,
-                    agent_epoch TEXT,
-                    policy_group TEXT NOT NULL DEFAULT 'default',
-                    revoked BOOLEAN NOT NULL DEFAULT FALSE,
-                    enrolled_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    rotated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-                )
-                """
-            )
+            cur.execute(AGENT_CREDENTIALS_DDL)
+            cur.execute(COMMAND_AUDIT_DDL)
         conn.commit()
     ch_mock = Mock()
     if not hasattr(pg, "fleet"):
@@ -596,6 +616,7 @@ def test_stage6_key_and_token_rotation_across_resend_horizon_and_signed_policy(b
     # 2. FleetRepository credential rotation keeps old token valid across grace horizon & rejects once expired
     pg = PG(str(tmp_path / "rot_test.sqlite3"))
     pg.db.execute("CREATE TABLE agents (agent_id TEXT PRIMARY KEY, hostname TEXT, first_seen_at TEXT, last_seen_at TEXT, status TEXT)")
+    pg.db.execute(AGENT_CREDENTIALS_DDL)
     pg.db.commit()
     repo = FleetRepository(pg)
 
@@ -603,10 +624,14 @@ def test_stage6_key_and_token_rotation_across_resend_horizon_and_signed_policy(b
     tok2 = "tok-rotated-horizon"
     h1 = hashlib.sha256(tok1.encode()).hexdigest()
     h2 = hashlib.sha256(tok2.encode()).hexdigest()
-    repo.register_agent_credential("ep-rot", h1, hostname="WIN-ROT", grace_hours=24)
+    assert repo.register_agent_credential("ep-rot", h1, hostname="WIN-ROT", grace_hours=24) == "issued"
     assert repo.resolve_agent_credential(h1) == "ep-rot"
 
-    repo.register_agent_credential("ep-rot", h2, hostname="WIN-ROT", grace_hours=24)
+    # F5: rotation needs the current token; a bare re-registration is refused.
+    assert repo.register_agent_credential("ep-rot", h2, hostname="WIN-ROT", grace_hours=24) == "exists"
+    assert repo.register_agent_credential(
+        "ep-rot", h2, hostname="WIN-ROT", grace_hours=24, current_token_hash=h1,
+    ) == "rotated"
     assert repo.resolve_agent_credential(h2) == "ep-rot"
     assert repo.resolve_agent_credential(h1) == "ep-rot"  # Retained during resend horizon
 

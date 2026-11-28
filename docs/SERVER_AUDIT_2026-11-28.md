@@ -163,6 +163,24 @@ Each item is sized for one chat session.
   `command_audit_log`. Optionally use one-time enrollment tokens.
 - **Accept when:** tests cover re-registration with the enrollment token → 409, revoked agent → 403, and self-rotation → 200.
 
+> **Status: done in the `fix/ingest-safety-f5-f9` commit (with F9, F19, F20).** `register_agent` + `FleetRepository.register_agent_credential`:
+> a new `endpoint_id` enrolls with the enrollment token (200); an enrolled one gets **409** unless the request carries
+> that agent's own **current** token (`Authorization: Bearer`), which rotates it (200, old token valid for 24 h);
+> a revoked credential gets **403** and registration never clears `revoked`. Writes are conditional
+> (`ON CONFLICT DO NOTHING`, `UPDATE … WHERE token_hash = current AND revoked = FALSE`), so concurrent
+> registrations cannot both win. Every issuance (same transaction) and refusal writes a `command_audit_log` row:
+> command `agent.credential.register`, actor `enrollment` / `agent:<id>` / `anonymous`, the real client IP from
+> `deps.extract_client_ip`, status `issued` / `rotated` / `refused_exists` / `refused_revoked` /
+> `refused_unauthenticated` / `refused_identity_mismatch`. The operator-token path in the plan no longer exists (F6).
+> **Agent compatibility (read from `InsiEDR_agent`, not changed):** the agent calls `register_agent` only (a) at
+> start-up when its config has no `agent_token`, and (b) after a batch gets 401/403 (and in the strict egress
+> profile when a refresh is pending). It always sends only `X-Enrollment-Token`, never its bearer, and persists the
+> issued token to its config file. So a normal restart does **not** re-register and keeps working. What now differs:
+> an agent whose config lost its token (reinstall, unwritable config, no config file) while the server still holds
+> its credential gets 409, logs it, keeps all events in its spool and retries every 15 s. Recovery is an operator
+> action: `DELETE FROM agent_credentials WHERE agent_id = '<id>';` then the agent's next retry enrolls. Agent ids
+> default to `AGENT-<hostname>`, which is why the enrollment token alone must not re-issue.
+
 ### F6 (P1): One dashboard for everyone, with no roles and no login (owner decision, 2026-11-28)
 - **Decision:** Remove the admin and analyst roles and the dashboard token login entirely.
   Everyone who opens the dashboard gets the same full view and actions.
@@ -255,6 +273,18 @@ Each item is sized for one chat session.
 - **Plan:** Clamp or reject events outside `[now - replay_window, now + 5 min]` and report rejected
   counts in the ACK. Add `INSIEDR_REQUIRE_PAYLOAD_ENCRYPTION` (default true in production) so that unencrypted batches are
   rejected unless TLS client auth is in place.
+
+> **Status: done in the `fix/ingest-safety-f5-f9` commit.** `ingestion._screen_batch` runs on the HTTP route and the
+> WebSocket pipeline after the identity check (Kafka records come only from these, so they are screened before
+> they are buffered; they are not re-screened at consume time so consumer lag cannot age events out).
+> Events outside `[now - INSIEDR_REPLAY_WINDOW_HOURS, now + 5 min]` (same bounds as `_validate_age`,
+> `models.screen_event_times`) are dropped, counted in the new ACK field `rejected_events` and the
+> `ingest_rejected_events_total` metric; if every event is out of window the batch gets 422. `accepted_events`
+> stays the batch size, because the Rust agent only releases a batch when it equals the count it sent (a smaller
+> value would make it resend forever). `INSIEDR_REQUIRE_PAYLOAD_ENCRYPTION` (default true when `INSIEDR_ENV` is
+> production) refuses `tls-batch-v1` / `tls-protobuf-v1` envelopes with 415; the agent always sends AES-GCM or HPKE
+> envelopes, so it is unaffected. Note: the code default replay window is 24 h; `.env.example` sets 720 h. Agents
+> offline longer than the window lose those events (acknowledged, not stored), so keep 720 h in the deployed `.env`.
 
 ### F10 (P1): Event-loop blocking on the legacy ingest route
 - **Where:** `server/api/ingest.py:214`. `threading.BoundedSemaphore.acquire(timeout=2.0)` runs **on the event loop**,
@@ -365,10 +395,20 @@ Each item is sized for one chat session.
 - **Where:** `server/api/ingestion.py:794`. The HTTP route passes `tenant_id` to `upsert_agent_heartbeat`, but the WebSocket route does not.
 - **Plan:** Factor the piggyback handling into one function that both routes call.
 
+> **Status: done in the `fix/ingest-safety-f5-f9` commit.** `ingestion._apply_piggyback_and_build_control` handles the
+> piggybacked heartbeat, task results and pending tasks for both routes and passes `tenant_id` when the storage
+> accepts it. The heartbeat IP fallback now uses `deps.extract_client_ip` (real IP behind nginx).
+
 ### F20 (P2): Runtime DDL in the request path
 - **Where:** `fleet_repo.py:1098` runs `CREATE TABLE` / `ALTER TABLE agent_credentials` inside `register_agent_credential`,
   in parallel with migration `018_agent_credentials_and_batches_pg.sql`.
 - **Plan:** Rely on migrations only, and fail readiness if the table is missing.
+
+> **Status: done in the `fix/ingest-safety-f5-f9` commit.** The runtime `CREATE TABLE` / `ALTER TABLE` is gone.
+> Migration 018 lacked the rotation columns that code added at runtime, so new migration
+> `025_agent_credential_rotation_pg.sql` adds `previous_token_hash` / `previous_token_expires_at` with
+> `ADD COLUMN IF NOT EXISTS` (a no-op on databases where an agent already registered). `/api/health/ready` returns
+> 503 `agent_credentials: missing` until the table and columns exist (checked until it passes once).
 
 ---
 

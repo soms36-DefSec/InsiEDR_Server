@@ -227,8 +227,14 @@ class HybridStorage(BaseStorage):
     def get_agent(self, agent_id: str) -> Dict[str, Any] | None:
         return self.fleet.get_agent(agent_id)
 
-    def register_agent_credential(self, agent_id: str, token_hash: str, **kwargs) -> None:
-        self.fleet.register_agent_credential(agent_id, token_hash, **kwargs)
+    def register_agent_credential(self, agent_id: str, token_hash: str, **kwargs) -> str:
+        return self.fleet.register_agent_credential(agent_id, token_hash, **kwargs)
+
+    def record_agent_credential_audit(self, **kwargs) -> None:
+        self.fleet.record_agent_credential_audit(**kwargs)
+
+    def agent_credentials_schema_ready(self) -> bool:
+        return self.fleet.agent_credentials_schema_ready()
 
     def resolve_agent_credential(self, token_hash: str) -> str | None:
         return self.fleet.resolve_agent_credential(token_hash)

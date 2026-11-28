@@ -75,7 +75,22 @@ def readiness(
     if not db_ok:
         return JSONResponse({"status": "not_ready", "ok": False, "database": "error"}, status_code=503)
 
-    kafka = getattr(request.app.state, "kafka_buffer", None)
+    # F20: the agent credential schema now comes only from migrations (018, 025). Checked until it passes once.
+    schema_ready = getattr(storage, "agent_credentials_schema_ready", None)
+    if callable(schema_ready) and not getattr(request.app.state, "agent_credentials_schema_ok", False):
+        try:
+            schema_ok = bool(schema_ready())
+        except Exception:
+            schema_ok = False
+        if not schema_ok:
+            return JSONResponse(
+                {"status": "not_ready", "ok": False, "database": "ok",
+                 "agent_credentials": "missing: apply migrations 018 and 025"},
+                status_code=503,
+            )
+        request.app.state.agent_credentials_schema_ok = True
+
+    kafka =getattr(request.app.state, "kafka_buffer", None)
     if kafka is not None and not kafka.ready():
         return JSONResponse({"status": "not_ready", "ok": False, "database": "ok", "kafka": "unavailable"}, status_code=503)
     return {"status": "ready", "ok": True, "database": "ok"}

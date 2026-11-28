@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from uuid import UUID
 
@@ -122,10 +122,15 @@ class BatchAckResponse(BaseModel):
     ok: bool = True
     batch_id: str
     status: Literal["durably_accepted"] = "durably_accepted"
+    # Every event of the batch the server has taken responsibility for, including those dropped as
+    # `rejected_events`. The Rust agent releases a batch from its spool only when this equals the number it
+    # sent, so it stays the batch size: a smaller number would make the agent resend the batch forever.
     accepted_events: int
     duplicate: bool = False
     retry_after_ms: int = 0
     control: dict[str, Any] | None = None
+    # F9: events dropped because event_time was outside [now - replay window, now + 5 min]. Not stored.
+    rejected_events: int = 0
 
 
 class BatchStatusResponse(BaseModel):
@@ -165,6 +170,44 @@ class AgentPolicyResponse(BaseModel):
     throttle_hint: dict[str, Any]
     policy_matrix: dict[str, Any] = Field(default_factory=dict)
     signature_hmac: str | None = None
+
+
+MAX_FUTURE_SKEW = timedelta(minutes=5)
+
+
+def screen_event_times(
+    batch: TelemetryBatch,
+    *,
+    replay_window_hours: int,
+    now: datetime | None = None,
+    max_future_skew: timedelta = MAX_FUTURE_SKEW,
+) -> tuple[TelemetryBatch | None, dict[str, int]]:
+    """Drop events whose event_time is outside ``[now - replay_window_hours, now + max_future_skew]`` (F9).
+
+    Uses the same bounds as the legacy route's ``_validate_age``. Naive timestamps count as UTC. Returns the
+    batch with only the in-window events (the same object when nothing was dropped, ``None`` when nothing is
+    left) and ``{"too_old": n, "too_new": m}``. The batch keeps its sequence range, so dropping events does not
+    look like a sequence gap.
+    """
+    current = now or datetime.now(timezone.utc)
+    oldest = current - timedelta(hours=replay_window_hours)
+    newest = current + max_future_skew
+    kept: list[TelemetryEvent] = []
+    too_old = too_new = 0
+    for ev in batch.events:
+        ev_time = ev.event_time if ev.event_time.tzinfo else ev.event_time.replace(tzinfo=timezone.utc)
+        if ev_time < oldest:
+            too_old += 1
+        elif ev_time > newest:
+            too_new += 1
+        else:
+            kept.append(ev)
+    counts = {"too_old": too_old, "too_new": too_new}
+    if not kept:
+        return None, counts
+    if len(kept) == len(batch.events):
+        return batch, counts
+    return batch.model_copy(update={"events": kept, "event_count": len(kept)}), counts
 
 
 def batch_to_internal_payload(batch: TelemetryBatch, *, received_at: datetime | None = None) -> dict[str, Any]:
