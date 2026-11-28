@@ -419,6 +419,21 @@ efficiently on the 16 GB HDD host. The model is out of scope here.
   path the UI barely uses.
 
 ### L1: Fast PostgreSQL live path (biggest win)
+> **Status: done in 7ed56d6** (branch `perf/live-telemetry-l1`). Migration 023 (columns + `ingested_at`, a BEFORE
+> INSERT trigger that keeps `event_time` non-NULL, the event_time index and a partial "pending backfill" index;
+> `(tenant_id, ingest_seq)` already existed from 019), insert-time projection in `postgres_storage.py`
+> (`server/storage/telemetry_projection.py`), join-free `_search_postgres`, `GET /api/v1/events/tail`,
+> `scripts/backfill_collector_projection.py` and `tests/test_live_telemetry_l1.py`. Indexes are plain `CREATE INDEX`
+> on the partitioned parent (blocks inserts while building; fine at lab scale); the backfill script prints
+> per-partition `CONCURRENTLY` SQL for large tables. Until the backfill finishes, search orders by
+> `COALESCE(event_time, collector_collected_at)` (correct, no index); the server re-checks once a minute.
+> Event-type filters use the agent's real collector names (`filter_compiler.KNOWN_COLLECTOR_NAMES`); an unlisted
+> new collector name is not matched until it is added. List rows no longer carry payload-derived
+> `file_path`/`dest_ip`/`file_hash`/`process_guid`/`usb_device_id` (null); the detail endpoint still returns them.
+> Benchmark (`scripts/bench/query_bench.py`, SQLite in-memory, 100k rows, 15 iterations): first page p95
+> 317 ms before → 176 ms after, event-type filtered 109 ms, tail 4 ms. SQLite still sorts by an expression, so
+> this mostly shows the removed join and JSON parsing. **PostgreSQL p95 is unmeasured** (no PostgreSQL in the
+> dev environment); the 5-million-row acceptance check still has to be run on the VM or a scratch database.
 - Migration `023_collector_results_projection_pg.sql`: add projected columns to `collector_results`. They are
   computed **once at insert time** in the storage write path, using the same `extract_soc_fields` logic:
   `event_time timestamptz NOT NULL` (the coalesced time), `username`, `severity smallint`, `event_action`,
@@ -464,6 +479,12 @@ efficiently on the 16 GB HDD host. The model is out of scope here.
 - Together with F12 (risk events written to PostgreSQL first, through the outbox) and F13 (reconciler quarantine).
 
 ### L5: Dashboard live tail
+> **Status: done in f3cde61**. `useLiveTail` (in `useEventQuery.ts`) merges `/events/tail` rows into the first
+> page of the infinite query; `useLiveEvents` uses it on `telemetry.available` when auto-apply is allowed and
+> falls back to the full refresh on `has_more`, an error, more than one loaded page, oldest-first sort or more than
+> 2,000 rows. `EventTable` was already virtualized (`@tanstack/react-virtual`). The toolbar shows query time and
+> ingest lag. `fetchEventsTail` + `EventTailResponseSchema` added; tests in `liveTail.test.tsx` and
+> `useLiveEvents.test.tsx`. The 2 s end-to-end check needs the running stack.
 - Live mode calls `/events/tail?after_seq=<last>` on each `telemetry.available` and **prepends** the new rows,
   instead of refetching the page.
   - Keep the existing "N new events" pill when the user has scrolled away or opened a row.
