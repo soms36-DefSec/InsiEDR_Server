@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://insiedr.local/schemas/model_manifest.v1.json",
+  "title": "InsiEDR model package manifest (model.json), contract version 1",
+  "description": "See docs/MODEL_INTEGRATION_CONTRACT.md. Cross-field rules (primary_score is a declared required score, thresholds name declared scores, constraints name declared features) are enforced by server/models/manifest.py.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "version", "contract_version", "entrypoint", "cadence", "max_runtime_seconds",
+               "input_schema", "output_schema", "detector"],
+  "properties": {
+    "name": {"type": "string", "minLength": 1, "maxLength": 100},
+    "version": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9_.+\\-]*$"},
+    "contract_version": {"const": 1},
+    "description": {"type": ["string", "null"], "maxLength": 2000},
+    "entrypoint": {"$ref": "#/$defs/relativePath", "pattern": "\\.py$"},
+    "cadence": {"enum": ["daily", "per_batch"]},
+    "python": {"type": ["string", "null"], "maxLength": 32},
+    "requirements": {"anyOf": [{"$ref": "#/$defs/relativePath"}, {"type": "null"}]},
+    "venv": {"anyOf": [{"$ref": "#/$defs/relativePath"}, {"type": "null"}]},
+    "max_runtime_seconds": {"type": "integer", "minimum": 1, "maximum": 21600},
+    "min_history_days": {"type": "integer", "minimum": 0, "maximum": 366, "default": 0},
+    "max_reviews": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 20},
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["features"],
+      "properties": {
+        "feature_contract_version": {"type": ["string", "null"]},
+        "features": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Ordered. X.csv columns are written in exactly this order.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "unit"],
+            "properties": {
+              "name": {"$ref": "#/$defs/column"},
+              "type": {"enum": ["number", "integer", "binary"], "default": "number"},
+              "unit": {"type": "string", "minLength": 1, "maxLength": 64},
+              "required": {"type": "boolean", "default": true},
+              "min": {"type": ["number", "null"]},
+              "max": {"type": ["number", "null"]},
+              "description": {"type": ["string", "null"]}
+            }
+          }
+        },
+        "metadata_columns": {
+          "type": "array",
+          "description": "metadata.csv columns, in order. Must contain exactly one agent_id source and one date source. Default: agent_id, date.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "source"],
+            "properties": {
+              "name": {"$ref": "#/$defs/column"},
+              "source": {"enum": ["agent_id", "hostname", "date", "observation_complete", "source_kind",
+                                  "feature_contract_version", "feature_contract_verified",
+                                  "sensor_coverage_verified", "timezone_verified"]}
+            }
+          }
+        },
+        "constraints": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "left", "right"],
+            "properties": {
+              "type": {"const": "lte"},
+              "left": {"type": "string"},
+              "right": {"type": "string"}
+            }
+          }
+        }
+      }
+    },
+    "output_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scores", "primary_score"],
+      "properties": {
+        "identity": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "agent": {"$ref": "#/$defs/column", "default": "agent_id"},
+            "date": {"$ref": "#/$defs/column", "default": "date"}
+          }
+        },
+        "scores": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name"],
+            "properties": {
+              "name": {"$ref": "#/$defs/column"},
+              "min": {"type": "number", "default": 0},
+              "max": {"type": "number", "default": 1},
+              "required": {"type": "boolean", "default": true},
+              "description": {"type": ["string", "null"]}
+            }
+          }
+        },
+        "primary_score": {"type": "string"},
+        "classes": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_]+$", "maxLength": 64}, "uniqueItems": true},
+        "class_field": {"anyOf": [{"$ref": "#/$defs/column"}, {"type": "null"}]},
+        "class_probability_prefix": {"type": ["string", "null"], "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+        "anomaly_thresholds": {"type": "object", "additionalProperties": {"type": "number"}}
+      }
+    },
+    "outputs": {
+      "type": "object",
+      "description": "File names inside --output DIR. predictions and summary are required files; other keys name optional extra files.",
+      "properties": {
+        "predictions": {"$ref": "#/$defs/relativePath", "default": "predictions.csv"},
+        "summary": {"$ref": "#/$defs/relativePath", "default": "summary.json"}
+      },
+      "additionalProperties": {"$ref": "#/$defs/relativePath"}
+    },
+    "detector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["detector_name", "confidence"],
+      "properties": {
+        "detector_name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "score_scaling": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "method": {"const": "linear", "default": "linear"},
+            "input_min": {"type": "number", "default": 0},
+            "input_max": {"type": "number", "default": 1}
+          }
+        },
+        "reason_template": {"type": ["string", "null"], "maxLength": 200}
+      }
+    }
+  },
+  "$defs": {
+    "column": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "not": {"anyOf": [{"pattern": "^/"}, {"pattern": "\\\\"}, {"pattern": ":"}, {"pattern": "(^|/)\\.\\.(/|$)"}]}
+    }
+  }
+}

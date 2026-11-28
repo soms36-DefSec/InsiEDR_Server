@@ -1,0 +1,457 @@
+{
+  "name": "Model V3",
+  "version": "v3.0.0",
+  "contract_version": 1,
+  "description": "Eight-class host-scoped daily insider-threat model (RVFL + isolation forest + temporal drift). Host-day rows, 40 daily features. This manifest describes the existing package without changing it; see docs/MODEL_INTEGRATION_CONTRACT.md.",
+  "entrypoint": "predict.py",
+  "cadence": "daily",
+  "python": "3.12",
+  "requirements": "requirements.txt",
+  "venv": ".venv",
+  "max_runtime_seconds": 300,
+  "min_history_days": 22,
+  "max_reviews": 20,
+  "input_schema": {
+    "feature_contract_version": "v3_daily40_observed_v1",
+    "features": [
+      {
+        "name": "successful_logons",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "failed_logons",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "after_hours_logon_ratio",
+        "type": "number",
+        "unit": "ratio",
+        "min": 0,
+        "max": 1,
+        "required": true
+      },
+      {
+        "name": "unique_pc_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "pc_access_entropy",
+        "type": "number",
+        "unit": "entropy",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "interactive_duration_seconds",
+        "type": "number",
+        "unit": "seconds",
+        "min": 0,
+        "max": 86400,
+        "required": true
+      },
+      {
+        "name": "mean_session_duration_seconds",
+        "type": "number",
+        "unit": "seconds",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "weekend_activity",
+        "type": "binary",
+        "unit": "flag",
+        "min": 0,
+        "max": 1,
+        "required": true
+      },
+      {
+        "name": "usb_connect_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "usb_disconnect_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "after_hours_usb_ratio",
+        "type": "number",
+        "unit": "ratio",
+        "min": 0,
+        "max": 1,
+        "required": true
+      },
+      {
+        "name": "distinct_usb_devices",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "file_access_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "unique_filename_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "new_filename_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "file_delete_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "file_access_entropy",
+        "type": "number",
+        "unit": "entropy",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "protected_file_touch_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "http_request_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "unique_domain_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "new_domain_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "external_domain_ratio",
+        "type": "number",
+        "unit": "ratio",
+        "min": 0,
+        "max": 1,
+        "required": true
+      },
+      {
+        "name": "domain_access_entropy",
+        "type": "number",
+        "unit": "entropy",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "file_sharing_visit_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "mean_process_count",
+        "type": "number",
+        "unit": "processes_mean",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "peak_process_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "admin_process_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "temp_exec_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "bytes_sent",
+        "type": "number",
+        "unit": "bytes",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "bytes_received",
+        "type": "number",
+        "unit": "bytes",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "external_connection_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "unique_remote_ip_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "clipboard_copy_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "lsass_handle_request_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "memory_dump_attempt_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "decoy_access_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "wmi_query_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "named_pipe_event_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "dns_query_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      },
+      {
+        "name": "outbound_attachment_count",
+        "type": "number",
+        "unit": "count_per_day",
+        "min": 0,
+        "required": true
+      }
+    ],
+    "metadata_columns": [
+      {
+        "name": "hostname",
+        "source": "agent_id"
+      },
+      {
+        "name": "date",
+        "source": "date"
+      },
+      {
+        "name": "observation_complete",
+        "source": "observation_complete"
+      },
+      {
+        "name": "source_kind",
+        "source": "source_kind"
+      },
+      {
+        "name": "feature_contract_version",
+        "source": "feature_contract_version"
+      },
+      {
+        "name": "feature_contract_verified",
+        "source": "feature_contract_verified"
+      },
+      {
+        "name": "sensor_coverage_verified",
+        "source": "sensor_coverage_verified"
+      },
+      {
+        "name": "timezone_verified",
+        "source": "timezone_verified"
+      }
+    ],
+    "constraints": [
+      {
+        "type": "lte",
+        "left": "unique_pc_count",
+        "right": "successful_logons"
+      },
+      {
+        "type": "lte",
+        "left": "new_filename_count",
+        "right": "unique_filename_count"
+      },
+      {
+        "type": "lte",
+        "left": "unique_filename_count",
+        "right": "file_access_count"
+      },
+      {
+        "type": "lte",
+        "left": "file_delete_count",
+        "right": "file_access_count"
+      },
+      {
+        "type": "lte",
+        "left": "new_domain_count",
+        "right": "unique_domain_count"
+      },
+      {
+        "type": "lte",
+        "left": "unique_domain_count",
+        "right": "http_request_count"
+      },
+      {
+        "type": "lte",
+        "left": "file_sharing_visit_count",
+        "right": "http_request_count"
+      },
+      {
+        "type": "lte",
+        "left": "unique_remote_ip_count",
+        "right": "external_connection_count"
+      }
+    ]
+  },
+  "output_schema": {
+    "identity": {
+      "agent": "hostname",
+      "date": "date"
+    },
+    "scores": [
+      {
+        "name": "threat_probability",
+        "min": 0,
+        "max": 1,
+        "required": true,
+        "description": "Calibrated probability that the host-day is not BENIGN."
+      },
+      {
+        "name": "if_risk",
+        "min": 0,
+        "max": 1,
+        "required": true,
+        "description": "Isolation-forest anomaly risk."
+      },
+      {
+        "name": "fused_risk",
+        "min": 0,
+        "max": 1,
+        "required": true,
+        "description": "Fused classifier and anomaly risk."
+      },
+      {
+        "name": "forecasted_risk",
+        "min": 0,
+        "max": 1,
+        "required": false,
+        "description": "Temporal forecast; blank during warmup."
+      },
+      {
+        "name": "drift_error",
+        "min": 0,
+        "max": 1,
+        "required": false,
+        "description": "Forecast drift error; blank during the seven-day temporal warmup."
+      }
+    ],
+    "primary_score": "threat_probability",
+    "classes": [
+      "BENIGN",
+      "CLOUD_EXFILTRATION_PRECURSOR",
+      "CREDENTIAL_DUMP",
+      "DATA_HOARDING",
+      "IT_SABOTAGE",
+      "USB_EXFILTRATION_PRECURSOR",
+      "HONEYTOKEN_TRIP",
+      "KILL_CHAIN_APT"
+    ],
+    "class_field": "predicted_scenario",
+    "class_probability_prefix": "prob_",
+    "anomaly_thresholds": {
+      "threat_probability": 0.5247461037635804,
+      "drift_error": 0.37640477627357144
+    }
+  },
+  "outputs": {
+    "predictions": "daily_predictions.csv",
+    "summary": "summary.json",
+    "rankings": "host_rankings.csv",
+    "review_queue": "review_queue.csv",
+    "feature_shift_monitor": "feature_shift_monitor.csv"
+  },
+  "detector": {
+    "detector_name": "ml_pipeline",
+    "confidence": 0.85,
+    "score_scaling": {
+      "method": "linear",
+      "input_min": 0,
+      "input_max": 1
+    },
+    "reason_template": "Model V3 host hypothesis: {predicted_scenario}"
+  }
+}
