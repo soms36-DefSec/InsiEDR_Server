@@ -71,6 +71,32 @@ def _json_str(val: Any) -> str:
         return "{}"
 
 
+#: DateTime columns of rows that arrive through the outbox as JSON (strings), per target table.
+_OUTBOX_DATETIME_COLUMNS = {
+    'risk_events': ('created_at',),
+    'model_outputs': ('created_at',),
+    'anomalies': ('created_at', 'acknowledged_at'),
+}
+
+
+def _replicated_row(table: str, value: Dict[str, Any]) -> Dict[str, Any]:
+    """Turn a JSON outbox row back into insertable values (ISO strings -> datetimes, JSON objects -> strings)."""
+    columns = _OUTBOX_DATETIME_COLUMNS.get(table)
+    if not columns:
+        return value
+    row = dict(value)
+    for column in columns:
+        if column in row and row[column] is not None:
+            parsed = _format_dt(row[column])
+            if parsed is None:
+                raise ValueError(f'Outbox {table}.{column} is not a timestamp')
+            row[column] = parsed
+    for column in ('correlated_signals_json', 'feature_contributions_json', 'detectors_json', 'top_features_json'):
+        if column in row and not isinstance(row[column], str):
+            row[column] = _json_str(row[column])
+    return row
+
+
 class ClickHouseStorage:
     """
     Dedicated ClickHouse storage engine for high-volume logs,
@@ -507,7 +533,7 @@ class ClickHouseStorage:
                                        _sink=sink, received_at=record['created_at'],
                                        ingest_seq=ingest_seq, tenant_id=tenant_id)
             elif record['target_table'] in allowed:
-                sink.add(record['target_table'], value)
+                sink.add(record['target_table'], _replicated_row(record['target_table'], value))
             else:
                 raise ValueError('Unsupported outbox target')
         for table in list(buffers):

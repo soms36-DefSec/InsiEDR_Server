@@ -49,9 +49,14 @@ def operations_snapshot(storage, app_state):
     pg = getattr(storage, 'pg', storage)
     try:
         result['outbox'] = OutboxRepository(pg).metrics()
-        oldest = max((v['oldest_age_seconds'] for v in result['outbox'].values()), default=0)
+        # Quarantined rows are parked on purpose; they must not hold the lag alert on forever.
+        oldest = max((v['oldest_age_seconds'] for k, v in result['outbox'].items() if k != 'quarantined'),
+                     default=0)
         if oldest > float(os.environ.get('INSIEDR_OUTBOX_ALERT_SECONDS', '300')):
             alerts.append('replication_lag')
+        # Audit F13: a quarantined row is not replicated until an operator inspects and replays or discards it.
+        if int((result['outbox'].get('quarantined') or {}).get('count') or 0):
+            alerts.append('replication_quarantine')
         with pg.connection() as conn, conn.cursor() as cur:
             cur.execute("SELECT status, started_at, finished_at, details_json FROM maintenance_runs WHERE name = 'retention'")
             row = cur.fetchone()
@@ -65,6 +70,11 @@ def operations_snapshot(storage, app_state):
     except Exception as exc:
         result['database_metrics_error'] = type(exc).__name__
         alerts.append('database_metrics_unavailable')
+    try:
+        from server.storage.reconciler import replication_stats
+        result['replication'] = replication_stats.snapshot()
+    except Exception:
+        pass
     workers = {}
     for name in ('reconciler', 'maintenance_worker', 'task_queue_worker'):
         worker = getattr(app_state, name, None)

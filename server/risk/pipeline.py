@@ -274,13 +274,15 @@ def process_telemetry_risk(storage, payload: Dict[str, Any], *, emit: bool = Tru
             "collected_at": payload.get("collected_at"),
         }
 
-        # Persist to storage (both Postgres and ClickHouse support save_risk_event)
+        # Persist to storage. HybridStorage writes PostgreSQL first, with a risk_events outbox row in the same
+        # transaction; the reconciler replicates it to ClickHouse (audit F12). A failure here means PostgreSQL
+        # itself refused the row, so log it loudly.
         risk_saver = getattr(storage, "save_risk_event", None)
         if callable(risk_saver):
             try:
                 risk_saver(event_dict)
             except Exception as save_err:
-                logger.warning("Failed to persist risk event: %s", save_err)
+                logger.error("Failed to persist risk event for payload %s: %s", payload_id, save_err)
 
         # Dispatch real-time threat event to connected SSE clients
         if emit:

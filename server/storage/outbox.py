@@ -1,7 +1,50 @@
 """PostgreSQL outbox claims. No database transaction spans a network insert."""
 from __future__ import annotations
 
+import json
+import uuid
 from contextlib import closing
+from datetime import date, datetime, timezone
+
+#: Namespace for ClickHouse ids derived from PostgreSQL primary keys, so a replayed outbox row produces the same id.
+RISK_EVENT_ID_NAMESPACE = uuid.UUID('5b0f6f0e-2f6a-4d55-9a57-6a3c1e2b7f41')
+
+
+def _iso(value):
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        value = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat()
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc).isoformat()
+    return str(value)
+
+
+def risk_event_replication_row(pg_id, event, created_at=None):
+    """ClickHouse ``risk_events`` row for the outbox (audit F12).
+
+    It is JSON-safe (stored in ``clickhouse_outbox.record_json``) and has exactly the ClickHouse columns;
+    ``ClickHouseStorage.replicate_outbox_batch`` converts ``created_at`` back to a datetime. The id is derived from
+    the PostgreSQL id, so replays and a later ``ReplacingMergeTree`` (E3) collapse duplicates.
+    """
+    signals = event.get('correlated_signals_json') or {}
+    if not isinstance(signals, str):
+        signals = json.dumps(signals, default=str, separators=(',', ':'))
+    stamp = created_at or event.get('collected_at') or datetime.now(timezone.utc)
+    identity = (uuid.uuid5(RISK_EVENT_ID_NAMESPACE, f'risk_events:{pg_id}') if pg_id not in (None, '')
+                else uuid.uuid4())
+    return {
+        'id': str(identity),
+        'payload_id': str(event.get('payload_id') or ''),
+        'agent_id': str(event.get('agent_id') or ''),
+        'username': str(event.get('username') or ''),
+        'risk_score': float(event.get('risk_score') or 0.0),
+        'risk_level': str(event.get('risk_level') or 'low').lower(),
+        'correlated_signals_json': signals,
+        'summary': str(event.get('summary') or ''),
+        'created_at': _iso(stamp),
+    }
 
 
 class OutboxRepository:
@@ -83,13 +126,18 @@ class OutboxRepository:
             conn.commit()
             return count
 
-    def release(self, token, error, delay_seconds):
+    def release(self, token, error, delay_seconds, ids=None):
+        """Return claimed rows to ``pending`` with a backoff. ``ids`` limits it to part of the claim (F13)."""
+        if ids is not None and not ids:
+            return
+        only = '' if ids is None else ' AND outbox_id = ANY(%s)'
+        params = (str(error)[:500], delay_seconds, token) + (() if ids is None else (list(ids),))
         with self.storage.connection() as conn, closing(conn.cursor()) as cur:
             cur.execute("""UPDATE clickhouse_outbox SET status = 'pending', claim_token = NULL,
                 lease_expires_at = NULL, last_error = %s,
                 next_attempt_at = NOW() + %s * INTERVAL '1 second'
-                WHERE claim_token = %s AND status = 'processing' AND lease_expires_at > NOW()""",
-                (str(error)[:500], delay_seconds, token))
+                WHERE claim_token = %s AND status = 'processing' AND lease_expires_at > NOW()""" + only,
+                params)
             conn.commit()
 
     def purge(self, retention_hours=24, batch_size=5000):

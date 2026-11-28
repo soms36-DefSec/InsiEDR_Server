@@ -108,6 +108,12 @@ class IngestionMetricsRegistry:
             lines.extend(render_prometheus_lines())
         except Exception:
             pass
+        try:  # Audit F13: replication bisection / quarantine counters.
+            from server.storage.reconciler import render_replication_metrics
+
+            lines.extend(render_replication_metrics().rstrip("\n").split("\n"))
+        except Exception:
+            pass
         return "\n".join(lines) + "\n"
 
 

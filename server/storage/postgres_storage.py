@@ -1891,8 +1891,19 @@ class PostgresStorage(BaseStorage):
                     raise
 
     def save_risk_event(self, event: dict[str, Any]) -> None:
+        """Persist a risk event, PostgreSQL first (audit F12).
+
+        The row and its ``risk_events`` outbox entry commit in one transaction, so PostgreSQL stays authoritative
+        and ClickHouse receives the event through the reconciler (never directly from the request path). If the
+        outbox insert fails on PostgreSQL the whole transaction rolls back and the caller sees the error; a ClickHouse
+        outage cannot drop the event any more.
+        """
+        from server.storage.outbox import risk_event_replication_row
+
         with self.connection() as conn:
             with closing(conn.cursor()) as cursor:
+                raw_cur = getattr(cursor, "_cursor", cursor)
+                is_sqlite = type(raw_cur).__module__.startswith("sqlite3") or hasattr(cursor, "_adapt_sql")
                 try:
                     cursor.execute(
                         """
@@ -1900,6 +1911,7 @@ class PostgresStorage(BaseStorage):
                             payload_id, agent_id, username, risk_score, risk_level,
                             correlated_signals_json, summary, created_at
                         ) VALUES (%s, %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamp, CURRENT_TIMESTAMP))
+                        RETURNING id, created_at
                         """,
                         (
                             event.get("payload_id"),
@@ -1912,6 +1924,34 @@ class PostgresStorage(BaseStorage):
                             event.get("collected_at"),
                         ),
                     )
+                    inserted = cursor.fetchone()
+                    if is_sqlite:
+                        # The SQLite adapter strips RETURNING; lastrowid is the inserted id.
+                        row_id, created_at = getattr(raw_cur, "lastrowid", None), None
+                    else:
+                        row_id = inserted[0] if inserted else None
+                        created_at = inserted[1] if inserted and len(inserted) > 1 else None
+                    record = risk_event_replication_row(row_id, event, created_at)
+                    try:
+                        if not is_sqlite:
+                            cursor.execute("SAVEPOINT insiedr_risk_outbox_sp")
+                        cursor.execute(
+                            """
+                            INSERT INTO clickhouse_outbox (target_table, record_json, status, attempts, created_at)
+                            VALUES (%s, %s, 'pending', 0, CURRENT_TIMESTAMP)
+                            """,
+                            ("risk_events", Json(record)),
+                        )
+                        if not is_sqlite:
+                            cursor.execute("RELEASE SAVEPOINT insiedr_risk_outbox_sp")
+                    except Exception as ob_err:
+                        err_str = str(ob_err).lower()
+                        # Demo/SQLite databases may lack the outbox table or carry a legacy layout (there is no
+                        # ClickHouse to replicate to); PostgreSQL never skips it. SQLite rolls back only the
+                        # failed statement, so the risk row above is unaffected.
+                        if not (is_sqlite and "clickhouse_outbox" in err_str):
+                            raise
+                        logger.debug("clickhouse_outbox unusable on SQLite; risk outbox entry skipped")
                     conn.commit()
                 except Exception:
                     conn.rollback()

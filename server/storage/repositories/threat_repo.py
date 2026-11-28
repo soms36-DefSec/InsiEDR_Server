@@ -38,17 +38,15 @@ class ThreatRepository:
             self.ch.save_model_output(output)
         self.pg.save_model_output(output)
 
-    # Risk Events & Anomalies
+    # Risk Events & Anomalies (audit F12)
     def save_risk_event(self, event: Dict[str, Any]) -> None:
-        if self._has_ch():
-            self.ch.save_risk_event(event)
+        """PostgreSQL is authoritative: the row and its ``risk_events`` outbox entry commit together, and the
+        reconciler replicates it to ClickHouse. Nothing is written to ClickHouse from the request path, so a
+        ClickHouse error can no longer skip the PostgreSQL write."""
         self.pg.save_risk_event(event)
 
     def list_risk_events(self, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
-        if self._has_ch():
-            res = self.ch.list_risk_events(limit=limit, offset=offset)
-            if res:
-                return res
+        """Dashboard and fleet views read PostgreSQL (complete and immediate); ClickHouse stays for analytics."""
         return self.pg.list_risk_events(limit=limit, offset=offset)
 
     def list_anomalies(self, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
