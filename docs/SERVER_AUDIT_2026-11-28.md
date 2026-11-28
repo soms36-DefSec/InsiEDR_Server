@@ -778,6 +778,138 @@ efficiently on the 16 GB HDD host. The model is out of scope here.
 
 **Order:** L1 + L5 (one session) → L3 → L2 (with E3) → L4 (with E4, F12, F13) → L6 alongside each step.
 
+## Phase X: smooth export (dashboard and research datasets)
+
+Owner priority (2026-11-28): logs must export reliably and smoothly from the dashboard. Researchers also pull
+CSV/XLSX/NDJSON datasets with scripts, so existing export URLs keep working.
+
+> **Status: done in 3504bd3 (backend) and 7f87ede (dashboard)** (branch `perf/smooth-export-x1`, not pushed or
+> merged). `tests/test_smooth_export_x1.py` (12) passed together with the existing export tests (97 passed; the only
+> failure was the known `test_dashboard_serving`, because dist isn't built). **Not run after the final dashboard
+> edits** (on the owner's instruction): the full backend suite, `npm run lint`, `npm run build` and vitest. The last
+> lint run, before `formatBytes` moved to `exportFormat.ts`, reported one fast-refresh error, which that move
+> addresses. The last vitest run, before the locale fix in `ExportMenu.test.tsx`, had 38 of 39 tests passing; the
+> failure was a locale-dependent assertion that the fix addresses. No real PostgreSQL or ClickHouse was used
+> (SQLite plus a fake ClickHouse).
+
+### What was slow or broken
+- **The dashboard export job could not write its file on the VM.** `/api/v1/exports` wrote to `Path("exports")` =
+  `/app/exports` unless `INSIEDR_EXPORTS_DIR` was set, and compose sets neither that nor a volume. The backend's root
+  filesystem is read-only, so `mkdir` raised in the job thread before any status update: the job stayed `pending`
+  and the toolbar showed "Exporting…" forever.
+- **One raw thread per job, no limit**, with `max_rows` up to 200k and no cleanup: files were never deleted, there
+  was no cancel, no list of recent exports, and a failure set `failed` without a notification. Progress was not
+  reported (`row_count` was only written at the end).
+- **The job paged through `search_events` 250 rows at a time** (route decision, cache key, watermark and admission
+  per page; 800 queries for 200k rows). In `auto` mode a cold range that replication didn't cover fell back to
+  PostgreSQL's strict 100-row / 5 s limits *per page*.
+- **The legacy `/api/export/logs*` URLs** used `storage.list_logs` with `OFFSET` pagination (quadratic) joined with
+  `raw_payloads` and read `payload_json` per row. On PostgreSQL that is NULL after 14 days (L4), so the column fell
+  back to the summary or the encrypted envelope. There was no ClickHouse route, and with no `start_time` they scanned
+  all time.
+- **XLSX** (training dataset, features, keystrokes) built a styled in-memory openpyxl workbook (50k-row cap for the
+  training dataset: hundreds of MB for a few thousand cells per row). openpyxl's temp files go to `/tmp`, which is a
+  64 MB RAM tmpfs that counts against the 1.8 GB limit. Bytes were returned only after the whole workbook was built,
+  so a slow build could pass nginx's 300 s `proxy_read_timeout` before the first byte.
+- **Downloads went through `GZipMiddleware`**: no `Content-Length`, so no resume.
+- The streaming CSV/NDJSON endpoints themselves were fine for nginx: bytes flow every chunk and
+  `proxy_max_temp_file_size 0` means nginx does not spool them.
+
+### What changed
+- **`server/services/export_engine.py`**: exports call `EventQueryService`'s own `_search_postgres` /
+  `_search_clickhouse` with the compiled Log Explorer plan, so rows, projected fields, severity and order match the
+  explorer for the same filters. Rows come in 5,000-row keyset chunks (`INSIEDR_EXPORT_CHUNK_ROWS`), using L1's
+  projected columns only, never `raw_payloads`, and nothing larger than one chunk is held in memory.
+  - Routing: rows inside the hot window come from PostgreSQL. Older rows come from ClickHouse when it is connected and
+    `replication_status().covers()` the range, otherwise from PostgreSQL with the export limits, not the strict
+    fallback. `INSIEDR_TELEMETRY_READ_BACKEND=postgres|clickhouse` forces one store. If ClickHouse fails before a
+    segment has produced rows, that segment moves to PostgreSQL.
+  - Each chunk is admitted as `query_scheduler` `export_job` (concurrency 1, ClickHouse `max_execution_time` 30 s,
+    `max_threads` 1, PostgreSQL `statement_timeout` 30 s per chunk). A busy slot is retried for up to
+    `INSIEDR_EXPORT_ADMIT_WAIT_SECONDS` (120) and the slot is released between chunks, so exports never hold a slot
+    for minutes.
+  - The export pins the committed `ingest_seq` at its start (consistent file).
+  - The PostgreSQL keyset uses the row's raw `event_time` (new optional `keyset_out` on `_search_postgres`). The
+    item's millisecond ISO string would skip rows sharing a millisecond. Log Explorer's cursor still has that
+    pre-existing limitation; follow-up.
+  - Payloads are fetched only with `include_payload`, one query per chunk: PostgreSQL `payload_json` for rows inside
+    `payload_json_pg_days` (14), and ClickHouse `raw_payload_json` for older rows, matched by
+    `(payload_id, collector_name)` in a time-bounded lookup. Rows from ClickHouse segments are matched by `event_id`.
+  - Export directory: `INSIEDR_EXPORTS_DIR`, else `/app/data/exports`, else `<INSIEDR_DLQ_DIR>/exports` (the existing
+    writable bind mount; DLQ replay only globs its top level), else the temp dir. Free-space guard
+    `INSIEDR_EXPORT_MIN_FREE_MB` (1024). openpyxl spill files go to the same directory.
+- **`/api/v1/exports`** (same URLs; new fields are additive):
+  - `format` can be `csv`, `ndjson` or `xlsx`, plus an `include_payload` option; `max_rows` is limited by
+    `INSIEDR_MAX_EXPORT_RECORDS` (2M).
+  - XLSX is capped at `INSIEDR_EXPORT_XLSX_MAX_ROWS` (200,000; Excel's own limit is 1,048,576). The create response
+    and the finished job carry a notice suggesting CSV/NDJSON.
+  - Jobs write `export_<id>.<ext>.part`, rename it on success, and write `row_count` progress every 2 s.
+  - They run **one at a time on a dedicated `TaskWorker`** (same class, its own in-process queue). The shared worker
+    thread also runs F1 risk evaluation, which a long export would delay. `soc_exports` stays the durable record:
+    the worker starts with the first export request, fails jobs interrupted by a restart and re-queues pending ones.
+  - New `GET /api/v1/exports` (recent jobs) and `DELETE /api/v1/exports/{id}` (cancel at the next chunk, or delete
+    the file).
+  - TTL cleanup every 5 minutes (`INSIEDR_EXPORT_TTL_HOURS`, 24): files are deleted, the status becomes `expired` and
+    downloads return 410. Stray `.part` and spill files are swept too.
+  - `export.completed` is sent for both success and failure.
+  - Downloads stream from the file with `Content-Length` and single-range `Range` (206/416), with
+    `Content-Encoding: identity` so gzip skips them.
+  - No migration: options and results live in `filters_json` (`{"version": 2, ...}`); old rows still read.
+  - Metrics `export_jobs_completed_total`, `export_jobs_failed_total` and `export_rows_total` on `/internal/metrics`.
+- **Legacy `/api/export/logs*`** (and `/api/v1/export/logs*`): with SQL storage they use the engine. The CSV header
+  is unchanged; the `payload_json` column is filled (`include_payload=false` turns that off). The NDJSON rows keep the
+  `id` / `collected_at` / `agent_id` / `username` / `collector` aliases. `collector=` is an exact collector match.
+  Storage without SQL keeps the old loop.
+- **Training-dataset XLSX**: a write-only workbook saved to a spill file, streamed with `Content-Length`, then
+  deleted. The 50k cap and the sheet layout are unchanged; data rows lose zebra striping and borders, and headers
+  keep their style.
+- **Dashboard**: the toolbar's "Export CSV" button became an **Export** menu (`ExportMenu.tsx`). It offers format,
+  max rows (10k / 100k / 1M, with the XLSX cap shown) and raw payloads, and uses the current filters, search and
+  window. A status chip shows "Exporting… N rows", the download link or "Export failed". The menu lists recent
+  exports with download, cancel and delete, plus error messages and notices. The list polls every 2 s while a job is
+  active and refreshes on `export.completed`.
+
+### Behaviour changes
+- Legacy log export without `start_time` now covers the last 90 days (`MAX_SEARCH_WINDOW_DAYS`); wider ranges are
+  clamped, not rejected. Rows older than both stores' retention were not there anyway.
+- Legacy log CSV/NDJSON rows are Log Explorer's projected rows: `collected_at` is `event_time`, and `payload_json`
+  is the stored payload. It no longer falls back to the encrypted envelope; with plaintext payload storage off it
+  falls back to the summary.
+- Async export CSV gains `file_hash`, `process_guid`, `usb_device_id` and `payload_id` after the original 14 columns
+  (plus `payload_json` when requested). NDJSON objects use the same keys plus `payload`.
+- Exports exclude rows that arrive after the job starts.
+
+### Benchmark (`scripts/bench/export_bench.py`, SQLite in memory, Windows dev machine)
+Measured at **20,000 rows** only; the 200,000-row run was stopped before it finished, so there are no 200k numbers.
+Peak = `tracemalloc` peak of Python allocations.
+
+| Variant | Time | Rows/s | Peak Python memory | File |
+| --- | --- | --- | --- | --- |
+| Before: job loop (250-row `search_events` pages), CSV | 4.41 s | 4,537 | 22.0 MB | 2.9 MB |
+| Engine CSV | 1.07 s | 18,609 | 18.2 MB | 3.2 MB |
+| Engine NDJSON | 1.13 s | 17,667 | 15.8 MB | 8.5 MB |
+| Engine CSV with payloads | 1.23 s | 16,293 | 19.6 MB | 4.0 MB |
+| Engine XLSX (write-only) | 9.39 s | 2,129 | 13.8 MB | 1.5 MB |
+
+The peak is set by one 5,000-row chunk, not by the export size. At 20k rows that is not shown yet; the 200k run
+would show it. XLSX is CPU-bound in openpyxl (about 2k rows/s here, so roughly 1.5 min for the 200k cap); it runs
+as a background job. PostgreSQL and ClickHouse numbers are unmeasured.
+
+### Deploy (SASTRA VM)
+1. Rebuild the dashboard on the host (`cd frontend && npm ci && npm run build && cd ..`), then
+   `docker compose up -d --build backend`. There is no migration.
+2. Recommended (E1/E2 own compose): give exports their own volume, e.g. a bind `./data/exports:/app/data/exports`
+   owned by UID 10001 (`sudo install -d -o 10001 -g 10001 data/exports`), and set
+   `INSIEDR_EXPORTS_DIR: /app/data/exports`. Without it, exports go to `/app/data/dlq/exports` on the existing DLQ
+   volume, which works but shares that volume's space.
+3. Optional settings: `INSIEDR_EXPORT_TTL_HOURS`, `INSIEDR_EXPORT_XLSX_MAX_ROWS`, `INSIEDR_EXPORT_CHUNK_ROWS`,
+   `INSIEDR_EXPORT_MIN_FREE_MB`, `INSIEDR_EXPORT_ADMIT_WAIT_SECONDS`, `INSIEDR_MAX_EXPORT_RECORDS`.
+4. Check: start a 24 h CSV export from Log Explorer. The chip should count rows, then offer the download.
+   `curl -sI -H 'Range: bytes=0-99' https://<host>/api/v1/exports/<id>/download` should return 206 with
+   `Content-Range`.
+5. Rollback: redeploy the previous image. Old code ignores the new `filters_json` keys; files under the export
+   directory can be deleted.
+
 ## Phase M: model integration layer (server side only)
 
 Goal: dropping a new model folder into the deployment (or pointing `INSIEDR_MODEL_DIR` at one) should connect it
