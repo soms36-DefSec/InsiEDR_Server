@@ -30,35 +30,6 @@ const UserRiskScoresResponseSchema = z.object({
   risk_scores: z.array(RiskEventRecordSchema).default([]),
 });
 
-export interface EndpointModelPrediction {
-  agent_id: string;
-  review_date: string;
-  threat_probability?: number | null;
-  fused_risk?: number | null;
-  if_risk?: number | null;
-  forecasted_risk?: number | null;
-  drift_error?: number | null;
-  predicted_scenario?: string | null;
-  scenario_probabilities?: Record<string, number> | null;
-  selection_status?: string | null;
-  observation_complete?: boolean;
-  feature_contract_version?: string | null;
-  model_version?: string | null;
-  source_kind?: string | null;
-}
-
-export interface EndpointTrajectoryResponse {
-  ok: boolean;
-  agent_id: string;
-  as_of: string;
-  model_state: string;
-  freshness_days?: number | null;
-  consecutive_complete_days: number;
-  forecast_ready: boolean;
-  review_eligible: boolean;
-  prediction: EndpointModelPrediction | null;
-}
-
 async function fetchJsonChecked<T>(url: string, schema: z.ZodType<T>, signal?: AbortSignal): Promise<T> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_CONFIG.DEFAULT_MS);
@@ -77,7 +48,14 @@ async function fetchJsonChecked<T>(url: string, schema: z.ZodType<T>, signal?: A
       signal: controller.signal,
     });
     if (!res.ok) {
-      throw new ApiError(`Request failed (${res.status})`, res.status);
+      const retryRaw = res.headers.get('Retry-After');
+      const retryAfter =
+        retryRaw && !Number.isNaN(Number(retryRaw))
+          ? Number(retryRaw)
+          : res.status === 429
+            ? 2
+            : null;
+      throw new ApiError(`Request failed (${res.status})`, res.status, `http_${res.status}`, retryAfter);
     }
     const raw: unknown = await res.json();
     return schema.parse(raw);
@@ -103,35 +81,6 @@ export async function fetchUserRiskScores(
     signal,
   );
   return res.risk_scores;
-}
-
-export async function fetchEndpointTrajectory(
-  agentId: string,
-  signal?: AbortSignal,
-): Promise<EndpointTrajectoryResponse> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_CONFIG.DEFAULT_MS);
-  const onAbort = () => controller.abort();
-  if (signal) {
-    if (signal.aborted) {
-      clearTimeout(timeoutId);
-      throw new DOMException('Request aborted', 'AbortError');
-    }
-    signal.addEventListener('abort', onAbort, { once: true });
-  }
-  try {
-    const res = await fetch(`/api/v1/detection/ml/endpoints/${encodeURIComponent(agentId)}/trajectory`, {
-      credentials: 'same-origin',
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      throw new ApiError(`Trajectory request failed (${res.status})`, res.status);
-    }
-    return (await res.json()) as EndpointTrajectoryResponse;
-  } finally {
-    clearTimeout(timeoutId);
-    signal?.removeEventListener('abort', onAbort);
-  }
 }
 
 export function exportAssessmentJSON(data: Record<string, unknown>, filenamePrefix = 'insiedr-assessment'): void {

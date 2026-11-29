@@ -30,9 +30,9 @@ vi.mock('../../services/api.client', async () => {
       summary_preview: 'Process creation',
       payload: {
         command_line: '<img src=x onerror=window.__xss=true><script>alert(1)</script>',
-        nested: { safe: true },
+        dest_port: 443,
       },
-      features: {},
+      features: { logon_type: 'Interactive' },
       risk: {},
       related_events: [],
     }),
@@ -40,7 +40,7 @@ vi.mock('../../services/api.client', async () => {
 });
 
 describe('EventDetailsDrawer', () => {
-  it('renders raw JSON as untrusted text without XSS execution and supports pivots', async () => {
+  it('renders searchable structured key-value cards safely without XSS and supports pivots', async () => {
     const onPivotFilter = vi.fn();
     const onClose = vi.fn();
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -57,12 +57,18 @@ describe('EventDetailsDrawer', () => {
       </QueryClientProvider>,
     );
 
-    const jsonPre = await screen.findByText(/command_line/);
-    expect(jsonPre.textContent).toContain('<script>alert(1)</script>');
+    const xssValue = await screen.findByText(/<script>alert\(1\)<\/script>/);
+    expect(xssValue).toBeInTheDocument();
     expect((window as unknown as { __xss?: boolean }).__xss).toBeUndefined();
     expect(document.querySelector('img[src="x"]')).toBeNull();
 
-    fireEvent.click(screen.getByRole('button', { name: /Filter Host/i }));
-    expect(onPivotFilter).toHaveBeenCalledWith({ hostname: 'WIN-042' });
+    // Filter parameter search box narrows visible parameter cards
+    const searchInput = screen.getByLabelText('Filter event parameters');
+    fireEvent.change(searchInput, { target: { value: 'dest_port' } });
+    expect(screen.getByText('443')).toBeInTheDocument();
+    expect(screen.queryByText('Interactive')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Filter User/i }));
+    expect(onPivotFilter).toHaveBeenCalledWith({ user_name: 'alice' });
   });
 });

@@ -56,7 +56,7 @@ describe('UserRiskTable', () => {
     },
   ];
 
-  it('applies 30-minute decay, supports search filtering, and opens drill-down via keyboard Enter', () => {
+  it('renders Endpoint & User Risk Overview, applies 30-minute decay, supports filtering, and opens drill-down', () => {
     const onSelectEndpoint = vi.fn();
 
     render(
@@ -69,12 +69,13 @@ describe('UserRiskTable', () => {
       </MemoryRouter>,
     );
 
+    expect(screen.getByText('Endpoint & User Risk Overview')).toBeInTheDocument();
     expect(screen.getByText('WS-ACTIVE-01')).toBeInTheDocument();
     expect(screen.getByText('CERT-01')).toBeInTheDocument();
     expect(screen.getByText('WS-OLD-02')).toBeInTheDocument();
     expect(screen.getByText('Historical (92.00)')).toBeInTheDocument();
 
-    const searchInput = screen.getByLabelText('Filter matrix endpoints');
+    const searchInput = screen.getByLabelText('Filter risk overview entities');
     fireEvent.change(searchInput, { target: { value: 'ACTIVE' } });
     expect(screen.queryByText('WS-OLD-02')).not.toBeInTheDocument();
 

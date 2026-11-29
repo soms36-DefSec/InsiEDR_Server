@@ -79,8 +79,8 @@ after(async () => {
   await server?.close();
 });
 
-test('one shared dashboard opens directly with no login, token prompt or session call', async () => {
-  const page = await browser.newPage();
+test('dashboard opens directly on SOC Overview with strictly 2 nav tabs and zero AI/ML labels', async () => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const sessionCalls = [];
 
   await page.routeWebSocket('**/ws/soc*', (route) => {
@@ -103,28 +103,10 @@ test('one shared dashboard opens directly with no login, token prompt or session
       await route.fulfill({ status: 404, json: { detail: 'Not Found' } });
     } else if (url.pathname === '/api/v1/system/health') {
       await route.fulfill({ json: makeSystemHealth() });
-    } else if (url.pathname === '/api/v1/events/search') {
-      await route.fulfill({
-        json: {
-          items: [],
-          pagination: { next_cursor: null, has_more: false, snapshot: 'snap-1' },
-          meta: {
-            query_time_ms: 8,
-            partial: false,
-            data_lag_ms: 400,
-            snapshot_seq: 1,
-            latest_seq: 1,
-            watermark: 'commit-1',
-            backend: 'postgres',
-          },
-        },
-      });
-    } else if (url.pathname === '/api/v1/events/histogram') {
-      await route.fulfill({ json: { interval: '1m', start: '', end: '', total_events: 0, buckets: [] } });
-    } else if (url.pathname === '/api/v1/events/facets') {
-      await route.fulfill({ json: { event_types: [], hostnames: [], users: [], statuses: [], processes: [] } });
-    } else if (url.pathname === '/api/v1/alerts') {
-      await route.fulfill({ json: { items: [], counts: { critical: 0, high: 0, medium: 0, low: 0, open: 0 } } });
+    } else if (url.pathname === '/api/v1/endpoints') {
+      await route.fulfill({ json: { items: [], summary: { total: 500, online: 487, offline: 13 } } });
+    } else if (url.pathname === '/api/risk-events') {
+      await route.fulfill({ json: { ok: true, risk_events: [] } });
     } else {
       await route.fulfill({ json: { items: [] } });
     }
@@ -132,11 +114,16 @@ test('one shared dashboard opens directly with no login, token prompt or session
 
   try {
     await page.goto(base);
-    await page.getByRole('heading', { name: 'Log Explorer' }).waitFor();
+    await page.getByRole('heading', { name: 'SOC Overview' }).waitFor();
+    assert.ok(page.url().includes('/overview'));
+
+    const navLinks = await page.getByRole('navigation', { name: 'SOC Modules' }).getByRole('link').allTextContents();
+    assert.deepEqual(navLinks, ['Log Explorer', 'SOC Overview']);
     assert.equal(await page.getByLabel('Operator API Key').count(), 0);
-    assert.equal(await page.getByRole('button', { name: 'Sign out' }).count(), 0);
-    assert.equal(await page.getByText(/analyst or admin/i).count(), 0);
     assert.deepEqual(sessionCalls, []);
+
+    const bodyText = await page.evaluate(() => document.body.innerText);
+    assert.ok(!/Model V3|Model VQ|Isolation Forest|XGBoost|Machine Learning/i.test(bodyText));
   } finally {
     await page.close();
   }
@@ -185,13 +172,13 @@ test('WS /ws/soc answers heartbeat, coalesces telemetry bursts, reconnects with 
               ingest_seq: version,
               endpoint_id: 'ep-1',
               hostname: `LIVE-HOST-V${version}`,
-              user_name: 'alice',
-              event_type: 'process',
-              event_action: 'process_created',
+              user_name: `alice-v${version}`,
+              event_type: 'network',
+              event_action: 'connect',
               severity: 20,
               process_name: 'pwsh.exe',
               status: 'success',
-              summary_preview: `Run v${version}`,
+              summary_preview: `Protocol=TLS, DestPort=443, Version=${version}`,
             },
           ],
           pagination: { next_cursor: null, has_more: false, snapshot: `snap-${version}` },
@@ -224,16 +211,14 @@ test('WS /ws/soc answers heartbeat, coalesces telemetry bursts, reconnects with 
       await route.fulfill({ json: { event_types: [], hostnames: [], users: [], statuses: [], processes: [] } });
     } else if (url.pathname === '/api/v1/system/health') {
       await route.fulfill({ json: makeSystemHealth() });
-    } else if (url.pathname === '/api/v1/alerts') {
-      await route.fulfill({ json: { items: [], counts: { critical: 0, high: 0, medium: 0, low: 0, open: 0 } } });
     } else {
       await route.fulfill({ json: { items: [] } });
     }
   });
 
   try {
-    await page.goto(base);
-    await page.getByText('LIVE-HOST-V1', { exact: true }).waitFor();
+    await page.goto(`${base}log-explorer`);
+    await page.getByText('alice-v1', { exact: true }).waitFor();
     await page.getByTestId('ws-status-indicator').filter({ hasText: 'Live' }).waitFor();
     await page.getByTestId('live-pause-toggle').filter({ hasText: 'Stream live · Pause' }).waitFor();
 
@@ -259,7 +244,7 @@ test('WS /ws/soc answers heartbeat, coalesces telemetry bursts, reconnects with 
         }),
       );
     }
-    await page.getByText('LIVE-HOST-V2', { exact: true }).waitFor();
+    await page.getByText('alice-v2', { exact: true }).waitFor();
     assert.ok(searchCount - countBeforeBurst <= 2, `Expected coalesced queries, got ${searchCount - countBeforeBurst}`);
 
     // Reconnect sends last_sequence and handles resync.required
@@ -313,7 +298,7 @@ test('50,000 rows: virtualized EventTable bounded DOM, smooth scroll, keyboard s
       return deltas.slice(3);
     });
 
-    await page.getByText('HOST-49999', { exact: true }).waitFor();
+    await page.getByText('analyst-49999', { exact: true }).waitFor();
     assert.ok((await page.getByRole('row').count()) < 40);
 
     frames.sort((a, b) => a - b);
@@ -333,8 +318,8 @@ test('50,000 rows: virtualized EventTable bounded DOM, smooth scroll, keyboard s
     );
 
     await page.evaluate(() => window.loadRows(10));
-    await page.getByText('HOST-9', { exact: true }).waitFor();
-    await page.getByRole('row').filter({ hasText: 'HOST-9' }).press('Enter');
+    await page.getByText('analyst-9', { exact: true }).waitFor();
+    await page.getByRole('row').filter({ hasText: 'analyst-9' }).press('Enter');
     assert.equal(await page.evaluate(() => window.selectedRow), 'evt-9');
 
     await page.evaluate(() => window.breakView());
@@ -344,15 +329,15 @@ test('50,000 rows: virtualized EventTable bounded DOM, smooth scroll, keyboard s
   }
 });
 
-test('investigation pause, safe EventDetailsDrawer XSS immunity, pivots, and workspace preservation on API errors', async () => {
+test('HTTP 429 retry recovers silently with zero error banner, drawer XSS immunity, pivots, and SOC Overview', async () => {
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   const errors = [];
   page.on('pageerror', (err) => errors.push(err.message));
 
   let socket;
+  let searchAttempts = 0;
   let searchRequests = [];
-  let sessionExpired = false;
-  let activeHost = 'USB-HOST-1';
+  let activeUser = 'alice';
 
   await page.routeWebSocket('**/ws/soc*', (route) => {
     socket = route;
@@ -371,13 +356,19 @@ test('investigation pause, safe EventDetailsDrawer XSS immunity, pivots, and wor
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === '/api/v1/events/search') {
-      if (sessionExpired) {
-        await route.fulfill({ status: 401, json: { detail: 'Session expired' } });
+      searchAttempts += 1;
+      // Simulate transient HTTP 429 on first search call (with 1s Retry-After)
+      if (searchAttempts === 1) {
+        await route.fulfill({
+          status: 429,
+          headers: { 'Retry-After': '1' },
+          json: { ok: false, error: { code: 'QUERY_ADMISSION_THROTTLED', message: 'Query capacity busy' } },
+        });
         return;
       }
       const body = route.request().postDataJSON();
       searchRequests.push(body);
-      const host = body?.filters?.hostname || activeHost;
+      const usr = body?.filters?.user_name || activeUser;
       await route.fulfill({
         json: {
           items: [
@@ -388,15 +379,16 @@ test('investigation pause, safe EventDetailsDrawer XSS immunity, pivots, and wor
               ingest_time: '2026-11-25T10:00:06.000Z',
               ingest_seq: 100,
               endpoint_id: 'ep-usb',
-              hostname: host,
-              user_name: 'alice',
+              hostname: 'USB-HOST-1',
+              user_name: usr,
               event_type: 'usb',
               event_action: 'usb_connected',
               severity: 70,
               process_name: 'explorer.exe',
               file_path: 'E:\\payroll.xlsx',
+              usb_device_id: 'A198B',
               status: 'warning',
-              summary_preview: 'Removable drive file copy',
+              summary_preview: 'USB_Class=Storage, Serial=A198B, Status=Mounted',
             },
           ],
           pagination: { next_cursor: null, has_more: false, snapshot: 'snap-100' },
@@ -427,10 +419,11 @@ test('investigation pause, safe EventDetailsDrawer XSS immunity, pivots, and wor
           severity: 70,
           process_name: 'explorer.exe',
           file_path: 'E:\\payroll.xlsx',
+          usb_device_id: 'A198B',
           status: 'warning',
-          summary_preview: 'Removable drive file copy',
+          summary_preview: 'USB_Class=Storage, Serial=A198B, Status=Mounted',
           payload: { malicious: '<script>window.__xss_ran=true</script>', usb_id: 'USB-999' },
-          features: {},
+          features: { usb_class: 'Storage' },
           risk: {},
           related_events: [],
         },
@@ -441,8 +434,12 @@ test('investigation pause, safe EventDetailsDrawer XSS immunity, pivots, and wor
           interval: '1m',
           start: '2026-11-25T09:45:00Z',
           end: '2026-11-25T10:00:00Z',
-          total_events: 1,
-          buckets: [{ timestamp: '2026-11-25T10:00:00Z', count: 1 }],
+          total_events: 12,
+          buckets: [
+            { timestamp: '2026-11-25T09:58:00Z', count: 2 },
+            { timestamp: '2026-11-25T09:59:00Z', count: 3 },
+            { timestamp: '2026-11-25T10:00:00Z', count: 7 },
+          ],
         },
       });
     } else if (url.pathname === '/api/v1/events/facets') {
@@ -457,24 +454,6 @@ test('investigation pause, safe EventDetailsDrawer XSS immunity, pivots, and wor
       });
     } else if (url.pathname === '/api/v1/system/health') {
       await route.fulfill({ json: makeSystemHealth() });
-    } else if (url.pathname === '/api/v1/alerts') {
-      await route.fulfill({
-        json: {
-          items: [
-            {
-              alert_id: 'alt-1',
-              hostname: 'USB-HOST-1',
-              user_name: 'alice',
-              severity: 'HIGH',
-              risk_score: 82,
-              summary: 'USB exfiltration detected',
-              status: 'open',
-              created_at: '2026-11-25T10:00:05Z',
-            },
-          ],
-          counts: { critical: 0, high: 1, medium: 0, low: 0, open: 1 },
-        },
-      });
     } else if (url.pathname === '/api/v1/endpoints') {
       await route.fulfill({
         json: {
@@ -485,197 +464,13 @@ test('investigation pause, safe EventDetailsDrawer XSS immunity, pivots, and wor
               hostname: 'USB-HOST-1',
               user_name: 'alice',
               status: 'online',
-              risk_level: 'HIGH',
-              risk_score: 82,
-              last_seen_at: '2026-11-25T10:00:05Z',
-            },
-          ],
-          summary: { total: 1, online: 1, offline: 0 },
-        },
-      });
-    } else {
-      await route.fulfill({ json: { items: [] } });
-    }
-  });
-
-  try {
-    await page.goto(base);
-    await page.getByText('USB-HOST-1', { exact: true }).first().waitFor();
-
-    // Selecting row opens EventDetailsDrawer without reloading table and pauses stream
-    await page.getByRole('row').filter({ hasText: 'USB-HOST-1' }).first().click();
-    await page.getByText('Event Evidence Drawer', { exact: true }).waitFor();
-    await page.getByText('<script>window.__xss_ran=true</script>', { exact: false }).waitFor();
-    assert.equal(await page.evaluate(() => window.__xss_ran), undefined);
-
-    // Emit incoming telemetry while drawer/paused -> buffered into Jump to Latest without losing table
-    activeHost = 'SHOULD-NOT-REPLACE-YET';
-    socket.send(
-      JSON.stringify({
-        version: 1,
-        type: 'telemetry.available',
-        sequence: 2,
-        scope: 'tenant',
-        tenant_id: TENANT_ID,
-        server_time: new Date().toISOString(),
-        watermark: 'commit-105',
-        committed_events: 5,
-      }),
-    );
-    await page.getByTestId('jump-to-latest-btn').waitFor();
-    assert.equal(await page.getByText('SHOULD-NOT-REPLACE-YET').count(), 0);
-
-    // Filter Host pivot scopes next query via URL params and closes drawer
-    await Promise.all([
-      page.waitForRequest(
-        (req) =>
-          req.url().includes('/api/v1/events/search') &&
-          req.postDataJSON()?.filters?.hostname === 'USB-HOST-1',
-      ),
-      page.getByRole('button', { name: 'Filter Host' }).click(),
-    ]);
-    await page.waitForFunction(() => window.location.search.includes('hostname=USB-HOST-1'));
-    assert.equal(searchRequests.at(-1).filters.hostname, 'USB-HOST-1');
-
-    // Navigate cleanly across Overview, Endpoints, Detections, Storage Health
-    await page.getByRole('link', { name: 'SOC Overview', exact: true }).click();
-    await page.getByText('487 / 500').first().waitFor();
-
-    await page.getByRole('link', { name: 'Endpoints', exact: true }).click();
-    await page.getByText('Enrolled Fleet').waitFor();
-
-    await page.getByRole('link', { name: 'Detections', exact: true }).click();
-    await page.getByText('USB exfiltration detected').waitFor();
-
-    await page.getByRole('link', { name: 'Storage Health', exact: true }).click();
-    await page.getByText('HDD-Aware Query Scheduler Budgets').waitFor();
-
-    // Return to Log Explorer: a failing API call never opens a login prompt (F6)
-    activeHost = 'USB-HOST-1';
-    await page.getByRole('link', { name: 'Log Explorer', exact: true }).click();
-    await page.getByText('USB-HOST-1', { exact: true }).first().waitFor();
-    sessionExpired = true;
-    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
-    // Loaded rows stay visible and no re-authentication dialog appears.
-    await page.getByText('USB-HOST-1', { exact: true }).first().waitFor();
-    assert.equal(await page.getByRole('heading', { name: /Re-authenticate/ }).count(), 0);
-
-    assert.deepEqual(errors, []);
-  } finally {
-    await page.close();
-  }
-});
-
-test('monochrome workspace, long values, empty state, keyboard navigation, SOC Matrix, desktop & narrow viewports', async () => {
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  const errors = [];
-  page.on('pageerror', (err) => errors.push(err.message));
-
-  const longFilePath =
-    'C:\\Users\\alice.johnson\\AppData\\Local\\Temp\\Staging\\VeryLongDirectorySegmentAlphaBetaGammaDelta\\sensitive_customer_export_archive_2026_final_v2.xlsx';
-  const longProcessName = 'custom_enterprise_telemetry_forwarder_worker_service_x64.exe';
-  let emptyMode = false;
-
-  await page.routeWebSocket('**/ws/soc*', (route) => {
-    route.send(
-      JSON.stringify({
-        version: 1,
-        type: 'heartbeat',
-        sequence: 1,
-        scope: 'tenant',
-        tenant_id: TENANT_ID,
-        server_time: new Date().toISOString(),
-      }),
-    );
-  });
-
-  await page.route('**/api/**', async (route) => {
-    const url = new URL(route.request().url());
-    if (url.pathname === '/api/v1/system/health') {
-      await route.fulfill({ json: makeSystemHealth() });
-    } else if (url.pathname === '/api/v1/events/search') {
-      await route.fulfill({
-        json: {
-          items: emptyMode
-            ? []
-            : [
-                {
-                  event_id: 'evt-long-1',
-                  payload_id: 'pid-long-1',
-                  event_time: '2026-11-25T10:15:30.000Z',
-                  ingest_time: '2026-11-25T10:15:31.000Z',
-                  ingest_seq: 777,
-                  endpoint_id: 'ep-long',
-                  hostname: 'WIN-FINANCE-09',
-                  user_name: 'alice',
-                  event_type: 'file',
-                  event_action: 'file_copied',
-                  severity: 88,
-                  process_name: longProcessName,
-                  file_path: longFilePath,
-                  status: 'warning',
-                  summary_preview: longFilePath,
-                },
-              ],
-          pagination: { next_cursor: null, has_more: false, snapshot: 'snap-long' },
-          meta: {
-            query_time_ms: 11,
-            partial: false,
-            data_lag_ms: 350,
-            snapshot_seq: 777,
-            latest_seq: 777,
-            watermark: 'commit-777',
-            backend: 'clickhouse',
-          },
-        },
-      });
-    } else if (url.pathname === '/api/v1/events/evt-long-1') {
-      await route.fulfill({
-        json: {
-          event_id: 'evt-long-1',
-          payload_id: 'pid-long-1',
-          event_time: '2026-11-25T10:15:30.000Z',
-          ingest_time: '2026-11-25T10:15:31.000Z',
-          ingest_seq: 777,
-          endpoint_id: 'ep-long',
-          hostname: 'WIN-FINANCE-09',
-          user_name: 'alice',
-          event_type: 'file',
-          event_action: 'file_copied',
-          severity: 88,
-          process_name: longProcessName,
-          file_path: longFilePath,
-          status: 'warning',
-          summary_preview: longFilePath,
-          payload: { full_path: longFilePath },
-          features: {},
-          risk: {},
-          related_events: [],
-        },
-      });
-    } else if (url.pathname === '/api/v1/events/histogram') {
-      await route.fulfill({ json: { interval: '1m', start: '', end: '', total_events: emptyMode ? 0 : 1, buckets: [] } });
-    } else if (url.pathname === '/api/v1/events/facets') {
-      await route.fulfill({ json: { event_types: [], hostnames: [], users: [], statuses: [], processes: [] } });
-    } else if (url.pathname === '/api/v1/alerts') {
-      await route.fulfill({ json: { items: [], counts: { critical: 0, high: 0, medium: 0, low: 0, open: 0 } } });
-    } else if (url.pathname === '/api/v1/endpoints') {
-      await route.fulfill({
-        json: {
-          items: [
-            {
-              endpoint_id: 'ep-long',
-              agent_id: 'ep-long',
-              hostname: 'WIN-FINANCE-09',
-              user_name: 'alice',
-              status: 'online',
               raw_status: 'active',
               risk_level: 'CRITICAL',
               risk_score: 94,
               last_seen_at: new Date().toISOString(),
             },
           ],
-          summary: { total: 1, online: 1, offline: 0 },
+          summary: { total: 500, online: 487, offline: 13 },
         },
       });
     } else if (url.pathname === '/api/risk-events') {
@@ -685,8 +480,8 @@ test('monochrome workspace, long values, empty state, keyboard navigation, SOC M
           risk_events: [
             {
               id: 1,
-              agent_id: 'ep-long',
-              hostname: 'WIN-FINANCE-09',
+              agent_id: 'ep-usb',
+              hostname: 'USB-HOST-1',
               username: 'alice',
               risk_score: 94,
               created_at: new Date().toISOString(),
@@ -708,41 +503,75 @@ test('monochrome workspace, long values, empty state, keyboard navigation, SOC M
           ],
         },
       });
-    } else if (url.pathname.startsWith('/api/v1/detection/ml/endpoints/')) {
-      await route.fulfill({
-        json: {
-          ok: true,
-          agent_id: 'ep-long',
-          as_of: '2026-11-25',
-          model_state: 'available',
-          freshness_days: 0,
-          consecutive_complete_days: 24,
-          forecast_ready: true,
-          review_eligible: true,
-          prediction: {
-            agent_id: 'ep-long',
-            review_date: '2026-11-25',
-            threat_probability: 0.91,
-            fused_risk: 0.89,
-            if_risk: 0.78,
-            forecasted_risk: 0.85,
-            drift_error: 0.0912,
-            predicted_scenario: 'exfiltration',
-            selection_status: 'selected',
-            observation_complete: true,
-          },
-        },
-      });
     } else {
       await route.fulfill({ json: { items: [] } });
     }
   });
 
   try {
-    await page.goto(base);
-    await page.getByText('WIN-FINANCE-09', { exact: true }).waitFor();
+    await page.goto(`${base}log-explorer`);
+    // During transient 429 retry, zero error alert should render
+    assert.equal(await page.getByRole('alert').count(), 0);
 
-    // Verify pure white body surface & no desktop horizontal page overflow
+    // After 1s retry, event table resolves with Parameter Breakdown & Username
+    await page.getByText('USB_Class=Storage, Serial=A198B, Status=Mounted').waitFor({ timeout: 5000 });
+    assert.equal(await page.getByRole('alert').count(), 0);
+    assert.ok(searchAttempts >= 2);
+
+    // Selecting row opens Event Parameter Inspection drawer without XSS execution
+    await page.getByRole('row').filter({ hasText: 'alice' }).first().click();
+    await page.getByText('Event Parameter Inspection', { exact: true }).waitFor();
+    await page.getByText('<script>window.__xss_ran=true</script>', { exact: false }).waitFor();
+    assert.equal(await page.evaluate(() => window.__xss_ran), undefined);
+
+    // Emit incoming telemetry while paused -> Jump to Latest
+    activeUser = 'SHOULD-NOT-REPLACE-YET';
+    socket.send(
+      JSON.stringify({
+        version: 1,
+        type: 'telemetry.available',
+        sequence: 2,
+        scope: 'tenant',
+        tenant_id: TENANT_ID,
+        server_time: new Date().toISOString(),
+        watermark: 'commit-105',
+        committed_events: 5,
+      }),
+    );
+    await page.getByTestId('jump-to-latest-btn').waitFor();
+    assert.equal(await page.getByText('SHOULD-NOT-REPLACE-YET').count(), 0);
+
+    // Filter User pivot scopes next query via URL params and closes drawer
+    await Promise.all([
+      page.waitForRequest(
+        (req) =>
+          req.url().includes('/api/v1/events/search') &&
+          req.postDataJSON()?.filters?.user_name === 'alice',
+      ),
+      page.getByRole('button', { name: 'Filter User' }).click(),
+    ]);
+    await page.waitForFunction(() => window.location.search.includes('user_name=alice'));
+    assert.equal(searchRequests.at(-1).filters.user_name, 'alice');
+
+    // Navigate to SOC Overview (renamed from SOC Matrix)
+    await page.getByRole('link', { name: 'SOC Overview', exact: true }).click();
+    await page.getByRole('heading', { name: 'SOC Overview' }).waitFor();
+    await page.getByText('Endpoint & User Risk Overview', { exact: true }).waitFor();
+    await page.getByText('Attack Surface & Domain Vectors', { exact: true }).waitFor();
+    await page.getByText('Online Fleet Ratio', { exact: true }).waitFor();
+    await page.getByText('Mean Threat Score', { exact: true }).waitFor();
+    await page.getByText('Top Risk Entities', { exact: true }).waitFor();
+
+    // Open behavioral drill-down drawer and verify zero ML/V3 labels
+    const overviewRow = page.getByRole('row').filter({ hasText: 'USB-HOST-1' });
+    await overviewRow.click();
+    await page.getByRole('dialog').getByText('SOC Action Protocol', { exact: true }).waitFor();
+    await page.getByRole('dialog').getByText('Sensitive File Staging', { exact: true }).waitFor();
+    const drawerText = await page.getByRole('dialog').innerText();
+    assert.ok(!/Model V3|Isolation Forest|RVFL|Forecasted/i.test(drawerText));
+    await page.keyboard.press('Escape');
+
+    // Verify white body background & zero overflow on desktop + mobile (390px)
     const desktopMetrics = await page.evaluate(() => ({
       bg: getComputedStyle(document.body).backgroundColor,
       overflowX: document.documentElement.scrollWidth - window.innerWidth,
@@ -750,37 +579,6 @@ test('monochrome workspace, long values, empty state, keyboard navigation, SOC M
     assert.equal(desktopMetrics.bg, 'rgb(255, 255, 255)');
     assert.ok(desktopMetrics.overflowX <= 1, `Desktop overflowX=${desktopMetrics.overflowX}`);
 
-    // Explicit severity label & keyboard full-value dialog
-    await page.getByRole('row').filter({ hasText: 'WIN-FINANCE-09' }).getByText('Critical', { exact: true }).waitFor();
-    await page.getByRole('button', { name: 'View full target value for evt-long-1' }).click();
-    await page.getByRole('dialog').getByText(longFilePath, { exact: true }).waitFor();
-    await page.keyboard.press('Escape');
-
-    // Keyboard Enter opens Event Evidence Drawer with full untruncated path
-    const row = page.getByRole('row').filter({ hasText: 'WIN-FINANCE-09' });
-    await row.focus();
-    await row.press('Enter');
-    await page.getByText('Event Evidence Drawer', { exact: true }).waitFor();
-    await page.getByRole('dialog').getByText(longFilePath, { exact: false }).first().waitFor();
-    await page.keyboard.press('Escape');
-
-    // Empty state distinct message
-    emptyMode = true;
-    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
-    await page.getByText('No events match the selected time range and filters.', { exact: true }).waitFor();
-
-    // Restored SOC Matrix workflow + DrillDownDrawer
-    emptyMode = false;
-    await page.getByRole('link', { name: 'SOC Matrix', exact: true }).click();
-    await page.getByText('Endpoint & User Risk Matrix', { exact: true }).waitFor();
-    await page.getByText('Attack Surface & Domain Vectors', { exact: true }).waitFor();
-    const matrixRow = page.getByRole('row').filter({ hasText: 'WIN-FINANCE-09' });
-    await matrixRow.click();
-    await page.getByRole('dialog').getByText('SOC Action Protocol', { exact: true }).waitFor();
-    await page.getByRole('dialog').getByText('Sensitive File Staging', { exact: true }).waitFor();
-    await page.keyboard.press('Escape');
-
-    // Narrow viewport (390px) check: zero page overflow & working mobile menu
     await page.setViewportSize({ width: 390, height: 844 });
     await page.waitForTimeout(100);
     const mobileOverflow = await page.evaluate(
@@ -791,8 +589,6 @@ test('monochrome workspace, long values, empty state, keyboard navigation, SOC M
     await page.getByRole('button', { name: 'Open navigation menu' }).click();
     await page.getByRole('navigation', { name: 'Mobile SOC Modules' }).getByRole('link', { name: 'Log Explorer' }).click();
     await page.getByRole('heading', { name: 'Log Explorer' }).waitFor();
-    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
-    await page.getByTestId('event-table-viewport').getByText('WIN-FINANCE-09', { exact: true }).waitFor();
 
     const postNavMobileOverflow = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,

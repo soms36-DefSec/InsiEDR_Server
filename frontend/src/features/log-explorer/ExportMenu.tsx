@@ -89,7 +89,7 @@ export const ExportMenu: React.FC<ExportMenuProps> = ({ queryState }) => {
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
         data-testid="export-menu-button"
-        icon={<Download className="h-3.5 w-3.5" aria-hidden="true" />}
+        icon={<Download className="h-3.5 w-3.5 text-violet-700" aria-hidden="true" />}
       >
         Export
       </Button>
@@ -98,56 +98,56 @@ export const ExportMenu: React.FC<ExportMenuProps> = ({ queryState }) => {
         <span
           role="status"
           data-testid="export-status-chip"
-          className="inline-flex h-8 items-center gap-1.5 rounded border border-neutral-300 bg-white px-2 text-xs text-black"
+          className="inline-flex h-8 items-center gap-1.5 rounded border border-slate-300 bg-white px-2 text-xs text-slate-900"
         >
           {latest.status === 'completed' && latest.download_url ? (
             <a
               href={latest.download_url}
               download
-              className={`inline-flex items-center gap-1 font-medium text-black underline cursor-pointer ${FOCUS_RING_CLASS}`}
+              className={`inline-flex items-center gap-1 font-medium text-violet-900 underline cursor-pointer ${FOCUS_RING_CLASS}`}
             >
-              <Check className="h-3.5 w-3.5" aria-hidden="true" />
+              <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
               Download {latest.format.toUpperCase()}
             </a>
           ) : latest.status === 'failed' ? (
-            <span className="inline-flex items-center gap-1 font-semibold text-black">
+            <span className="inline-flex items-center gap-1 font-semibold text-rose-800">
               <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
               Export failed
             </span>
           ) : isActive(latest) ? (
-            <span className="inline-flex items-center gap-1 text-neutral-700">
+            <span className="inline-flex items-center gap-1 text-violet-800">
               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
               {statusText(latest)}
             </span>
           ) : (
-            <span className="text-neutral-700">{statusText(latest)}</span>
+            <span className="text-slate-600">{statusText(latest)}</span>
           )}
         </span>
       )}
 
       {open && (
         <div
-          className="absolute right-0 top-full z-30 mt-2 w-96 max-w-[calc(100vw-2rem)] rounded-md border border-neutral-300 bg-white p-3"
+          className="absolute right-0 top-full z-30 mt-2 w-96 max-w-[calc(100vw-2rem)] rounded-md border border-slate-300 bg-white p-3 shadow-lg"
           data-testid="export-menu"
         >
-          <div className="mb-2 flex items-center justify-between border-b border-neutral-200 pb-2">
-            <span className="text-xs font-semibold text-black">Export events</span>
+          <div className="mb-2 flex items-center justify-between border-b border-slate-200 pb-2">
+            <span className="text-xs font-semibold text-slate-900">Export events</span>
             <button
               type="button"
               onClick={() => setOpen(false)}
-              className={`rounded px-1.5 py-0.5 text-xs text-neutral-600 hover:bg-neutral-100 hover:text-black cursor-pointer ${FOCUS_RING_CLASS}`}
+              className={`rounded px-1.5 py-0.5 text-xs text-slate-500 hover:bg-violet-50 hover:text-violet-900 cursor-pointer ${FOCUS_RING_CLASS}`}
             >
               Close
             </button>
           </div>
 
-          <p className="mb-2 text-[11px] text-neutral-600">
+          <p className="mb-2 text-[11px] text-slate-600">
             Uses the current filters, search and time window. Exports run in the background; you can keep working.
           </p>
 
           <fieldset className="mb-2">
-            <legend className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-neutral-600">Format</legend>
-            <div className="inline-flex rounded border border-neutral-300 bg-white p-0.5">
+            <legend className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">Format</legend>
+            <div className="inline-flex rounded border border-slate-300 bg-slate-50 p-0.5">
               {FORMATS.map((f) => (
                 <button
                   key={f.value}
@@ -157,7 +157,7 @@ export const ExportMenu: React.FC<ExportMenuProps> = ({ queryState }) => {
                   data-testid={`export-format-${f.value}`}
                   onClick={() => setFormat(f.value)}
                   className={`rounded px-2.5 py-1 text-xs font-medium cursor-pointer ${FOCUS_RING_CLASS} ${
-                    format === f.value ? 'bg-black text-white' : 'text-black hover:bg-neutral-100'
+                    format === f.value ? 'bg-violet-800 text-white' : 'text-slate-700 hover:bg-violet-50 hover:text-violet-950'
                   }`}
                 >
                   {f.label}
@@ -167,13 +167,13 @@ export const ExportMenu: React.FC<ExportMenuProps> = ({ queryState }) => {
           </fieldset>
 
           <div className="mb-2 flex flex-wrap items-center gap-3">
-            <label className="inline-flex items-center gap-1.5 text-xs text-neutral-700">
+            <label className="inline-flex items-center gap-1.5 text-xs text-slate-700">
               Max rows
               <select
                 value={maxRows}
                 onChange={(e) => setMaxRows(Number(e.target.value))}
                 data-testid="export-max-rows"
-                className={`rounded border border-neutral-300 bg-white px-1.5 py-0.5 text-xs text-black ${FOCUS_RING_CLASS}`}
+                className={`rounded border border-slate-300 bg-white px-1.5 py-0.5 text-xs text-slate-900 ${FOCUS_RING_CLASS}`}
               >
                 {ROW_LIMITS.map((n) => (
                   <option key={n} value={n}>
@@ -182,26 +182,26 @@ export const ExportMenu: React.FC<ExportMenuProps> = ({ queryState }) => {
                 ))}
               </select>
             </label>
-            <label className="inline-flex items-center gap-1.5 text-xs text-neutral-700 cursor-pointer">
+            <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
               <input
                 type="checkbox"
                 checked={includePayload}
                 onChange={(e) => setIncludePayload(e.target.checked)}
                 data-testid="export-include-payload"
-                className="accent-black"
+                className="accent-violet-700"
               />
               Include raw payloads
             </label>
           </div>
 
           {format === 'xlsx' && maxRows > xlsxCap && (
-            <p className="mb-2 text-[11px] text-black" data-testid="export-xlsx-cap">
+            <p className="mb-2 text-[11px] text-amber-800" data-testid="export-xlsx-cap">
               XLSX stops at {xlsxCap.toLocaleString()} rows. Choose CSV or NDJSON for larger exports.
             </p>
           )}
 
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] text-neutral-600">Files are kept {exportsQuery.data?.ttl_hours ?? 24} h.</span>
+            <span className="text-[11px] text-slate-500">Files are kept {exportsQuery.data?.ttl_hours ?? 24} h.</span>
             <Button
               type="button"
               size="sm"
@@ -215,34 +215,34 @@ export const ExportMenu: React.FC<ExportMenuProps> = ({ queryState }) => {
           </div>
 
           {startError && (
-            <p role="alert" className="mt-2 text-xs font-semibold text-black" data-testid="export-start-error">
+            <p role="alert" className="mt-2 text-xs font-semibold text-rose-800" data-testid="export-start-error">
               {startError}
             </p>
           )}
 
-          <div className="mt-3 border-t border-neutral-200 pt-2">
-            <span className="text-[11px] font-semibold uppercase tracking-wide text-neutral-600">Recent exports</span>
+          <div className="mt-3 border-t border-slate-200 pt-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Recent exports</span>
             {jobs.length === 0 ? (
-              <p className="py-2 text-xs text-neutral-600">No exports yet.</p>
+              <p className="py-2 text-xs text-slate-500">No exports yet.</p>
             ) : (
               <ul className="mt-1 max-h-56 space-y-1.5 overflow-y-auto" data-testid="export-recent-list">
                 {jobs.map((job) => (
-                  <li key={job.export_id} className="rounded border border-neutral-200 px-2.5 py-1.5 text-xs">
+                  <li key={job.export_id} className="rounded border border-slate-200 px-2.5 py-1.5 text-xs">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium text-black">
+                      <span className="font-medium text-slate-900">
                         {job.format.toUpperCase()}
-                        <span className="ml-1.5 font-normal text-neutral-600">
+                        <span className="ml-1.5 font-normal text-slate-500">
                           {job.created_at ? new Date(job.created_at).toLocaleString() : ''}
                         </span>
                       </span>
                       <span className="flex items-center gap-1.5">
-                        <span className="text-neutral-700">{statusText(job)}</span>
+                        <span className="text-slate-600">{statusText(job)}</span>
                         {job.status === 'completed' && job.download_url && (
                           <a
                             href={job.download_url}
                             download
                             aria-label={`Download ${job.format} export`}
-                            className={`inline-flex items-center gap-1 font-medium text-black underline cursor-pointer ${FOCUS_RING_CLASS}`}
+                            className={`inline-flex items-center gap-1 font-medium text-violet-900 underline cursor-pointer ${FOCUS_RING_CLASS}`}
                           >
                             <Download className="h-3.5 w-3.5" aria-hidden="true" />
                           </a>
@@ -252,7 +252,7 @@ export const ExportMenu: React.FC<ExportMenuProps> = ({ queryState }) => {
                             type="button"
                             onClick={() => cancelMutation.mutate(job.export_id)}
                             aria-label={isActive(job) ? 'Cancel export' : 'Delete export file'}
-                            className={`rounded p-0.5 text-neutral-600 hover:bg-neutral-100 hover:text-black cursor-pointer ${FOCUS_RING_CLASS}`}
+                            className={`rounded p-0.5 text-slate-500 hover:bg-rose-50 hover:text-rose-800 cursor-pointer ${FOCUS_RING_CLASS}`}
                           >
                             <X className="h-3.5 w-3.5" aria-hidden="true" />
                           </button>
@@ -260,11 +260,11 @@ export const ExportMenu: React.FC<ExportMenuProps> = ({ queryState }) => {
                       </span>
                     </div>
                     {job.error_message && job.status === 'failed' && (
-                      <p role="alert" className="mt-1 text-[11px] text-black">
+                      <p role="alert" className="mt-1 text-[11px] text-rose-800">
                         {job.error_message}
                       </p>
                     )}
-                    {job.notice && <p className="mt-1 text-[11px] text-neutral-700">{job.notice}</p>}
+                    {job.notice && <p className="mt-1 text-[11px] text-slate-600">{job.notice}</p>}
                   </li>
                 ))}
               </ul>

@@ -26,28 +26,28 @@ export const PaginationControls: React.FC<PaginationControlsProps> = ({
   onScrollToTop,
 }) => {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-neutral-200 bg-white px-4 py-2 text-xs text-neutral-700">
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-slate-200 bg-white px-4 py-2 text-xs text-slate-600 shadow-xs">
       <div className="flex flex-wrap items-center gap-3 tabular-nums">
         <span>
-          Showing <strong className="font-mono font-semibold text-black">{loadedCount.toLocaleString()}</strong> events
+          Showing <strong className="font-mono font-semibold text-slate-900">{loadedCount.toLocaleString()}</strong> events
         </span>
         {queryTimeMs !== undefined && (
-          <span className="font-mono text-[11px] text-neutral-600">
+          <span className="font-mono text-[11px] text-slate-500">
             Query: {queryTimeMs}ms
           </span>
         )}
         {dataLagMs !== undefined && (
-          <span className="font-mono text-[11px] text-neutral-600">
+          <span className="font-mono text-[11px] text-slate-500">
             Lag: {(dataLagMs / 1000).toFixed(1)}s
           </span>
         )}
         {backend && (
-          <span className="rounded border border-neutral-300 bg-white px-1.5 py-0.5 font-mono text-[11px] text-black">
+          <span className="rounded border border-violet-200 bg-violet-50 px-1.5 py-0.5 font-mono text-[11px] text-violet-900">
             {backend}
           </span>
         )}
         {partial && (
-          <span className="rounded border border-black bg-neutral-100 px-2 py-0.5 text-[11px] font-medium text-black">
+          <span className="rounded border border-amber-400 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-900">
             Partial backend results
           </span>
         )}
@@ -76,7 +76,7 @@ export const PaginationControls: React.FC<PaginationControlsProps> = ({
             Load older events
           </Button>
         ) : (
-          <span className="px-2 text-[11px] text-neutral-500">End of window</span>
+          <span className="px-2 text-[11px] text-slate-400">End of window</span>
         )}
       </div>
     </div>

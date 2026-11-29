@@ -1,7 +1,5 @@
 import { z } from 'zod';
 import {
-  AlertsResponseSchema,
-  EndpointTimelineResponseSchema,
   EndpointsResponseSchema,
   EventDetailSchema,
   EventSearchResponseSchema,
@@ -13,12 +11,8 @@ import {
   HistogramResponseSchema,
   SavedViewSchema,
   SavedViewsResponseSchema,
-  EndpointSensorHealthResponseSchema,
   SystemHealthResponseSchema,
   WatermarkResponseSchema,
-  type AlertsResponse,
-  type EndpointSensorHealthResponse,
-  type EndpointTimelineResponse,
   type EndpointsResponse,
   type EventDetail,
   type EventSearchResponse,
@@ -28,7 +22,6 @@ import {
   type ExportStatusResponse,
   type FacetsResponse,
   type HistogramResponse,
-  type ReviewQueueResponse,
   type SavedView,
   type SavedViewsResponse,
   type SystemHealthResponse,
@@ -55,6 +48,13 @@ export class ApiError extends Error {
   }
 }
 
+export function isRateLimitError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  if (error instanceof ApiError) return error.status === 429;
+  const status = (error as { status?: unknown }).status;
+  return status === 429;
+}
+
 export const TIMEOUT_CONFIG = {
   DEFAULT_MS: 15_000,
   SEARCH_MS: 20_000,
@@ -65,6 +65,46 @@ type RequestOptions<T> = RequestInit & {
   timeoutMs?: number;
   schema?: z.ZodType<T>;
 };
+
+/**
+ * Client-side admission limiter for heavy analytics endpoints so a single browser tab
+ * staggers concurrent queries rather than saturating the server's HDD query budget.
+ */
+const MAX_CONCURRENT_ANALYTICS = 2;
+let activeAnalyticsRequests = 0;
+const analyticsWaiters: Array<() => void> = [];
+
+async function withAnalyticsConcurrencyLimit<T>(
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    throw new DOMException('Request aborted', 'AbortError');
+  }
+  if (activeAnalyticsRequests >= MAX_CONCURRENT_ANALYTICS) {
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        const idx = analyticsWaiters.indexOf(grant);
+        if (idx !== -1) analyticsWaiters.splice(idx, 1);
+        reject(new DOMException('Request aborted', 'AbortError'));
+      };
+      const grant = () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      analyticsWaiters.push(grant);
+    });
+  }
+  activeAnalyticsRequests += 1;
+  try {
+    return await fn();
+  } finally {
+    activeAnalyticsRequests = Math.max(0, activeAnalyticsRequests - 1);
+    const next = analyticsWaiters.shift();
+    if (next) next();
+  }
+}
 
 async function requestJson<T>(url: string, options: RequestOptions<T> = {}): Promise<T> {
   const { timeoutMs = TIMEOUT_CONFIG.DEFAULT_MS, schema, signal, ...fetchInit } = options;
@@ -104,12 +144,14 @@ async function requestJson<T>(url: string, options: RequestOptions<T> = {}): Pro
     if (!res.ok) {
       let message = `Request failed (${res.status})`;
       let code = `http_${res.status}`;
+      let bodyRetryAfter: number | null = null;
       if (isJson) {
         try {
           const payload = (await res.json()) as {
             error?: { code?: string; message?: string } | string;
             detail?: string;
             message?: string;
+            retry_after?: number;
           };
           if (typeof payload.error === 'object' && payload.error) {
             message = payload.error.message || message;
@@ -121,13 +163,19 @@ async function requestJson<T>(url: string, options: RequestOptions<T> = {}): Pro
           } else if (payload.message) {
             message = payload.message;
           }
+          if (typeof payload.retry_after === 'number' && Number.isFinite(payload.retry_after)) {
+            bodyRetryAfter = payload.retry_after;
+          }
         } catch {
           // Keep status message
         }
       }
 
       const retryRaw = res.headers.get('Retry-After');
-      const retryAfter = retryRaw && !Number.isNaN(Number(retryRaw)) ? Number(retryRaw) : null;
+      const headerRetryAfter =
+        retryRaw && !Number.isNaN(Number(retryRaw)) ? Number(retryRaw) : null;
+      const retryAfter =
+        headerRetryAfter ?? bodyRetryAfter ?? (res.status === 429 ? 2 : null);
 
       throw new ApiError(message, res.status, code, retryAfter);
     }
@@ -160,39 +208,21 @@ async function requestJson<T>(url: string, options: RequestOptions<T> = {}): Pro
   }
 }
 
-export type ContainmentAction = 'isolate' | 'unisolate' | 'terminate' | 'lock' | 'rollback';
-
-export interface ContainmentTaskResponse {
-  ok: boolean;
-  agent_id: string;
-  task_id: string;
-  command: string;
-  status: string;
-}
-
-/** Queue a containment or remediation task. The server records it in command_audit_log with the client IP. */
-export async function queueContainmentAction(
-  agentId: string,
-  action: ContainmentAction,
-  params: Record<string, unknown> = {},
-): Promise<ContainmentTaskResponse> {
-  return requestJson(`/api/v1/agents/${encodeURIComponent(agentId)}/${action}`, {
-    method: 'POST',
-    body: JSON.stringify(params),
-  });
-}
-
 export async function searchEvents(
   body: EventSearchRequestBody,
   signal?: AbortSignal,
 ): Promise<EventSearchResponse> {
-  return requestJson('/api/v1/events/search', {
-    method: 'POST',
-    body: JSON.stringify(body),
+  return withAnalyticsConcurrencyLimit(
+    () =>
+      requestJson('/api/v1/events/search', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        signal,
+        timeoutMs: TIMEOUT_CONFIG.SEARCH_MS,
+        schema: EventSearchResponseSchema,
+      }),
     signal,
-    timeoutMs: TIMEOUT_CONFIG.SEARCH_MS,
-    schema: EventSearchResponseSchema,
-  });
+  );
 }
 
 export interface EventTailParams {
@@ -243,13 +273,17 @@ export async function fetchEventsHistogram(
   },
   signal?: AbortSignal,
 ): Promise<HistogramResponse> {
-  return requestJson('/api/v1/events/histogram', {
-    method: 'POST',
-    body: JSON.stringify(body),
+  return withAnalyticsConcurrencyLimit(
+    () =>
+      requestJson('/api/v1/events/histogram', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        signal,
+        timeoutMs: TIMEOUT_CONFIG.SEARCH_MS,
+        schema: HistogramResponseSchema,
+      }),
     signal,
-    timeoutMs: TIMEOUT_CONFIG.SEARCH_MS,
-    schema: HistogramResponseSchema,
-  });
+  );
 }
 
 export async function fetchEventsFacets(
@@ -259,13 +293,17 @@ export async function fetchEventsFacets(
   },
   signal?: AbortSignal,
 ): Promise<FacetsResponse> {
-  return requestJson('/api/v1/events/facets', {
-    method: 'POST',
-    body: JSON.stringify(body),
+  return withAnalyticsConcurrencyLimit(
+    () =>
+      requestJson('/api/v1/events/facets', {
+        method: 'POST',
+        body: JSON.stringify(body),
+        signal,
+        timeoutMs: TIMEOUT_CONFIG.SEARCH_MS,
+        schema: FacetsResponseSchema,
+      }),
     signal,
-    timeoutMs: TIMEOUT_CONFIG.SEARCH_MS,
-    schema: FacetsResponseSchema,
-  });
+  );
 }
 
 export async function fetchEventsWatermark(signal?: AbortSignal): Promise<WatermarkResponse> {
@@ -279,64 +317,6 @@ export async function fetchEndpoints(signal?: AbortSignal): Promise<EndpointsRes
   return requestJson('/api/v1/endpoints', {
     signal,
     schema: EndpointsResponseSchema,
-  });
-}
-
-export async function fetchEndpointTimeline(
-  endpointId: string,
-  params: { hours?: number; limit?: number; cursor?: string | null; snapshot?: string | null } = {},
-  signal?: AbortSignal,
-): Promise<EndpointTimelineResponse> {
-  const qs = new URLSearchParams();
-  if (params.hours) qs.set('hours', String(params.hours));
-  if (params.limit) qs.set('limit', String(params.limit));
-  if (params.cursor) qs.set('cursor', params.cursor);
-  if (params.snapshot) qs.set('snapshot', params.snapshot);
-  const queryStr = qs.toString();
-  return requestJson(`/api/v1/endpoints/${encodeURIComponent(endpointId)}/timeline${queryStr ? `?${queryStr}` : ''}`, {
-    signal,
-    timeoutMs: TIMEOUT_CONFIG.SEARCH_MS,
-    schema: EndpointTimelineResponseSchema,
-  });
-}
-
-export async function fetchEndpointSensorHealth(
-  endpointId: string,
-  signal?: AbortSignal,
-): Promise<EndpointSensorHealthResponse> {
-  return requestJson(`/api/v1/endpoints/${encodeURIComponent(endpointId)}/sensor-health`, {
-    signal,
-    timeoutMs: TIMEOUT_CONFIG.HEALTH_MS,
-    schema: EndpointSensorHealthResponseSchema,
-  });
-}
-
-export async function fetchAlerts(
-  params: { status?: string; severity?: string; limit?: number } = {},
-  signal?: AbortSignal,
-): Promise<AlertsResponse> {
-  const qs = new URLSearchParams();
-  if (params.status) qs.set('status', params.status);
-  if (params.severity) qs.set('severity', params.severity);
-  if (params.limit) qs.set('limit', String(params.limit));
-  const queryStr = qs.toString();
-  return requestJson(`/api/v1/alerts${queryStr ? `?${queryStr}` : ''}`, {
-    signal,
-    schema: AlertsResponseSchema,
-  });
-}
-
-export async function updateAlertTriage(
-  alertId: string,
-  body: {
-    status: 'open' | 'triaged' | 'investigating' | 'resolved' | 'false_positive' | 'suppressed';
-    assignee?: string | null;
-    note?: string | null;
-  },
-): Promise<{ alert_id: string; status: string }> {
-  return requestJson(`/api/v1/alerts/${encodeURIComponent(alertId)}`, {
-    method: 'PATCH',
-    body: JSON.stringify(body),
   });
 }
 
@@ -410,25 +390,5 @@ export async function fetchSystemHealth(signal?: AbortSignal): Promise<SystemHea
     signal,
     timeoutMs: TIMEOUT_CONFIG.HEALTH_MS,
     schema: SystemHealthResponseSchema,
-  });
-}
-
-export async function fetchMlReviewQueue(signal?: AbortSignal): Promise<ReviewQueueResponse> {
-  return requestJson('/api/v1/detection/ml/review-queue', {
-    signal,
-  });
-}
-
-export async function updateMlReviewTriage(
-  asOf: string,
-  agentId: string,
-  body: {
-    analyst_status: 'needs_investigation' | 'benign_context' | 'confirmed_incident' | 'acknowledged_suppressed';
-    analyst_note?: string | null;
-  },
-): Promise<{ ok: boolean; updated: boolean }> {
-  return requestJson(`/api/v1/detection/ml/review-queue/${encodeURIComponent(asOf)}/${encodeURIComponent(agentId)}`, {
-    method: 'PATCH',
-    body: JSON.stringify(body),
   });
 }

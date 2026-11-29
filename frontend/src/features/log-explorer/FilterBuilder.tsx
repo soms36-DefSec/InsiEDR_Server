@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { FilterX, Search, X } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
 import { Input, Select } from '../../components/ui/Input';
@@ -15,6 +15,7 @@ export interface FilterBuilderProps {
 }
 
 const DEFAULT_CATEGORIES = ['usb', 'process', 'file', 'network', 'registry', 'auth'];
+const SEARCH_DEBOUNCE_MS = 250;
 
 const SEVERITY_OPTIONS = [
   { label: 'All severities', value: 0 },
@@ -34,6 +35,54 @@ export const FilterBuilder: React.FC<FilterBuilderProps> = ({
   onReset,
 }) => {
   const { filters } = queryState;
+  const [searchDraft, setSearchDraft] = useState(queryState.search);
+  const [userDraft, setUserDraft] = useState(filters.user_name || '');
+
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const userTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setSearchDraft(queryState.search);
+  }, [queryState.search]);
+
+  useEffect(() => {
+    setUserDraft(filters.user_name || '');
+  }, [filters.user_name]);
+
+  useEffect(() => {
+    return () => {
+      if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+      if (userTimerRef.current) clearTimeout(userTimerRef.current);
+    };
+  }, []);
+
+  const handleSearchInputChange = (nextVal: string) => {
+    setSearchDraft(nextVal);
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    searchTimerRef.current = setTimeout(() => {
+      onChangeSearch(nextVal);
+    }, SEARCH_DEBOUNCE_MS);
+  };
+
+  const handleUserInputChange = (nextVal: string) => {
+    setUserDraft(nextVal);
+    if (userTimerRef.current) clearTimeout(userTimerRef.current);
+    userTimerRef.current = setTimeout(() => {
+      onPatchFilters({ user_name: nextVal.trim() || null });
+    }, SEARCH_DEBOUNCE_MS);
+  };
+
+  const flushSearchImmediately = (val: string) => {
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    setSearchDraft(val);
+    onChangeSearch(val);
+  };
+
+  const flushUserImmediately = (val: string) => {
+    if (userTimerRef.current) clearTimeout(userTimerRef.current);
+    setUserDraft(val);
+    onPatchFilters({ user_name: val.trim() || null });
+  };
 
   const categories = useMemo(() => {
     const merged = new Set(DEFAULT_CATEGORIES);
@@ -64,28 +113,33 @@ export const FilterBuilder: React.FC<FilterBuilderProps> = ({
 
   return (
     <div className="space-y-2.5 bg-white px-4 py-2.5">
-      {/* Search, Scope, Host, User, Process, Severity */}
+      {/* Streamlined Search, Scope, Username Identity, and Severity */}
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-12">
-        <div className="relative lg:col-span-4">
+        <div className="relative lg:col-span-6">
           <Search
-            className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-500"
+            className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
             aria-hidden="true"
           />
           <Input
             type="text"
-            value={queryState.search}
-            onChange={(e) => onChangeSearch(e.target.value)}
-            placeholder="Search hostname, user, process, path, command..."
+            value={searchDraft}
+            onChange={(e) => handleSearchInputChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                flushSearchImmediately(searchDraft);
+              }
+            }}
+            placeholder="Search username, category, action, or parameters..."
             aria-label="Search events"
             data-testid="log-search-input"
             className="w-full pl-8 pr-7"
           />
-          {queryState.search && (
+          {searchDraft && (
             <button
               type="button"
-              onClick={() => onChangeSearch('')}
+              onClick={() => flushSearchImmediately('')}
               aria-label="Clear search query"
-              className={`absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-neutral-500 hover:bg-neutral-100 hover:text-black cursor-pointer ${FOCUS_RING_CLASS}`}
+              className={`absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:bg-violet-50 hover:text-violet-900 cursor-pointer ${FOCUS_RING_CLASS}`}
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
@@ -107,50 +161,21 @@ export const FilterBuilder: React.FC<FilterBuilderProps> = ({
         <div className="lg:col-span-2">
           <Input
             type="text"
-            list="soc-hostname-facets"
-            value={filters.hostname || ''}
-            onChange={(e) => onPatchFilters({ hostname: e.target.value || null })}
-            placeholder="Endpoint / Host..."
-            aria-label="Filter by hostname"
-            className="w-full font-mono"
-          />
-          <datalist id="soc-hostname-facets">
-            {(facets?.hostnames || []).map((h) => (
-              <option key={h.value} value={h.value} />
-            ))}
-          </datalist>
-        </div>
-
-        <div className="lg:col-span-1">
-          <Input
-            type="text"
             list="soc-user-facets"
-            value={filters.user_name || ''}
-            onChange={(e) => onPatchFilters({ user_name: e.target.value || null })}
-            placeholder="User..."
+            value={userDraft}
+            onChange={(e) => handleUserInputChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                flushUserImmediately(userDraft);
+              }
+            }}
+            placeholder="Filter username..."
             aria-label="Filter by username"
             className="w-full"
           />
           <datalist id="soc-user-facets">
             {(facets?.users || []).map((u) => (
               <option key={u.value} value={u.value} />
-            ))}
-          </datalist>
-        </div>
-
-        <div className="lg:col-span-1">
-          <Input
-            type="text"
-            list="soc-process-facets"
-            value={filters.process_name || ''}
-            onChange={(e) => onPatchFilters({ process_name: e.target.value || null })}
-            placeholder="Process..."
-            aria-label="Filter by process"
-            className="w-full font-mono"
-          />
-          <datalist id="soc-process-facets">
-            {(facets?.processes || []).map((p) => (
-              <option key={p.value} value={p.value} />
             ))}
           </datalist>
         </div>
@@ -171,10 +196,10 @@ export const FilterBuilder: React.FC<FilterBuilderProps> = ({
         </div>
       </div>
 
-      {/* Category Chips & Active Endpoint Chips */}
+      {/* Category Chips & Active Scope Chips */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="mr-1 text-[11px] font-semibold uppercase tracking-wide text-neutral-600">
+          <span className="mr-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
             Category
           </span>
           {categories.map((cat) => {
@@ -188,8 +213,8 @@ export const FilterBuilder: React.FC<FilterBuilderProps> = ({
                 data-testid={`filter-category-${cat}`}
                 className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] font-medium transition-colors cursor-pointer ${FOCUS_RING_CLASS} ${
                   active
-                    ? 'border-black bg-black text-white'
-                    : 'border-neutral-300 bg-white text-neutral-800 hover:border-black hover:bg-neutral-100'
+                    ? 'border-violet-900 bg-violet-800 text-white shadow-xs'
+                    : 'border-slate-300 bg-white text-slate-700 hover:border-violet-400 hover:bg-violet-50 hover:text-violet-950'
                 }`}
               >
                 {cat}
@@ -197,9 +222,20 @@ export const FilterBuilder: React.FC<FilterBuilderProps> = ({
             );
           })}
           {filters.endpoint_ids.length > 0 && (
-            <span className="inline-flex items-center gap-1 rounded border border-black bg-neutral-100 px-2 py-0.5 font-mono text-[11px] font-medium text-black">
+            <span className="inline-flex items-center gap-1 rounded border border-violet-300 bg-violet-50 px-2 py-0.5 font-mono text-[11px] font-medium text-violet-900">
               Endpoint: {filters.endpoint_ids.join(', ')}
             </span>
+          )}
+          {filters.hostname && (
+            <button
+              type="button"
+              onClick={() => onPatchFilters({ hostname: null })}
+              title="Clear host scope filter"
+              className={`inline-flex items-center gap-1 rounded border border-violet-300 bg-violet-50 px-2 py-0.5 font-mono text-[11px] font-medium text-violet-900 hover:bg-violet-100 cursor-pointer ${FOCUS_RING_CLASS}`}
+            >
+              Host: {filters.hostname}
+              <X className="h-3 w-3" aria-hidden="true" />
+            </button>
           )}
         </div>
 
@@ -210,7 +246,7 @@ export const FilterBuilder: React.FC<FilterBuilderProps> = ({
             size="sm"
             onClick={onReset}
             data-testid="reset-filters-btn"
-            className="h-7 px-2 text-xs text-black"
+            className="h-7 px-2 text-xs text-violet-900"
             icon={<FilterX className="h-3.5 w-3.5" aria-hidden="true" />}
           >
             Reset filters

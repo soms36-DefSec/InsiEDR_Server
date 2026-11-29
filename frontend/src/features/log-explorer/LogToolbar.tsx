@@ -104,11 +104,11 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 bg-white px-4 py-2">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-neutral-600">
-          <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+        <span className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+          <Clock className="h-3.5 w-3.5 text-violet-700" aria-hidden="true" />
           Window
         </span>
-        <div className="inline-flex rounded border border-neutral-300 bg-white p-0.5">
+        <div className="inline-flex rounded border border-slate-300 bg-slate-50/70 p-0.5">
           {TIME_PRESETS.map((preset) => {
             const active = queryState.timePreset === preset.value;
             return (
@@ -120,8 +120,8 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
                 aria-pressed={active}
                 className={`rounded px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${FOCUS_RING_CLASS} ${
                   active
-                    ? 'bg-black text-white'
-                    : 'text-neutral-700 hover:bg-neutral-100 hover:text-black'
+                    ? 'bg-violet-800 text-white shadow-xs'
+                    : 'text-slate-700 hover:bg-violet-50 hover:text-violet-950'
                 }`}
               >
                 {preset.label}
@@ -138,7 +138,7 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
               onChange={(e) => setCustomStart(e.target.value ? new Date(e.target.value).toISOString() : '')}
               aria-label="Custom start time"
             />
-            <span className="text-xs text-neutral-500">to</span>
+            <span className="text-xs text-slate-500">to</span>
             <Input
               type="datetime-local"
               value={customEnd ? customEnd.slice(0, 16) : ''}
@@ -165,7 +165,7 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
             variant="secondary"
             onClick={onToggleTimeline}
             aria-pressed={showTimeline}
-            icon={<BarChart3 className="h-3.5 w-3.5" aria-hidden="true" />}
+            icon={<BarChart3 className="h-3.5 w-3.5 text-violet-700" aria-hidden="true" />}
           >
             {showTimeline ? 'Hide histogram' : 'Histogram'}
           </Button>
@@ -178,9 +178,9 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
           onClick={onToggleSort}
           icon={
             queryState.sort === 'event_time_desc' ? (
-              <ArrowDownWideNarrow className="h-3.5 w-3.5" aria-hidden="true" />
+              <ArrowDownWideNarrow className="h-3.5 w-3.5 text-violet-700" aria-hidden="true" />
             ) : (
-              <ArrowUpNarrowWide className="h-3.5 w-3.5" aria-hidden="true" />
+              <ArrowUpNarrowWide className="h-3.5 w-3.5 text-violet-700" aria-hidden="true" />
             )
           }
         >
@@ -200,7 +200,7 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
 
         {queryTimeMs !== undefined && (
           <span
-            className="whitespace-nowrap font-mono text-[11px] text-neutral-600"
+            className="whitespace-nowrap font-mono text-[11px] text-slate-500"
             title="Last live query time and ingest lag of the newest row"
             data-testid="toolbar-live-stats"
           >
@@ -211,12 +211,12 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
 
         {backendBadges.length > 0 && (
           <span
-            className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[11px] text-neutral-600"
+            className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[11px] text-slate-600"
             data-testid="toolbar-backends"
             title="Which database answered: PG = PostgreSQL (live, authoritative), CH = ClickHouse (analytics replica), CH+PG = both"
           >
             {backendBadges.map((b) => (
-              <span key={b.label} className="rounded border border-neutral-300 px-1 py-px">
+              <span key={b.label} className="rounded border border-violet-200 bg-violet-50/70 px-1.5 py-px text-violet-900">
                 {b.label} {b.short}
               </span>
             ))}
@@ -226,7 +226,7 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
         {delayedSeconds !== null && (
           <span
             role="status"
-            className="whitespace-nowrap rounded border border-black bg-neutral-100 px-1.5 py-px text-[11px] font-semibold text-black"
+            className="whitespace-nowrap rounded border border-amber-400 bg-amber-50 px-1.5 py-px text-[11px] font-semibold text-amber-900"
             data-testid="toolbar-analytics-delayed"
             title="ClickHouse replication is behind PostgreSQL; the newest events may be missing from ClickHouse-served results"
           >
@@ -241,19 +241,19 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
             variant="secondary"
             onClick={() => setViewsOpen((v) => !v)}
             aria-expanded={viewsOpen}
-            icon={<Bookmark className="h-3.5 w-3.5" aria-hidden="true" />}
+            icon={<Bookmark className="h-3.5 w-3.5 text-violet-700" aria-hidden="true" />}
           >
             Saved views ({savedViewsQuery.data?.items.length ?? 0})
           </Button>
 
           {viewsOpen && (
-            <div className="absolute right-0 z-30 mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-md border border-neutral-300 bg-white p-3">
-              <div className="mb-2 flex items-center justify-between border-b border-neutral-200 pb-2">
-                <span className="text-xs font-semibold text-black">Saved Views</span>
+            <div className="absolute right-0 z-30 mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-md border border-slate-300 bg-white p-3 shadow-lg">
+              <div className="mb-2 flex items-center justify-between border-b border-slate-200 pb-2">
+                <span className="text-xs font-semibold text-slate-900">Saved Views</span>
                 <button
                   type="button"
                   onClick={() => setViewsOpen(false)}
-                  className={`rounded px-1.5 py-0.5 text-xs text-neutral-600 hover:bg-neutral-100 hover:text-black cursor-pointer ${FOCUS_RING_CLASS}`}
+                  className={`rounded px-1.5 py-0.5 text-xs text-slate-500 hover:bg-violet-50 hover:text-violet-900 cursor-pointer ${FOCUS_RING_CLASS}`}
                 >
                   Close
                 </button>
@@ -261,12 +261,12 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
 
               <div className="max-h-48 space-y-1.5 overflow-y-auto">
                 {(savedViewsQuery.data?.items || []).length === 0 ? (
-                  <p className="py-2 text-xs text-neutral-600">No saved views yet.</p>
+                  <p className="py-2 text-xs text-slate-500">No saved views yet.</p>
                 ) : (
                   (savedViewsQuery.data?.items || []).map((view) => (
                     <div
                       key={view.view_id}
-                      className="flex items-center justify-between rounded border border-neutral-200 bg-white px-2.5 py-1.5"
+                      className="flex items-center justify-between rounded border border-slate-200 bg-white px-2.5 py-1.5 hover:border-violet-300"
                     >
                       <button
                         type="button"
@@ -274,11 +274,11 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
                           onApplySavedView(view);
                           setViewsOpen(false);
                         }}
-                        className={`flex-1 truncate text-left text-xs font-medium text-black hover:underline cursor-pointer ${FOCUS_RING_CLASS}`}
+                        className={`flex-1 truncate text-left text-xs font-medium text-slate-900 hover:text-violet-900 hover:underline cursor-pointer ${FOCUS_RING_CLASS}`}
                       >
                         {view.view_name}
                         {view.is_shared && (
-                          <span className="ml-1.5 rounded border border-neutral-300 bg-neutral-100 px-1.5 py-0.5 text-[10px] text-black">
+                          <span className="ml-1.5 rounded border border-violet-200 bg-violet-50 px-1.5 py-0.5 text-[10px] text-violet-900">
                             Shared
                           </span>
                         )}
@@ -287,7 +287,7 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
                         type="button"
                         onClick={() => deleteViewMutation.mutate(view.view_id)}
                         aria-label={`Delete view ${view.view_name}`}
-                        className={`ml-2 rounded p-1 text-neutral-600 hover:bg-neutral-100 hover:text-black cursor-pointer ${FOCUS_RING_CLASS}`}
+                        className={`ml-2 rounded p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-800 cursor-pointer ${FOCUS_RING_CLASS}`}
                       >
                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
@@ -296,7 +296,7 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
                 )}
               </div>
 
-              <form onSubmit={handleSaveView} className="mt-3 space-y-2 border-t border-neutral-200 pt-2.5">
+              <form onSubmit={handleSaveView} className="mt-3 space-y-2 border-t border-slate-200 pt-2.5">
                 <Input
                   type="text"
                   placeholder="Save current filter & column view..."
@@ -306,12 +306,12 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
                   className="w-full"
                 />
                 <div className="flex items-center justify-between">
-                  <label className="inline-flex items-center gap-1.5 text-xs text-neutral-700 cursor-pointer">
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={isSharedView}
                       onChange={(e) => setIsSharedView(e.target.checked)}
-                      className="accent-black"
+                      className="accent-violet-700"
                     />
                     Share with tenant SOC
                   </label>

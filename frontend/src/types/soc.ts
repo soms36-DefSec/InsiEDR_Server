@@ -36,6 +36,8 @@ export const SecurityEventSchema = z.object({
   correlation_id: z.string().nullable().optional(),
   status: z.string().default('unknown'),
   summary_preview: z.string().default(''),
+  features: z.record(z.string(), z.unknown()).optional(),
+  parameters: z.record(z.string(), z.unknown()).optional(),
 });
 export type SecurityEvent = z.infer<typeof SecurityEventSchema>;
 
@@ -166,68 +168,6 @@ export const EndpointsResponseSchema = z.object({
   }),
 });
 export type EndpointsResponse = z.infer<typeof EndpointsResponseSchema>;
-
-export const EndpointTimelineResponseSchema = EventSearchResponseSchema.extend({
-  endpoint_id: z.string(),
-});
-export type EndpointTimelineResponse = z.infer<typeof EndpointTimelineResponseSchema>;
-
-export const EndpointCollectorHealthSchema = z.object({
-  collector: z.string(),
-  status: z.string(),
-  raw_status: z.string().default('unknown'),
-  last_observed_at: z.string().default(''),
-  error_message: z.string().nullable().optional(),
-  capability: z.string().nullable().optional(),
-  input_mode: z.string().nullable().optional(),
-});
-export type EndpointCollectorHealth = z.infer<typeof EndpointCollectorHealthSchema>;
-
-export const EndpointSensorHealthResponseSchema = z.object({
-  endpoint_id: z.string(),
-  hostname: z.string().default(''),
-  etw_active: z.boolean().default(false),
-  dropped_events: z.number().default(0),
-  hub_lagged_events: z.number().default(0),
-  ioa_lagged_events: z.number().default(0),
-  coverage_gap: z.boolean().default(false),
-  last_gap_reason: z.string().nullable().optional(),
-  last_etw_event_at: z.string().nullable().optional(),
-  window_id: z.string().nullable().optional(),
-  window_partial: z.boolean().default(false),
-  window_gap_reasons: z.array(z.string()).default([]),
-  collectors: z.array(EndpointCollectorHealthSchema).default([]),
-});
-export type EndpointSensorHealthResponse = z.infer<typeof EndpointSensorHealthResponseSchema>;
-
-export const AlertItemSchema = z.object({
-  alert_id: z.string(),
-  payload_id: z.string().default(''),
-  endpoint_id: z.string().default(''),
-  hostname: z.string().default(''),
-  user_name: z.string().default(''),
-  severity: z.string(),
-  risk_score: z.number().default(0),
-  summary: z.string().default(''),
-  status: z.string(),
-  assignee: z.string().nullable().optional(),
-  note: z.string().nullable().optional(),
-  updated_by: z.string().nullable().optional(),
-  created_at: z.string().default(''),
-});
-export type AlertItem = z.infer<typeof AlertItemSchema>;
-
-export const AlertsResponseSchema = z.object({
-  items: z.array(AlertItemSchema),
-  counts: z.object({
-    critical: z.number().default(0),
-    high: z.number().default(0),
-    medium: z.number().default(0),
-    low: z.number().default(0),
-    open: z.number().default(0),
-  }),
-});
-export type AlertsResponse = z.infer<typeof AlertsResponseSchema>;
 
 export const SavedViewSchema = z.object({
   view_id: z.string(),
@@ -417,22 +357,3 @@ export const WSMessageSchema = z.object({
   payload_id: z.string().nullable().optional(),
 });
 export type WSMessage = z.infer<typeof WSMessageSchema>;
-
-export interface ReviewQueueItem {
-  as_of_date: string;
-  agent_id: string;
-  username?: string;
-  threat_probability?: number | null;
-  anomaly_score?: number | null;
-  observation_complete?: boolean;
-  analyst_status?: string;
-  analyst_note?: string | null;
-  triaged_by?: string | null;
-}
-
-export interface ReviewQueueResponse {
-  ok: boolean;
-  as_of: string | null;
-  count: number;
-  queue: ReviewQueueItem[];
-}

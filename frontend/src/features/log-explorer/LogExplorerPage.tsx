@@ -1,7 +1,7 @@
 import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { AlertTriangle } from 'lucide-react';
-import { ApiError } from '../../services/api.client';
+import { isRateLimitError } from '../../services/api.client';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import type { EventQueryState, SavedView, SecurityEvent, TimePreset } from './event.types';
 import {
@@ -57,7 +57,9 @@ export const LogExplorerPage: React.FC = () => {
   const searchQuery = useEventSearchQuery(queryState);
   const rowsReady = searchQuery.isSuccess && !searchQuery.isPlaceholderData;
   const histogramQuery = useEventHistogram(queryState, rowsReady);
-  const facetsQuery = useEventFacets(queryState, rowsReady);
+  // Stagger facets behind histogram to avoid concurrent burst against HDD query slots
+  const facetsReady = rowsReady && (!showTimeline || histogramQuery.isFetched);
+  const facetsQuery = useEventFacets(queryState, facetsReady);
   const { refetch: refetchSearch } = searchQuery;
 
   const pages = searchQuery.data?.pages;
@@ -161,19 +163,18 @@ export const LogExplorerPage: React.FC = () => {
     [columnOrder, columnVisibility],
   );
 
-  const busyError =
-    searchQuery.error instanceof ApiError && searchQuery.error.status === 429
-      ? searchQuery.error
-      : null;
+  // Suppress transient HTTP 429 rate-limit responses while TanStack Query silently retries in the background
+  const nonRateLimitSearchError =
+    searchQuery.isError && !isRateLimitError(searchQuery.error) ? searchQuery.error : null;
 
   return (
     <div className="space-y-3">
       {/* Compact Workspace Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-baseline gap-2.5">
-          <h1 className="text-base font-semibold tracking-tight text-black">Log Explorer</h1>
-          <p className="text-xs text-neutral-600">
-            Snapshot-consistent endpoint telemetry investigation
+          <h1 className="text-base font-semibold tracking-tight text-slate-900">Log Explorer</h1>
+          <p className="text-xs text-slate-600">
+            Snapshot-consistent telemetry stream with domain parameter segregation
           </p>
         </div>
 
@@ -188,7 +189,7 @@ export const LogExplorerPage: React.FC = () => {
       </div>
 
       {/* Unified Query & Filter Controls directly adjacent to results */}
-      <div className="divide-y divide-neutral-200 overflow-visible rounded-md border border-neutral-200 bg-white">
+      <div className="divide-y divide-slate-200 overflow-visible rounded-md border border-slate-200 bg-white shadow-xs">
         <LogToolbar
           queryState={queryState}
           columnsPayload={columnsPayload}
@@ -247,25 +248,19 @@ export const LogExplorerPage: React.FC = () => {
         />
       )}
 
-      {searchQuery.isError && (
+      {nonRateLimitSearchError && (
         <div
           role="alert"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-black bg-white px-4 py-2.5 text-xs text-black"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-rose-300 bg-white px-4 py-2.5 text-xs text-rose-900 shadow-xs"
         >
           <div className="flex items-center gap-2 font-medium">
-            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>
-              {busyError
-                ? `Telemetry storage busy (HTTP 429). ${
-                    busyError.retryAfterSeconds ? `Retry in ${busyError.retryAfterSeconds}s.` : 'Please wait a moment.'
-                  }`
-                : `Search failed: ${searchQuery.error.message}`}
-            </span>
+            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+            <span>Search failed: {nonRateLimitSearchError.message}</span>
           </div>
           <button
             type="button"
             onClick={() => void searchQuery.refetch()}
-            className="rounded border border-black bg-white px-2.5 py-1 text-xs font-medium text-black hover:bg-neutral-100 cursor-pointer"
+            className="rounded border border-rose-300 bg-white px-2.5 py-1 text-xs font-medium text-rose-900 hover:bg-rose-50 cursor-pointer"
           >
             Retry now
           </button>
@@ -276,7 +271,7 @@ export const LogExplorerPage: React.FC = () => {
         events={events}
         selectedEventId={selectedEventId}
         isLoading={searchQuery.isLoading}
-        searchFailed={searchQuery.isError}
+        searchFailed={Boolean(nonRateLimitSearchError)}
         onSelectEvent={handleSelectEvent}
         onScrollPositionChange={handleScrollPositionChange}
         onViewportReady={(el) => {

@@ -1,13 +1,14 @@
-import React, { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { Check, Copy, ExternalLink, Filter } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { Check, ChevronDown, ChevronRight, Copy, ExternalLink, Filter, Search, X } from 'lucide-react';
 import { Drawer } from '../../components/ui/Drawer';
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
-import { fetchEventDetail } from '../../services/api.client';
+import { Input } from '../../components/ui/Input';
+import { fetchEventDetail, isRateLimitError } from '../../services/api.client';
 import { FOCUS_RING_CLASS } from '../../styles/monochrome';
 import type { EventSearchFilters, SecurityEvent } from './event.types';
-import { formatDateTime } from '../../utils/formatters';
+import { extractParameterBreakdown, extractStructuredParameterGroups } from './eventFeatures';
 
 export interface EventDetailsDrawerProps {
   selectedEventId: string | null;
@@ -25,16 +26,45 @@ export const EventDetailsDrawer: React.FC<EventDetailsDrawerProps> = ({
   onPivotFilter,
 }) => {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [paramSearch, setParamSearch] = useState('');
+  const [rawOpen, setRawOpen] = useState(false);
 
   const detailQuery = useQuery({
     queryKey: ['event-detail', selectedEventId],
     queryFn: ({ signal }) => fetchEventDetail(selectedEventId as string, signal),
     enabled: Boolean(selectedEventId),
     staleTime: 60_000,
+    placeholderData: keepPreviousData,
   });
 
   const detail = detailQuery.data;
   const ev = detail || previewEvent;
+
+  const groups = useMemo(() => {
+    if (!ev) return [];
+    return extractStructuredParameterGroups(ev);
+  }, [ev]);
+
+  const filteredGroups = useMemo(() => {
+    const q = paramSearch.trim().toLowerCase();
+    if (!q) return groups;
+    return groups
+      .map((g) => ({
+        ...g,
+        entries: g.entries.filter(
+          (entry) =>
+            entry.key.toLowerCase().includes(q) ||
+            entry.value.toLowerCase().includes(q) ||
+            g.domain.toLowerCase().includes(q),
+        ),
+      }))
+      .filter((g) => g.entries.length > 0);
+  }, [groups, paramSearch]);
+
+  const totalMatchingParams = useMemo(
+    () => filteredGroups.reduce((acc, g) => acc + g.entries.length, 0),
+    [filteredGroups],
+  );
 
   const copyText = (key: string, value: string) => {
     if (!value) return;
@@ -43,31 +73,25 @@ export const EventDetailsDrawer: React.FC<EventDetailsDrawerProps> = ({
     setTimeout(() => setCopiedKey(null), 1500);
   };
 
+  const visibleError =
+    detailQuery.isError && !isRateLimitError(detailQuery.error) && !ev
+      ? detailQuery.error
+      : null;
+
   return (
     <Drawer
       isOpen={Boolean(selectedEventId)}
       onClose={onClose}
       title={
         <div className="flex flex-wrap items-center gap-2">
-          <span className="font-semibold text-black">Event Evidence Drawer</span>
+          <span className="font-semibold text-slate-900">Event Parameter Inspection</span>
           {ev && <Badge variant="risk" level={ev.severity} size="sm" />}
         </div>
       }
-      subtitle={ev ? `${ev.hostname || ev.endpoint_id} · ${ev.event_id}` : selectedEventId || undefined}
+      subtitle={ev ? `${ev.user_name || 'system'} · ${ev.event_id}` : selectedEventId || undefined}
       width="2xl"
       footer={
         <>
-          {ev?.hostname && (
-            <Button
-              type="button"
-              size="sm"
-              variant="secondary"
-              icon={<Filter className="h-3.5 w-3.5" aria-hidden="true" />}
-              onClick={() => onPivotFilter({ hostname: ev.hostname })}
-            >
-              Filter Host
-            </Button>
-          )}
           {ev?.user_name && (
             <Button
               type="button"
@@ -79,15 +103,26 @@ export const EventDetailsDrawer: React.FC<EventDetailsDrawerProps> = ({
               Filter User
             </Button>
           )}
-          {ev?.process_name && (
+          {ev?.event_type && (
             <Button
               type="button"
               size="sm"
               variant="secondary"
               icon={<Filter className="h-3.5 w-3.5" aria-hidden="true" />}
-              onClick={() => onPivotFilter({ process_name: ev.process_name })}
+              onClick={() => onPivotFilter({ event_types: [ev.event_type] })}
             >
-              Filter Process
+              Filter Category
+            </Button>
+          )}
+          {ev?.hostname && (
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              icon={<Filter className="h-3.5 w-3.5" aria-hidden="true" />}
+              onClick={() => onPivotFilter({ hostname: ev.hostname })}
+            >
+              Filter Host
             </Button>
           )}
           <Button type="button" size="sm" variant="primary" onClick={onClose}>
@@ -97,120 +132,185 @@ export const EventDetailsDrawer: React.FC<EventDetailsDrawerProps> = ({
       }
     >
       {!ev && detailQuery.isLoading ? (
-        <div className="py-12 text-center text-xs text-neutral-600">
-          Loading normalized telemetry evidence…
+        <div className="py-12 text-center text-xs text-slate-500">
+          Loading normalized parameter evidence…
         </div>
-      ) : detailQuery.isError && !ev ? (
-        <div role="alert" className="rounded border border-black bg-white p-3 text-xs text-black">
-          {detailQuery.error.message}
+      ) : visibleError ? (
+        <div role="alert" className="rounded border border-rose-300 bg-rose-50 p-3 text-xs text-rose-900">
+          {visibleError.message}
         </div>
       ) : ev ? (
-        <div className="space-y-5">
-          {/* Structured Metadata Grid (Full Untruncated Values) */}
-          <div className="grid grid-cols-1 gap-3 rounded border border-neutral-200 bg-white p-4 sm:grid-cols-2 text-xs">
-            {[
-              { key: 'event_time', label: 'Event Timestamp', value: formatDateTime(ev.event_time) },
-              { key: 'ingest_time', label: 'Ingestion Timestamp', value: formatDateTime(ev.ingest_time) },
-              { key: 'hostname', label: 'Endpoint Hostname', value: ev.hostname || ev.endpoint_id },
-              { key: 'user_name', label: 'Username', value: ev.user_name || '—' },
-              { key: 'event_type', label: 'Category / Action', value: `${ev.event_type} · ${ev.event_action}` },
-              { key: 'process_name', label: 'Process Name', value: ev.process_name || '—' },
-              { key: 'file_path', label: 'Target File / Resource', value: ev.file_path || ev.summary_preview || '—', fullSpan: true },
-              { key: 'dest_ip', label: 'Destination IP', value: ev.dest_ip || '—' },
-              { key: 'file_hash', label: 'File Hash', value: detail?.file_hash || ev.file_hash || '—', fullSpan: true },
-              { key: 'process_guid', label: 'Process GUID', value: detail?.process_guid || ev.process_guid || '—' },
-              { key: 'correlation_id', label: 'Correlation ID', value: detail?.correlation_id || ev.correlation_id || '—' },
-            ].map((field) => (
-              <div
-                key={field.key}
-                className={field.fullSpan ? 'sm:col-span-2 border-t border-neutral-100 pt-2.5' : ''}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[10px] font-semibold uppercase tracking-wide text-neutral-600">
-                    {field.label}
-                  </span>
-                  {field.value !== '—' && (
-                    <button
-                      type="button"
-                      onClick={() => copyText(field.key, field.value)}
-                      aria-label={`Copy ${field.label}`}
-                      className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-neutral-600 hover:bg-neutral-100 hover:text-black cursor-pointer ${FOCUS_RING_CLASS}`}
-                    >
-                      {copiedKey === field.key ? (
-                        <Check className="h-3 w-3" aria-hidden="true" />
-                      ) : (
-                        <Copy className="h-3 w-3" aria-hidden="true" />
-                      )}
-                      <span>{copiedKey === field.key ? 'Copied' : 'Copy'}</span>
-                    </button>
-                  )}
-                </div>
-                <div className="mt-0.5 break-all font-mono text-xs text-black tabular-nums">
-                  {field.value}
-                </div>
-              </div>
-            ))}
+        <div className="space-y-4">
+          {/* Searchable Key-Value Card Filter Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-200 bg-slate-50/70 p-2.5">
+            <div className="relative min-w-[220px] flex-1">
+              <Search
+                className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                aria-hidden="true"
+              />
+              <Input
+                type="text"
+                value={paramSearch}
+                onChange={(e) => setParamSearch(e.target.value)}
+                placeholder="Search parameter keys or values..."
+                aria-label="Filter event parameters"
+                className="w-full pl-8 pr-7"
+              />
+              {paramSearch && (
+                <button
+                  type="button"
+                  onClick={() => setParamSearch('')}
+                  aria-label="Clear parameter filter"
+                  className={`absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:bg-violet-50 hover:text-violet-900 cursor-pointer ${FOCUS_RING_CLASS}`}
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+            <span className="font-mono text-[11px] text-slate-600 tabular-nums">
+              {totalMatchingParams} parameter{totalMatchingParams === 1 ? '' : 's'}
+            </span>
           </div>
+
+          {/* Structured Key-Value Cards Grouped by Feature Domain */}
+          {filteredGroups.length === 0 ? (
+            <div className="rounded border border-slate-200 bg-white p-4 text-center text-xs text-slate-500">
+              No event parameters match &ldquo;{paramSearch}&rdquo;.
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {filteredGroups.map((group) => (
+                <section
+                  key={group.id}
+                  className="overflow-hidden rounded-md border border-slate-200 bg-white shadow-xs"
+                >
+                  <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50/80 px-3.5 py-2">
+                    <div className="flex items-center gap-2">
+                      <span className="rounded bg-violet-950 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white">
+                        {group.domain}
+                      </span>
+                      <h4 className="text-xs font-semibold text-slate-900">{group.title}</h4>
+                    </div>
+                    <span className="font-mono text-[10px] text-slate-500 tabular-nums">
+                      {group.entries.length} keys
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 divide-y divide-slate-100 sm:grid-cols-2 sm:divide-x sm:divide-y-0">
+                    {group.entries.map((entry) => {
+                      const copyId = `${group.id}:${entry.key}`;
+                      return (
+                        <div
+                          key={copyId}
+                          className="flex flex-col justify-between border-b border-slate-100 p-3 text-xs last:border-b-0"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono text-[10px] font-semibold uppercase tracking-wide text-violet-900">
+                              {entry.key}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => copyText(copyId, entry.value)}
+                              aria-label={`Copy ${entry.key}`}
+                              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-slate-500 hover:bg-violet-50 hover:text-violet-900 cursor-pointer ${FOCUS_RING_CLASS}`}
+                            >
+                              {copiedKey === copyId ? (
+                                <Check className="h-3 w-3 text-violet-700" aria-hidden="true" />
+                              ) : (
+                                <Copy className="h-3 w-3" aria-hidden="true" />
+                              )}
+                              <span>{copiedKey === copyId ? 'Copied' : 'Copy'}</span>
+                            </button>
+                          </div>
+                          <div className="mt-1 break-all font-mono text-xs text-slate-900 tabular-nums">
+                            {entry.value}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              ))}
+            </div>
+          )}
 
           {/* Related Correlated Events */}
           <div>
-            <h4 className="mb-2 text-xs font-semibold uppercase tracking-wide text-neutral-600">
+            <h4 className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
               Correlated Events ({detail?.related_events?.length ?? 0})
             </h4>
             {detail?.related_events && detail.related_events.length > 0 ? (
-              <div className="divide-y divide-neutral-200 rounded border border-neutral-200 bg-white">
-                {detail.related_events.map((rel) => (
-                  <button
-                    key={rel.event_id}
-                    type="button"
-                    onClick={() => onSelectRelatedEvent(rel.event_id)}
-                    className={`flex w-full items-center justify-between px-3 py-2 text-left text-xs hover:bg-neutral-100 cursor-pointer ${FOCUS_RING_CLASS}`}
-                  >
-                    <div className="min-w-0 flex-1 pr-2">
-                      <div className="truncate font-mono font-medium text-black">
-                        {rel.event_type} · {rel.event_action}
+              <div className="divide-y divide-slate-200 rounded-md border border-slate-200 bg-white">
+                {detail.related_events.map((rel) => {
+                  const relBreakdown = extractParameterBreakdown(rel);
+                  return (
+                    <button
+                      key={rel.event_id}
+                      type="button"
+                      onClick={() => onSelectRelatedEvent(rel.event_id)}
+                      className={`flex w-full items-center justify-between px-3 py-2 text-left text-xs hover:bg-violet-50/70 cursor-pointer ${FOCUS_RING_CLASS}`}
+                    >
+                      <div className="min-w-0 flex-1 pr-2">
+                        <div className="truncate font-mono font-medium text-slate-900">
+                          {rel.user_name || 'system'} · {rel.event_type} · {rel.event_action}
+                        </div>
+                        <div className="truncate font-mono text-[11px] text-slate-500">
+                          {relBreakdown.summaryText}
+                        </div>
                       </div>
-                      <div className="truncate text-[11px] text-neutral-600">
-                        {rel.file_path || rel.process_name || rel.summary_preview || rel.event_id}
-                      </div>
-                    </div>
-                    <ExternalLink className="h-3.5 w-3.5 shrink-0 text-neutral-600" aria-hidden="true" />
-                  </button>
-                ))}
+                      <ExternalLink className="h-3.5 w-3.5 shrink-0 text-violet-700" aria-hidden="true" />
+                    </button>
+                  );
+                })}
               </div>
             ) : (
-              <p className="rounded border border-neutral-200 bg-neutral-50 px-3 py-2 text-xs text-neutral-600">
+              <p className="rounded border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-500">
                 No linked events share this correlation or process GUID window.
               </p>
             )}
           </div>
 
-          {/* Raw Normalized JSON Payload rendered safely as text node on white surface */}
-          <div>
-            <div className="mb-2 flex items-center justify-between">
-              <h4 className="text-xs font-semibold uppercase tracking-wide text-neutral-600">
-                Raw Event Payload (Untrusted Text)
-              </h4>
-              {detail && (
-                <button
-                  type="button"
-                  onClick={() => copyText('json', JSON.stringify(detail.payload, null, 2))}
-                  className={`inline-flex items-center gap-1 rounded border border-neutral-300 bg-white px-2 py-0.5 text-[11px] font-medium text-black hover:bg-neutral-100 cursor-pointer ${FOCUS_RING_CLASS}`}
-                >
-                  {copiedKey === 'json' ? (
-                    <Check className="h-3 w-3" aria-hidden="true" />
-                  ) : (
-                    <Copy className="h-3 w-3" aria-hidden="true" />
+          {/* Optional Collapsible Raw Payload Inspection */}
+          <div className="rounded-md border border-slate-200 bg-white">
+            <button
+              type="button"
+              onClick={() => setRawOpen((o) => !o)}
+              aria-expanded={rawOpen}
+              className={`flex w-full items-center justify-between px-3.5 py-2.5 text-left text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer ${FOCUS_RING_CLASS}`}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                {rawOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                <span>Raw Telemetry JSON (Optional)</span>
+              </span>
+              <span className="font-mono text-[10px] font-normal text-slate-500">
+                {rawOpen ? 'Hide' : 'Expand'}
+              </span>
+            </button>
+            {rawOpen && (
+              <div className="border-t border-slate-200 p-3">
+                <div className="mb-2 flex justify-end">
+                  {detail && (
+                    <button
+                      type="button"
+                      onClick={() => copyText('json', JSON.stringify(detail.payload, null, 2))}
+                      className={`inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:border-violet-400 hover:bg-violet-50 cursor-pointer ${FOCUS_RING_CLASS}`}
+                    >
+                      {copiedKey === 'json' ? (
+                        <Check className="h-3 w-3 text-violet-700" aria-hidden="true" />
+                      ) : (
+                        <Copy className="h-3 w-3" aria-hidden="true" />
+                      )}
+                      <span>{copiedKey === 'json' ? 'Copied' : 'Copy JSON'}</span>
+                    </button>
                   )}
-                  <span>{copiedKey === 'json' ? 'Copied' : 'Copy JSON'}</span>
-                </button>
-              )}
-            </div>
-            <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-all rounded border border-neutral-200 bg-neutral-50 p-3 font-mono text-[11px] leading-relaxed text-black">
-              {detail
-                ? JSON.stringify({ payload: detail.payload, features: detail.features, risk: detail.risk }, null, 2)
-                : 'Fetching raw JSON payload…'}
-            </pre>
+                </div>
+                <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all rounded border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] leading-relaxed text-slate-800">
+                  {detail
+                    ? JSON.stringify({ payload: detail.payload, features: detail.features, risk: detail.risk }, null, 2)
+                    : 'Fetching raw JSON payload…'}
+                </pre>
+              </div>
+            )}
           </div>
         </div>
       ) : null}

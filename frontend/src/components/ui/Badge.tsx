@@ -69,7 +69,7 @@ export const Badge: React.FC<BadgeProps> = ({
   if (variant === 'neutral' || variant === 'collector') {
     return (
       <span
-        className={`inline-flex items-center rounded border border-neutral-300 bg-white font-mono font-medium text-neutral-800 ${sizeClass} ${className}`}
+        className={`inline-flex items-center rounded border border-violet-200 bg-violet-50 font-mono font-medium text-violet-900 ${sizeClass} ${className}`}
       >
         {children ?? level}
       </span>

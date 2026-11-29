@@ -64,7 +64,7 @@ export interface EventSearchRequestBody {
 }
 
 export interface SOCColumnDefinition {
-  id: keyof SecurityEvent | string;
+  id: keyof SecurityEvent | 'parameters' | string;
   label: string;
   defaultVisible: boolean;
   minWidth: number;
@@ -73,19 +73,17 @@ export interface SOCColumnDefinition {
 }
 
 export const SOC_TABLE_COLUMNS: readonly SOCColumnDefinition[] = [
-  { id: 'event_time', label: 'Event Timestamp', defaultVisible: true, minWidth: 150, defaultWidth: 175, mono: true },
-  { id: 'hostname', label: 'Endpoint Hostname', defaultVisible: true, minWidth: 120, defaultWidth: 155, mono: true },
-  { id: 'user_name', label: 'Username', defaultVisible: true, minWidth: 100, defaultWidth: 130 },
-  { id: 'event_type', label: 'Category', defaultVisible: true, minWidth: 95, defaultWidth: 115 },
-  { id: 'event_action', label: 'Event Action', defaultVisible: true, minWidth: 120, defaultWidth: 155 },
-  { id: 'severity', label: 'Severity', defaultVisible: true, minWidth: 85, defaultWidth: 95 },
-  { id: 'process_name', label: 'Process Name', defaultVisible: true, minWidth: 120, defaultWidth: 150, mono: true },
-  { id: 'file_path', label: 'Target File / Resource', defaultVisible: true, minWidth: 180, defaultWidth: 260, mono: true },
+  { id: 'event_time', label: 'Event Timestamp', defaultVisible: true, minWidth: 160, defaultWidth: 180, mono: true },
+  { id: 'user_name', label: 'Username', defaultVisible: true, minWidth: 115, defaultWidth: 145 },
+  { id: 'event_type', label: 'Category', defaultVisible: true, minWidth: 105, defaultWidth: 125 },
+  { id: 'event_action', label: 'Action', defaultVisible: true, minWidth: 120, defaultWidth: 150 },
+  { id: 'parameters', label: 'Parameter Breakdown', defaultVisible: true, minWidth: 260, defaultWidth: 380, mono: true },
+  { id: 'severity', label: 'Severity', defaultVisible: true, minWidth: 115, defaultWidth: 135 },
   { id: 'dest_ip', label: 'Destination IP', defaultVisible: false, minWidth: 120, defaultWidth: 140, mono: true },
   { id: 'file_hash', label: 'File Hash', defaultVisible: false, minWidth: 140, defaultWidth: 190, mono: true },
   { id: 'process_guid', label: 'Process GUID', defaultVisible: false, minWidth: 140, defaultWidth: 180, mono: true },
   { id: 'usb_device_id', label: 'USB Device ID', defaultVisible: false, minWidth: 120, defaultWidth: 150, mono: true },
-  { id: 'ingest_time', label: 'Ingestion Timestamp', defaultVisible: false, minWidth: 150, defaultWidth: 175, mono: true },
+  { id: 'ingest_time', label: 'Ingestion Timestamp', defaultVisible: false, minWidth: 160, defaultWidth: 180, mono: true },
   { id: 'event_id', label: 'Event ID', defaultVisible: false, minWidth: 130, defaultWidth: 170, mono: true },
   { id: 'correlation_id', label: 'Correlation ID', defaultVisible: false, minWidth: 130, defaultWidth: 170, mono: true },
 ];
@@ -109,11 +107,11 @@ export function severityLabel(severity: number): 'Critical' | 'High' | 'Medium' 
 }
 
 export function severityBadgeClass(severity: number): string {
-  if (severity >= 80) return 'bg-black text-white border-black font-semibold';
-  if (severity >= 60) return 'bg-white text-black border-black border-[1.5px] font-semibold';
-  if (severity >= 40) return 'bg-neutral-100 text-black border-neutral-600 font-medium';
-  if (severity >= 20) return 'bg-white text-neutral-800 border-neutral-300 font-medium';
-  return 'bg-white text-neutral-600 border-neutral-200 font-normal';
+  if (severity >= 80) return 'bg-rose-700 text-white border-rose-800 font-semibold';
+  if (severity >= 60) return 'bg-amber-50 text-amber-900 border-amber-500 border-[1.5px] font-semibold';
+  if (severity >= 40) return 'bg-violet-50 text-violet-900 border-violet-400 font-medium';
+  if (severity >= 20) return 'bg-slate-50 text-slate-700 border-slate-300 font-medium';
+  return 'bg-white text-slate-600 border-slate-200 font-normal';
 }
 
 export function timePresetToRange(preset: TimePreset, customStart?: string | null, customEnd?: string | null): { start?: string; end?: string } {

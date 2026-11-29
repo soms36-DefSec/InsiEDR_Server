@@ -19,14 +19,14 @@ const records: SecurityEvent[] = Array.from({ length: 50_000 }, (_, idx) => ({
   ingest_seq: idx + 1,
   endpoint_id: `EP-${idx}`,
   hostname: `HOST-${idx}`,
-  user_name: 'analyst',
+  user_name: `analyst-${idx}`,
   event_type: 'file',
   event_action: 'file_write',
   severity: 20,
   process_name: 'explorer.exe',
   file_path: `C:\\work\\file-${idx}.txt`,
   status: 'success',
-  summary_preview: `file: file-${idx}.txt`,
+  summary_preview: `Op=write, Artifact=file-${idx}.txt`,
 }));
 
 function BrokenView() {

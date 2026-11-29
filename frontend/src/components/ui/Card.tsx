@@ -19,18 +19,18 @@ export const Card: React.FC<CardProps> = ({
 }) => {
   return (
     <section
-      className={`overflow-hidden rounded-md border border-neutral-200 bg-white ${className}`}
+      className={`overflow-hidden rounded-md border border-slate-200 bg-white shadow-xs ${className}`}
     >
       {(title || subtitle || action) && (
-        <div className="flex items-center justify-between gap-3 border-b border-neutral-200 bg-neutral-50 px-4 py-3">
+        <div className="flex items-center justify-between gap-3 border-b border-slate-200 bg-slate-50/80 px-4 py-3">
           <div className="min-w-0">
             {title && (
-              <h3 className="truncate text-sm font-semibold tracking-tight text-black">
+              <h3 className="truncate text-sm font-semibold tracking-tight text-slate-900">
                 {title}
               </h3>
             )}
             {subtitle && (
-              <p className="mt-0.5 truncate text-xs text-neutral-600">{subtitle}</p>
+              <p className="mt-0.5 truncate text-xs text-slate-600">{subtitle}</p>
             )}
           </div>
           {action && <div className="shrink-0">{action}</div>}

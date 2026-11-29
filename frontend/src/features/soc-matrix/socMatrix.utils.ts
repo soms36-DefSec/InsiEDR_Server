@@ -28,7 +28,6 @@ export interface CorrelatedSignals {
   file_risk?: number;
   device_risk?: number;
   http_risk?: number;
-  predicted_scenario?: { scenario?: string; confidence?: number };
   tamper_detector?: { is_anomaly?: boolean; reason?: string };
   process_evidence?: ProcessEvidenceItem[];
 }
@@ -68,6 +67,15 @@ export interface DomainVectorAverage {
   score: number | null;
 }
 
+export interface RiskVelocityBucket {
+  label: string;
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  peakScore: number;
+}
+
 export function parseCorrelatedSignals(signals: unknown): CorrelatedSignals | null {
   if (!signals) return null;
   if (typeof signals === 'object') return signals as CorrelatedSignals;
@@ -91,10 +99,10 @@ export function extractEventSummary(event: RiskEventRecord | null | undefined): 
   if (signals?.heuristics?.detections && signals.heuristics.detections.length > 0) {
     return signals.heuristics.detections[0].scenario;
   }
-  if (signals?.predicted_scenario?.scenario && signals.predicted_scenario.scenario !== 'normal') {
-    return signals.predicted_scenario.scenario;
+  if (signals?.heuristics?.detected_scenarios && signals.heuristics.detected_scenarios.length > 0) {
+    return signals.heuristics.detected_scenarios[0];
   }
-  return event.summary || 'Security event logged';
+  return event.summary || 'Behavioral telemetry event logged';
 }
 
 export function isRiskEventActive(event: RiskEventRecord, nowMs = Date.now()): boolean {
@@ -165,22 +173,16 @@ export function buildEndpointRiskRows(
           }
         }
       }
-      if (signals?.predicted_scenario?.scenario && signals.predicted_scenario.scenario !== 'normal') {
-        const scName = signals.predicted_scenario.scenario;
-        if (!scenarioTags.some((t) => t.id === scName)) {
-          scenarioTags.push({ id: scName, desc: scName });
-        }
-      }
       if (signals?.tamper_detector?.is_anomaly) {
         scenarioTags.push({
           id: 'Tamper Alert',
-          desc: signals.tamper_detector.reason || 'Agent tamper anomaly detected',
+          desc: signals.tamper_detector.reason || 'Agent integrity anomaly detected',
         });
       }
     }
 
     if (scenarioTags.length === 0 && score >= 40.0) {
-      scenarioTags.push({ id: 'Anomaly', desc: 'Anomaly Pattern Detected' });
+      scenarioTags.push({ id: 'Heuristic Anomaly', desc: 'Behavioral Heuristic Threshold Exceeded' });
     }
 
     rows.push({
@@ -200,6 +202,27 @@ export function buildEndpointRiskRows(
   }
 
   return rows;
+}
+
+export function extractEntityDomainScores(
+  event: RiskEventRecord | null | undefined,
+): DomainVectorAverage[] {
+  const signals = parseCorrelatedSignals(event?.correlated_signals_json);
+  const hDomain = signals?.heuristics?.domain_scores || signals?.domain_scores;
+  const pick = (direct: unknown, nestedUpper: unknown, nestedLower: unknown): number | null => {
+    for (const val of [direct, nestedUpper, nestedLower]) {
+      if (val != null && Number.isFinite(Number(val))) {
+        return Math.min(100, Math.max(0, Number(val)));
+      }
+    }
+    return null;
+  };
+  return [
+    { name: 'Logon Vectors', score: pick(signals?.logon_risk, hDomain?.LOGON, hDomain?.logon) },
+    { name: 'File I/O Activity', score: pick(signals?.file_risk, hDomain?.FILE, hDomain?.file) },
+    { name: 'USB / Devices', score: pick(signals?.device_risk, hDomain?.DEVICE, hDomain?.device) },
+    { name: 'HTTP & Web Traffic', score: pick(signals?.http_risk, hDomain?.HTTP, hDomain?.http) },
+  ];
 }
 
 export function computeDomainAverages(riskEvents: RiskEventRecord[], nowMs = Date.now()): DomainVectorAverage[] {
@@ -248,4 +271,44 @@ export function computeDomainAverages(riskEvents: RiskEventRecord[], nowMs = Dat
     { name: 'USB / Devices', score: avg(domains.Device) },
     { name: 'HTTP & Web Traffic', score: avg(domains.HTTP) },
   ];
+}
+
+export function computeVelocityBuckets(
+  riskEvents: RiskEventRecord[],
+  nowMs = Date.now(),
+): RiskVelocityBucket[] {
+  const active = [...riskEvents]
+    .filter((ev) => !ev.is_test && ev.created_at && isRiskEventActive(ev, nowMs))
+    .sort((a, b) => new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime());
+
+  if (active.length === 0) return [];
+
+  const buckets = new Map<string, RiskVelocityBucket>();
+  for (const ev of active) {
+    const dt = new Date(ev.created_at || '');
+    if (Number.isNaN(dt.getTime())) continue;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const key = `${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+    const score = Math.min(100, Math.max(0, Number(ev.risk_score ?? 0) || 0));
+    const level = getRiskLevel(score);
+
+    const existing = buckets.get(key) ?? {
+      label: key,
+      critical: 0,
+      high: 0,
+      medium: 0,
+      low: 0,
+      peakScore: 0,
+    };
+
+    if (level === 'CRITICAL') existing.critical += 1;
+    else if (level === 'HIGH') existing.high += 1;
+    else if (level === 'MEDIUM') existing.medium += 1;
+    else existing.low += 1;
+
+    if (score > existing.peakScore) existing.peakScore = score;
+    buckets.set(key, existing);
+  }
+
+  return Array.from(buckets.values()).slice(-24);
 }

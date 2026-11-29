@@ -8,19 +8,19 @@ import {
   type InfiniteData,
 } from '@tanstack/react-query';
 import {
-  ApiError,
+  cancelExport,
   deleteSavedView,
   fetchEventDetail,
   fetchEventsFacets,
   fetchEventsHistogram,
   fetchEventsTail,
+  fetchExports,
   fetchSavedViews,
   saveSavedView,
   searchEvents,
   startEventExport,
-  fetchExports,
-  cancelExport,
 } from '../../services/api.client';
+import { getSocQueryRetryDelay, shouldRetrySocQuery } from '../../services/query.client';
 import type { EventQueryState } from './event.types';
 import type {
   EventDetail,
@@ -83,18 +83,8 @@ export function useEventSearchQuery(
     enabled,
     initialPageParam: undefined,
     maxPages: 15,
-    retry: (failures, error) => {
-      if (error instanceof ApiError && error.status === 429) return failures < 2;
-      if (error instanceof ApiError && [401, 403, 404, 422].includes(error.status)) return false;
-      return failures < 1;
-    },
-    retryDelay: (attempt, error) => {
-      if (error instanceof ApiError && error.status === 429) {
-        const seconds = Math.max(error.retryAfterSeconds ?? 2, 2 ** (attempt + 1));
-        return seconds * 1000 + Math.random() * 500;
-      }
-      return 1000;
-    },
+    retry: shouldRetrySocQuery,
+    retryDelay: getSocQueryRetryDelay,
     placeholderData: keepPreviousData,
     queryFn: async ({ pageParam, signal }) => {
       const body = buildEventSearchBody(queryState, {
@@ -253,10 +243,16 @@ export function useEventHistogram(queryState: EventQueryState, enabled = true) {
     queryKey: [...EVENT_HISTOGRAM_QUERY_KEY, key],
     enabled,
     staleTime: LIVE_AGGREGATE_REFRESH_MS,
+    placeholderData: keepPreviousData,
     queryFn: ({ signal }) => {
       // Built at fetch time so a relative range ("last 15 minutes") ends now, not at the last render.
       const body = buildEventSearchBody(queryState);
-      return fetchEventsHistogram({ time_range: body.time_range, filters: body.filters }, signal);
+      const interval =
+        queryState.timePreset === '15m' || queryState.timePreset === '1h' ? '1m' : undefined;
+      return fetchEventsHistogram(
+        { time_range: body.time_range, filters: body.filters, interval },
+        signal,
+      );
     },
   });
 }
@@ -276,6 +272,7 @@ export function useEventFacets(queryState: EventQueryState, enabled = true) {
     queryKey: [...EVENT_FACETS_QUERY_KEY, key],
     enabled,
     staleTime: LIVE_AGGREGATE_REFRESH_MS,
+    placeholderData: keepPreviousData,
     queryFn: ({ signal }) => {
       const body = buildEventSearchBody(queryState);
       return fetchEventsFacets({ time_range: body.time_range, filters: body.filters }, signal);

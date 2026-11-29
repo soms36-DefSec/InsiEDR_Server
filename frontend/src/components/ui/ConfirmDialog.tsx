@@ -42,22 +42,22 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4">
       <div
         ref={dialogRef}
         role="alertdialog"
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={bodyId}
-        className="w-full max-w-md space-y-4 rounded-md border border-black bg-white p-6"
+        className="w-full max-w-md space-y-4 rounded-md border border-violet-900/30 bg-white p-6 shadow-xl"
       >
-        <div className="flex items-center gap-2 text-black">
-          <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+        <div className="flex items-center gap-2 text-slate-900">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
           <h2 id={titleId} className="text-base font-semibold">
             {title}
           </h2>
         </div>
-        <div id={bodyId} className="space-y-2 text-xs leading-relaxed text-neutral-700">
+        <div id={bodyId} className="space-y-2 text-xs leading-relaxed text-slate-600">
           {children}
         </div>
         <div className="flex justify-end gap-2">

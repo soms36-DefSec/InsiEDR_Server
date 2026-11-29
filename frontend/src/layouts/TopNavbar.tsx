@@ -5,19 +5,14 @@ import {
   AlertTriangle,
   CheckCircle2,
   Database,
-  Grid2x2,
-  HardDrive,
   Menu,
   Monitor,
   ScrollText,
   Shield,
-  ShieldAlert,
   WifiOff,
   X,
 } from 'lucide-react';
-import { Badge } from '../components/ui/Badge';
-import { FOCUS_RING_CLASS } from '../styles/monochrome';
-import type { AlertsResponse, SystemHealthResponse } from '../types/soc';
+import type { SystemHealthResponse } from '../types/soc';
 
 interface NavItem {
   to: string;
@@ -27,28 +22,23 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { to: '/log-explorer', label: 'Log Explorer', icon: ScrollText },
-  { to: '/matrix', label: 'SOC Matrix', icon: Grid2x2 },
   { to: '/overview', label: 'SOC Overview', icon: Activity },
-  { to: '/endpoints', label: 'Endpoints', icon: Monitor },
-  { to: '/detections', label: 'Detections', icon: ShieldAlert },
-  { to: '/storage-health', label: 'Storage Health', icon: HardDrive },
 ];
+
+const NAV_FOCUS_RING =
+  'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-400';
 
 export interface TopNavbarProps {
   health: SystemHealthResponse | undefined;
   healthError: boolean;
-  alerts: AlertsResponse | undefined;
 }
 
 export const TopNavbar: React.FC<TopNavbarProps> = ({
   health,
   healthError,
-  alerts,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const openAlerts = alerts?.counts.open ?? 0;
-  const criticalAlerts = alerts?.counts.critical ?? 0;
   const endpointsOnline = health?.endpoints.online ?? 0;
   const endpointsTotal = health?.endpoints.total ?? 0;
 
@@ -56,54 +46,37 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
   const isDegraded = Boolean(health && health.status !== 'healthy');
 
   return (
-    <header className="sticky top-0 z-40 border-b border-neutral-200 bg-white">
+    <header className="sticky top-0 z-40 border-b border-violet-900 bg-violet-950 text-white shadow-sm">
       <div className="mx-auto flex h-12 max-w-[1800px] items-center justify-between gap-3 px-4 sm:px-6">
-        {/* Brand & Compact Navigation */}
-        <div className="flex min-w-0 items-center gap-4">
-          <div className="flex shrink-0 items-center gap-2">
-            <div className="flex h-7 w-7 items-center justify-center rounded border border-black bg-black text-white">
+        {/* Brand & Strictly Two Core Operational Tabs */}
+        <div className="flex min-w-0 items-center gap-5">
+          <div className="flex shrink-0 items-center gap-2.5">
+            <div className="flex h-7 w-7 items-center justify-center rounded border border-violet-600/70 bg-violet-800 text-white shadow-xs">
               <Shield className="h-3.5 w-3.5" aria-hidden="true" />
             </div>
             <div className="flex items-baseline gap-1.5">
-              <span className="text-sm font-semibold tracking-tight text-black">InsiEDR</span>
-              <span className="hidden text-[11px] font-medium text-neutral-600 sm:inline">SOC</span>
+              <span className="text-sm font-semibold tracking-tight text-white">InsiEDR</span>
+              <span className="hidden text-[11px] font-medium tracking-wide text-violet-300 sm:inline">
+                SOC
+              </span>
             </div>
           </div>
 
-          <nav aria-label="SOC Modules" className="hidden items-center gap-1 md:flex">
+          <nav aria-label="SOC Modules" className="hidden items-center gap-1.5 md:flex">
             {NAV_ITEMS.map(({ to, label, icon: Icon }) => (
               <NavLink
                 key={to}
                 to={to}
                 className={({ isActive }) =>
-                  `inline-flex items-center gap-1.5 rounded px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${FOCUS_RING_CLASS} ${
+                  `inline-flex items-center gap-1.5 rounded border px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${NAV_FOCUS_RING} ${
                     isActive
-                      ? 'bg-black text-white'
-                      : 'text-neutral-700 hover:bg-neutral-100 hover:text-black'
+                      ? 'border-violet-500/60 bg-violet-800 text-white shadow-xs'
+                      : 'border-transparent text-violet-200 hover:bg-violet-900/70 hover:text-white'
                   }`
                 }
               >
-                {({ isActive }) => (
-                  <>
-                    <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>{label}</span>
-                    {to === '/detections' && openAlerts > 0 && (
-                      <span
-                        aria-hidden="true"
-                        title={`${openAlerts} open detections`}
-                        className={`ml-0.5 rounded px-1.5 py-0.5 font-mono text-[10px] tabular-nums leading-none ${
-                          isActive
-                            ? 'bg-white text-black'
-                            : criticalAlerts > 0
-                              ? 'bg-black text-white'
-                              : 'border border-neutral-300 bg-white text-black'
-                        }`}
-                      >
-                        {openAlerts}
-                      </span>
-                    )}
-                  </>
-                )}
+                <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{label}</span>
               </NavLink>
             ))}
           </nav>
@@ -111,38 +84,41 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
 
         {/* Status Indicators */}
         <div className="flex shrink-0 items-center gap-2 sm:gap-3">
-          <div className="hidden items-center gap-1.5 border-r border-neutral-200 pr-3 text-xs text-neutral-700 sm:flex">
-            <Monitor className="h-3.5 w-3.5 text-neutral-600" aria-hidden="true" />
-            <span className="font-mono font-semibold text-black tabular-nums">
+          <div className="hidden items-center gap-1.5 border-r border-violet-800 pr-3 text-xs text-violet-200 sm:flex">
+            <Monitor className="h-3.5 w-3.5 text-violet-300" aria-hidden="true" />
+            <span className="font-mono font-semibold text-white tabular-nums">
               {health ? `${endpointsOnline}/${endpointsTotal}` : '—'}
             </span>
-            <span className="hidden text-neutral-600 lg:inline">online</span>
+            <span className="hidden text-violet-300 lg:inline">online</span>
           </div>
 
           {healthError ? (
-            <Badge variant="status" level="disconnected" size="sm" className="hidden lg:inline-flex">
+            <span className="hidden items-center gap-1 rounded border border-rose-400/50 bg-rose-950/70 px-2 py-0.5 text-[11px] font-medium text-rose-100 lg:inline-flex">
+              <WifiOff className="h-3 w-3 shrink-0" aria-hidden="true" />
               Health unavailable
-            </Badge>
+            </span>
           ) : isHealthy ? (
-            <Badge variant="status" level="healthy" size="sm" className="hidden lg:inline-flex">
+            <span className="hidden items-center gap-1 rounded border border-emerald-400/40 bg-emerald-950/60 px-2 py-0.5 text-[11px] font-medium text-emerald-100 lg:inline-flex">
+              <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
               System healthy
-            </Badge>
+            </span>
           ) : isDegraded ? (
-            <Badge variant="status" level="warning" size="sm" className="hidden lg:inline-flex">
+            <span className="hidden items-center gap-1 rounded border border-amber-400/50 bg-amber-950/60 px-2 py-0.5 text-[11px] font-medium text-amber-100 lg:inline-flex">
+              <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
               Degraded
-            </Badge>
+            </span>
           ) : (
-            <Badge variant="status" level="unknown" size="sm" className="hidden lg:inline-flex">
+            <span className="hidden items-center gap-1 rounded border border-violet-700 bg-violet-900/70 px-2 py-0.5 text-[11px] font-medium text-violet-200 lg:inline-flex">
               Checking
-            </Badge>
+            </span>
           )}
 
           {health?.telemetry_backend && (
             <span
-              className="hidden items-center gap-1 rounded border border-neutral-200 bg-white px-2 py-0.5 font-mono text-[11px] text-neutral-700 xl:inline-flex"
+              className="hidden items-center gap-1 rounded border border-violet-700/80 bg-violet-900/80 px-2 py-0.5 font-mono text-[11px] text-violet-100 xl:inline-flex"
               title="Active telemetry backend"
             >
-              <Database className="h-3 w-3 text-neutral-600" aria-hidden="true" />
+              <Database className="h-3 w-3 text-violet-300" aria-hidden="true" />
               {health.telemetry_backend}
             </span>
           )}
@@ -152,7 +128,7 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
             onClick={() => setMobileMenuOpen((o) => !o)}
             aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
             aria-expanded={mobileMenuOpen}
-            className={`inline-flex h-8 w-8 items-center justify-center rounded border border-neutral-300 bg-white text-black hover:bg-neutral-100 md:hidden cursor-pointer ${FOCUS_RING_CLASS}`}
+            className={`inline-flex h-8 w-8 items-center justify-center rounded border border-violet-700 bg-violet-900 text-white hover:bg-violet-800 md:hidden cursor-pointer ${NAV_FOCUS_RING}`}
           >
             {mobileMenuOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
           </button>
@@ -161,40 +137,35 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
 
       {/* Responsive Narrow-Width Navigation Drawer */}
       {mobileMenuOpen && (
-        <div className="border-t border-neutral-200 bg-white px-4 py-3 md:hidden">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-neutral-200 pb-2 text-xs text-neutral-700">
+        <div className="border-t border-violet-900 bg-violet-950 px-4 py-3 md:hidden">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-violet-800 pb-2 text-xs text-violet-200">
             <span className="flex items-center gap-1.5 font-mono tabular-nums">
               {healthError ? (
-                <WifiOff className="h-3.5 w-3.5" aria-hidden="true" />
+                <WifiOff className="h-3.5 w-3.5 text-rose-300" aria-hidden="true" />
               ) : isDegraded ? (
-                <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+                <AlertTriangle className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
               ) : (
-                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300" aria-hidden="true" />
               )}
               {health ? `${endpointsOnline}/${endpointsTotal} endpoints online` : 'Checking health'}
             </span>
           </div>
-          <nav aria-label="Mobile SOC Modules" className="grid grid-cols-2 gap-1.5">
+          <nav aria-label="Mobile SOC Modules" className="grid grid-cols-2 gap-2">
             {NAV_ITEMS.map(({ to, label, icon: Icon }) => (
               <NavLink
                 key={to}
                 to={to}
                 onClick={() => setMobileMenuOpen(false)}
                 className={({ isActive }) =>
-                  `flex items-center justify-between rounded border px-2.5 py-2 text-xs font-medium ${FOCUS_RING_CLASS} ${
+                  `flex items-center gap-1.5 rounded border px-3 py-2 text-xs font-medium ${NAV_FOCUS_RING} ${
                     isActive
-                      ? 'border-black bg-black text-white'
-                      : 'border-neutral-200 bg-white text-black hover:bg-neutral-100'
+                      ? 'border-violet-500/60 bg-violet-800 text-white'
+                      : 'border-violet-800 bg-violet-900/60 text-violet-100 hover:bg-violet-900'
                   }`
                 }
               >
-                <span className="flex items-center gap-1.5">
-                  <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span>{label}</span>
-                </span>
-                {to === '/detections' && openAlerts > 0 && (
-                  <span className="font-mono text-[10px] tabular-nums">{openAlerts}</span>
-                )}
+                <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{label}</span>
               </NavLink>
             ))}
           </nav>
