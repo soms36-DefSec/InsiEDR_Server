@@ -868,6 +868,7 @@ def test_production_auth_readiness_validation(monkeypatch):
 
     # 3. Supplying valid production credentials allows startup
     monkeypatch.setenv("INSIEDR_AGENT_BEARER_TOKEN", "prod-agent-token-456")
+    monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "prod-operator-key-789")
     monkeypatch.setenv("INSIEDR_SECRET_KEY", "prod-secret-key-super-secure")
     monkeypatch.setenv("INSIEDR_CORS_ORIGINS", "https://dashboard.example.com")
     monkeypatch.setenv("INSIEDR_REQUIRE_HTTPS", "true")
@@ -923,9 +924,10 @@ def test_production_hardening_insecure_defaults_rejected(monkeypatch):
     monkeypatch.setenv("INSIEDR_ALLOW_WILDCARD_CORS", "true")
     ServerConfig().validate_production_readiness()
 
-    # 7. The dashboard has no operator key any more (F6): an old placeholder value is simply ignored.
+    # 7. Placeholder dashboard key rejection
     monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "REPLACE_WITH_STRONG_OPERATOR_API_KEY")
-    ServerConfig().validate_production_readiness()
+    with pytest.raises(RuntimeError, match="operator key is an insecure placeholder"):
+        ServerConfig().validate_production_readiness()
     monkeypatch.delenv("INSIEDR_OPERATOR_API_KEY", raising=False)
 
     # 8. Placeholder agent tokens rejection

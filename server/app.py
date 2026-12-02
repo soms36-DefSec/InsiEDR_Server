@@ -329,6 +329,7 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
 
     # Register API routers (v1 SOC APIs, WS /ws/soc, Agent Ingestion, Auth, Docs, Dashboard)
     from server.api.ingestion import admission_controller, router as ingestion_bp, ws_ingest_router
+    from server.api.auth import router as operator_auth_router
     from server.api.v1.websocket import SOCConnectionManager
     from server.api.endpoint_events import router as endpoint_events_router
 
@@ -341,6 +342,7 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
     app.include_router(ws_ingest_router)
     app.include_router(metrics_router)
     app.include_router(health_bp)
+    app.include_router(operator_auth_router)
     app.include_router(events_v1_router)
     app.include_router(endpoints_v1_router)
     app.include_router(alerts_v1_router)

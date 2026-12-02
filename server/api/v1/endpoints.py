@@ -398,7 +398,7 @@ async def request_case_evidence(
 
     task_id = str(_uuid.uuid4())
     audit_id = str(_uuid.uuid4())
-    actor_role = operator.actor
+    actor_role = operator.role_label
     signature = None
     try:
         from shared.crypto_utils import sign_hmac_sha256

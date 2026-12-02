@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from server.api.errors import ValidationError
+from server.api.errors import ForbiddenError, ValidationError
 from server.api.deps import DashboardPrincipal
 from server.security.tenant_scope import normalize_tenant_id, reject_supplied_tenant
 
@@ -172,6 +172,9 @@ def compile_search_plan(
     tenant_id = reject_supplied_tenant(req.tenant_id, principal.tenant_id)
     search_text = req.search.strip()
     search_scope = getattr(req, "search_scope", "metadata")
+
+    if search_scope == "payload" and search_text and not principal.has_permission("events:search_payload"):
+        raise ForbiddenError("Your role does not allow full-payload search", status_code=403)
 
     now = datetime.now(timezone.utc)
     end_dt = req.time_range.end or now

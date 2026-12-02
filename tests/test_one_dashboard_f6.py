@@ -1,4 +1,4 @@
-"""F6: one dashboard for everyone, with no roles and no login. F7: real client IPs in the audit log.
+"""F6: dashboard behaviour with the login switched off (see test_role_login.py for the login). F7: real client IPs in the audit log.
 
 Agent authentication is a separate system and must keep rejecting missing or wrong agent tokens.
 """
@@ -158,13 +158,6 @@ def test_soc_websocket_needs_no_credentials(env):
     with client.websocket_connect("/ws/soc") as ws:
         assert ws.receive_json()["type"] in ("heartbeat", "resync.required")
     assert any(isinstance(r, APIWebSocketRoute) and r.path == "/ws/soc" for r in app.routes)
-
-
-def test_operator_session_api_is_gone(env):
-    app, _ = env
-    client = TestClient(app)
-    assert client.get("/api/auth/session").status_code == 404
-    assert client.post("/api/auth/session", json={"operator_key": "x"}).status_code in (404, 405)
 
 
 def test_cross_site_state_change_is_rejected_but_same_origin_and_agents_pass(env):

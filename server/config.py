@@ -220,6 +220,30 @@ class ServerConfig:
         return [x.strip() for x in raw.split(",") if x.strip()]
 
     @property
+    def operator_roles(self) -> dict[str, set[str]]:
+        """Dashboard keys and their roles.
+
+        INSIEDR_OPERATOR_API_KEY is an admin key. INSIEDR_OPERATOR_ROLES adds more as
+        'key:role1,role2;key2:role'. Keys shorter than 16 characters are ignored.
+        """
+        entries: list[tuple[str, str]] = []
+        for entry in os.environ.get("INSIEDR_OPERATOR_ROLES", "").split(";"):
+            key, sep, roles = entry.partition(":")
+            if sep:
+                entries.append((key.strip(), roles))
+        entries.append(((os.environ.get("INSIEDR_OPERATOR_API_KEY") or "").strip(), "admin"))
+        return {
+            key: {r.strip() for r in roles.split(",") if r.strip()}
+            for key, roles in entries
+            if len(key) >= 16
+        }
+
+    @property
+    def operator_auth_enforced(self) -> bool:
+        """Dashboard login. On unless explicitly disabled outside production (used by tests)."""
+        return self.is_production or self._env_bool("INSIEDR_DASHBOARD_AUTH_ENFORCED", True)
+
+    @property
     def agent_tenants(self) -> dict[str, str]:
         """Map agent_id -> canonical tenant UUID."""
         from server.security.tenant_scope import normalize_tenant_id
@@ -342,6 +366,11 @@ class ServerConfig:
                     "shared_fleet_token",
                 }
             )
+
+        if not self.operator_roles:
+            errors.append("INSIEDR_OPERATOR_API_KEY or INSIEDR_OPERATOR_ROLES must set a key of at least 16 characters")
+        if any(is_placeholder(key) for key in self.operator_roles):
+            errors.append("A dashboard operator key is an insecure placeholder value")
 
         if self.secret_key and is_placeholder(self.secret_key):
             errors.append("INSIEDR_SECRET_KEY is set to an insecure placeholder value")

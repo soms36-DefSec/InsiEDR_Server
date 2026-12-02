@@ -73,9 +73,9 @@ async def _queue_task_with_audit(
     operator: DashboardPrincipal,
     request: Request,
 ) -> str:
-    # One shared dashboard (F6): the audit row records actor "dashboard" and the real client IP.
+    # The audit row records the operator key fingerprint, role and real client IP.
     actor_id = operator.actor
-    actor_role = operator.actor
+    actor_role = operator.role_label
     ip_address = operator.client_ip or extract_client_ip(request)
     return await anyio.to_thread.run_sync(
         _sync_queue_task,

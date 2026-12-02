@@ -1,4 +1,4 @@
-"""SOC notifications and log queries at WS /ws/soc (one shared dashboard, F6)."""
+"""SOC notifications and log queries at WS /ws/soc for signed-in operators."""
 from __future__ import annotations
 
 import asyncio
@@ -13,7 +13,7 @@ from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from server.api import events
-from server.api.deps import DashboardPrincipal, dashboard_principal, get_storage
+from server.api.deps import DashboardPrincipal, get_storage, resolve_operator
 from server.services.event_query_service import EventQueryService
 from server.services.filter_compiler import EventSearchRequest
 from server.services.notification_service import notification_service
@@ -72,9 +72,10 @@ def origin_allowed(socket: WebSocket) -> bool:
     return origin == f"{scheme}://{socket.headers.get('host', '')}"
 
 
-def authenticate_soc_socket(socket: WebSocket) -> DashboardPrincipal:
-    """Every /ws/soc client gets the single shared dashboard principal (F6)."""
-    return dashboard_principal(socket)
+def authenticate_soc_socket(socket: WebSocket) -> DashboardPrincipal | None:
+    """Signed-in operator allowed to read events, else None. Re-checked on every heartbeat."""
+    principal = resolve_operator(socket)
+    return principal if principal and principal.has_permission("events:read") else None
 
 
 class SocketClosed(Exception):
@@ -279,7 +280,7 @@ async def soc_websocket(
     last_sequence: int | None = Query(default=None, ge=0),
 ) -> None:
     principal = authenticate_soc_socket(socket)
-    if not origin_allowed(socket):
+    if principal is None or not origin_allowed(socket):
         await socket.close(code=1008)
         return
     manager = getattr(socket.app.state, "soc_connections", None)

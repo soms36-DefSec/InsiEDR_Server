@@ -13,6 +13,8 @@ from starlette.requests import HTTPConnection
 
 from server.config import config
 from server.api.errors import AuthenticationError, ForbiddenError
+from server.api.operator_sessions import COOKIE_NAME, resolve_session
+from server.security.rbac import expand_permissions, has_permission as rbac_has_permission
 from server.security.tenant_scope import DEFAULT_TENANT_ID, deterministic_analyst_id
 
 logger = logging.getLogger("insiedr.api.deps")
@@ -22,16 +24,24 @@ DASHBOARD_ACTOR = "dashboard"
 
 @dataclass(frozen=True)
 class DashboardPrincipal:
-    """The single shared dashboard identity (F6).
-
-    The dashboard has no login and no roles: everyone who can reach it gets the same view and
-    actions. Network-level protection (the nginx ``DASHBOARD_ALLOW_CIDRS`` allow-list) replaces the
-    login, and ``client_ip`` records who acted, for the audit log.
-    """
+    """Signed-in dashboard operator. No roles means no permissions."""
     actor: str = DASHBOARD_ACTOR
     tenant_id: str = DEFAULT_TENANT_ID
     analyst_id: str = ""
     client_ip: str | None = None
+    roles: frozenset[str] = frozenset()
+
+    @property
+    def permissions(self) -> list[str]:
+        return sorted(expand_permissions(self.roles))
+
+    @property
+    def role_label(self) -> str:
+        """Role text for audit rows."""
+        return self.actor if self.actor == DASHBOARD_ACTOR else ",".join(sorted(self.roles))
+
+    def has_permission(self, permission: str | None) -> bool:
+        return rbac_has_permission(self.roles, permission)
 
     def __post_init__(self) -> None:
         if not self.analyst_id:
@@ -162,12 +172,78 @@ def _extract_token(request: HTTPConnection, specific_header: str | None = None) 
     return None
 
 
-def dashboard_principal(request: HTTPConnection) -> DashboardPrincipal:
-    """FastAPI dependency for every dashboard route (F6). It never denies a request."""
+# Permission per endpoint function. Unlisted reads need operator:read; unlisted writes need admin,
+# so a new route is never open by accident (tests/test_role_login.py checks the list is complete).
+ROUTE_PERMISSIONS = {
+    "isolate_agent": "operator:containment",
+    "unisolate_agent": "operator:containment",
+    "terminate_agent_process": "operator:remediation",
+    "lock_agent_workstation": "operator:remediation",
+    "rollback_agent_files": "operator:remediation",
+    "request_agent_diagnostics": "evidence:preserve",
+    "request_case_evidence": "evidence:preserve",
+    "push_agent_signed_policy": "policies:write",
+    "push_agent_runtime_config": "policies:write",
+    "pause_ingestion": "operator:write",
+    "resume_ingestion": "operator:write",
+    "search_events": "events:read",
+    "events_histogram": "events:read",
+    "events_facets": "events:read",
+    "update_alert": "alerts:write",
+    "update_detection_alert_status": "alerts:write",
+    "upsert_saved_view": "saved_views:write",
+    "delete_saved_view": "saved_views:write",
+    "start_export": "exports:create",
+    "cancel_or_delete_export": "exports:create",
+    "create_investigation_case": "cases:write",
+    "attach_event_to_case": "cases:write",
+}
+MODULE_READ_PERMISSIONS = {"server.api.export": "exports:read", "server.api.v1.exports": "exports:read"}
+
+
+def required_permission(endpoint: Any, method: str) -> str:
+    name = getattr(endpoint, "__name__", "")
+    if name in ROUTE_PERMISSIONS:
+        return ROUTE_PERMISSIONS[name]
+    if method.upper() not in ("GET", "HEAD", "OPTIONS"):
+        return "admin"
+    return MODULE_READ_PERMISSIONS.get(getattr(endpoint, "__module__", ""), "operator:read")
+
+
+def operator_for_key(key: str, client_ip: str | None) -> DashboardPrincipal | None:
+    roles = config.operator_roles.get(key)
+    if not roles:
+        return None
     return DashboardPrincipal(
+        actor=f"operator:{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}",
         tenant_id=config.default_tenant_id,
-        client_ip=extract_client_ip(request),
+        client_ip=client_ip,
+        roles=frozenset(roles),
     )
+
+
+def resolve_operator(request: HTTPConnection) -> DashboardPrincipal | None:
+    """Return the signed-in operator from X-Operator-Key / Bearer or the session cookie, else None."""
+    client_ip = extract_client_ip(request)
+    if not config.operator_auth_enforced:
+        return DashboardPrincipal(
+            tenant_id=config.default_tenant_id, client_ip=client_ip, roles=frozenset({"admin"}))
+    key = _extract_token(request, specific_header="X-Operator-Key")
+    if not key:
+        session = resolve_session(request.cookies.get(COOKIE_NAME))
+        key = session[0] if session else None
+    return operator_for_key(key, client_ip) if key else None
+
+
+def dashboard_principal(request: HTTPConnection) -> DashboardPrincipal:
+    """FastAPI dependency for every dashboard route: require a signed-in operator with the right role."""
+    principal = resolve_operator(request)
+    if principal is None:
+        raise AuthenticationError("Operator sign-in is required", status_code=401)
+    needed = required_permission(request.scope.get("endpoint"), request.scope.get("method", "GET"))
+    if not principal.has_permission(needed):
+        raise ForbiddenError(f"Your role does not allow this action (needs '{needed}')", status_code=403)
+    return principal
 
 
 def authenticate_agent_request(request: Request) -> AgentPrincipal:
