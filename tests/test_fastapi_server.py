@@ -484,7 +484,7 @@ def test_dashboard_serving(client):
     resp = client.get("/dashboard/")
     assert resp.status_code == 200
     assert "text/html" in resp.headers.get("content-type", "")
-    assert "<div id=\"root\"></div>" in resp.text
+    assert '<div id="root">' in resp.text
 
 
 def test_extension_based_exports(client):

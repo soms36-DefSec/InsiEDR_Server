@@ -522,8 +522,28 @@ def _more_rows_after(service: Any, storage: Any, segments: list[Segment], plan: 
 # --------------------------------------------------------------------------------------------- writers
 
 
+_FORMULA_TRIGGER_CHARS = frozenset("=+-@\t\r")
+_PLAIN_NEGATIVE_NUM = re.compile(r"^-\d+(?:\.\d+)?$")
+
+
+def sanitize_spreadsheet_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula triggers on string values while preserving numeric scalars."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        return value
+    if not value:
+        return value
+    stripped = value.lstrip(" \t\r\n")
+    if value[0] in ("\t", "\r") or (
+        stripped and stripped[0] in _FORMULA_TRIGGER_CHARS and not _PLAIN_NEGATIVE_NUM.fullmatch(stripped)
+    ):
+        return "'" + value
+    return value
+
+
 def _cell(value: Any) -> Any:
-    return "" if value is None else value
+    return sanitize_spreadsheet_cell(value)
 
 
 def csv_header(include_payload: bool) -> list[str]:
@@ -538,11 +558,11 @@ def csv_row(item: dict[str, Any], include_payload: bool) -> list[Any]:
 
 
 def legacy_csv_row(item: dict[str, Any]) -> list[Any]:
-    return [
+    return [_cell(v) for v in (
         item.get("event_id", ""), item.get("event_time", ""), item.get("endpoint_id", ""),
         item.get("hostname", ""), item.get("user_name", ""), item.get("event_type", ""), item.get("status", ""),
         item.get(PAYLOAD_COLUMN) or item.get("summary_preview") or "",
-    ]
+    )]
 
 
 def ndjson_record(item: dict[str, Any], include_payload: bool, *, legacy: bool = False) -> dict[str, Any]:
@@ -591,6 +611,7 @@ def _xlsx_value(value: Any) -> Any:
         value = _ILLEGAL_XLSX.sub("", value)
         if len(value) > XLSX_CELL_LIMIT:
             value = value[: XLSX_CELL_LIMIT - 14] + "…[truncated]"
+        value = sanitize_spreadsheet_cell(value)
     return value
 
 

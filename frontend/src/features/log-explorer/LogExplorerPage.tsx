@@ -18,6 +18,7 @@ import {
 } from './useEventQuery';
 import { useLiveEvents } from './useLiveEvents';
 import { LogToolbar } from './LogToolbar';
+import { useOperator } from '../session/session';
 import { FilterBuilder } from './FilterBuilder';
 import { EventTimeline } from './EventTimeline';
 import { EventTable } from './EventTable';
@@ -37,7 +38,13 @@ export const LogExplorerPage: React.FC = () => {
   const columnVisibility = useWorkspaceStore((s) => s.columnVisibility);
   const lastWatermark = useWorkspaceStore((s) => s.lastWatermark);
 
-  const queryState = useMemo(() => parseQueryStateFromSearchParams(searchParams), [searchParams]);
+  const permissions = useOperator()?.permissions ?? [];
+  const allowPayload = permissions.includes('admin') || permissions.includes('events:search_payload');
+  const queryState = useMemo(() => {
+    const parsed = parseQueryStateFromSearchParams(searchParams);
+    if (!allowPayload) parsed.searchScope = 'metadata';
+    return parsed;
+  }, [searchParams, allowPayload]);
 
   const updateQueryState = useCallback(
     (updater: (prev: EventQueryState) => EventQueryState) => {
@@ -172,7 +179,7 @@ export const LogExplorerPage: React.FC = () => {
       {/* Compact Workspace Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-baseline gap-2.5">
-          <h1 className="text-base font-semibold tracking-tight text-slate-900">Log Explorer</h1>
+          <h1 className="soc-title">Log Explorer</h1>
           <p className="text-xs text-slate-600">
             Snapshot-consistent telemetry stream with domain parameter segregation
           </p>
@@ -215,6 +222,7 @@ export const LogExplorerPage: React.FC = () => {
         />
 
         <FilterBuilder
+          allowPayload={allowPayload}
           queryState={queryState}
           facets={facetsQuery.data}
           onPatchFilters={(patch) =>

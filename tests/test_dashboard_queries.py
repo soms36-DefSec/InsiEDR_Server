@@ -216,3 +216,26 @@ def test_dashboard_reads_need_no_credentials(monkeypatch, route, method):
     register_error_handlers(app)
     response = TestClient(app).request(method, route)
     assert response.status_code not in (401, 403)
+
+
+def test_search_forwards_http_cancellation_query_id_to_scheduler(database, monkeypatch):
+    from server.api.cache import api_cache
+    from server.services.query_scheduler import query_scheduler
+
+    api_cache.clear()
+    storage, _ = database
+    seen_qids: list[str] = []
+    original_admit = query_scheduler.admit
+
+    def spy_admit(workload, **kwargs):
+        if kwargs.get('query_id'):
+            seen_qids.append(kwargs['query_id'])
+        return original_admit(workload, **kwargs)
+
+    monkeypatch.setattr(query_scheduler, 'admit', spy_admit)
+    res = api_client(storage, monkeypatch).post('/api/v1/events/search', json={
+        'time_range': {'start': '2026-10-01T00:00:00Z', 'end': '2026-10-08T00:00:00Z'},
+        'limit': 5,
+    })
+    assert res.status_code == 200
+    assert seen_qids and seen_qids[0].startswith('insiedr-http-')

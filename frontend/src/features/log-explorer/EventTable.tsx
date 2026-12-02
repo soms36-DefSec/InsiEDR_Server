@@ -343,6 +343,7 @@ export const EventTable: React.FC<EventTableProps> = ({
 
   const rows = table.getRowModel().rows;
 
+  // eslint-disable-next-line react-hooks/incompatible-library
   const rowVirtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollEl,

@@ -28,9 +28,9 @@ class WorkloadPolicy:
 DEFAULT_WORKLOAD_POLICIES: dict[str, WorkloadPolicy] = {
     "telemetry_insert": WorkloadPolicy("telemetry_insert", priority=1, concurrency=2, wait_seconds=0.5, max_execution_time=10, max_threads=1),
     "detection_processing": WorkloadPolicy("detection_processing", priority=2, concurrency=2, wait_seconds=0.5, max_execution_time=10, max_threads=2),
-    "recent_endpoint_search": WorkloadPolicy("recent_endpoint_search", priority=2, concurrency=2, wait_seconds=0.4, max_execution_time=5, max_threads=2),
-    "dashboard_aggregate": WorkloadPolicy("dashboard_aggregate", priority=3, concurrency=2, wait_seconds=0.3, max_execution_time=5, max_threads=2),
-    "fleet_historical_search": WorkloadPolicy("fleet_historical_search", priority=4, concurrency=1, wait_seconds=0.2, max_execution_time=8, max_threads=2),
+    "recent_endpoint_search": WorkloadPolicy("recent_endpoint_search", priority=2, concurrency=2, wait_seconds=0.4, max_execution_time=5, max_threads=1),
+    "dashboard_aggregate": WorkloadPolicy("dashboard_aggregate", priority=3, concurrency=1, wait_seconds=0.4, max_execution_time=5, max_threads=2),
+    "fleet_historical_search": WorkloadPolicy("fleet_historical_search", priority=4, concurrency=1, wait_seconds=0.2, max_execution_time=8, max_threads=1),
     "export_job": WorkloadPolicy("export_job", priority=5, concurrency=1, wait_seconds=0.1, max_execution_time=30, max_threads=1),
     "archive_maintenance": WorkloadPolicy("archive_maintenance", priority=6, concurrency=1, wait_seconds=0.1, max_execution_time=60, max_threads=1),
 }
@@ -45,7 +45,7 @@ class HDDQueryScheduler:
         global_budget: int | None = None,
     ) -> None:
         self.policies = dict(policies or DEFAULT_WORKLOAD_POLICIES)
-        env_budget = int(os.environ.get("INSIEDR_GLOBAL_QUERY_BUDGET", "4"))
+        env_budget = int(os.environ.get("INSIEDR_GLOBAL_QUERY_BUDGET", "3"))
         self.global_budget = max(1, global_budget if global_budget is not None else env_budget)
         self._global_sem = threading.BoundedSemaphore(self.global_budget)
         self._workload_sems = {

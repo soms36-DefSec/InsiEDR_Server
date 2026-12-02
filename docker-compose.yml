@@ -113,30 +113,30 @@ services:
   db:
     <<: *service-defaults
     image: postgres:16-alpine
-    cpus: 2.0
-    mem_limit: 2048m
-    mem_reservation: 1024m
-    memswap_limit: 2048m
+    cpus: 2.5
+    mem_limit: 4096m
+    mem_reservation: 2048m
+    memswap_limit: 4096m
     pids_limit: 256
-    shm_size: 256m
+    shm_size: 512m
     deploy:
       resources:
-        limits: {cpus: "2.0", memory: 2048m, pids: 256}
-        reservations: {memory: 1024m}
+        limits: {cpus: "2.5", memory: 4096m, pids: 256}
+        reservations: {memory: 2048m}
     command:
       - postgres
       - -c
       - password_encryption=scram-sha-256
       - -c
-      - shared_buffers=512MB
+      - shared_buffers=1024MB
       - -c
-      - effective_cache_size=1536MB
+      - effective_cache_size=3072MB
       - -c
-      - work_mem=4MB
+      - work_mem=16MB
       - -c
-      - maintenance_work_mem=128MB
+      - maintenance_work_mem=256MB
       - -c
-      - autovacuum_work_mem=64MB
+      - autovacuum_work_mem=128MB
       - -c
       - max_connections=40
       - -c
@@ -152,11 +152,15 @@ services:
       - -c
       - wal_buffers=16MB
       - -c
+      - wal_compression=lz4
+      - -c
       - wal_writer_delay=200ms
       - -c
-      - commit_delay=0
+      - commit_delay=10000
       - -c
-      - random_page_cost=4
+      - commit_siblings=2
+      - -c
+      - random_page_cost=8
       - -c
       - effective_io_concurrency=1
     environment:
@@ -224,14 +228,14 @@ services:
     <<: *service-defaults
     image: clickhouse/clickhouse-server:24.3-alpine
     cpus: 4.0
-    mem_limit: 3584m
-    mem_reservation: 1536m
-    memswap_limit: 3584m
+    mem_limit: 4096m
+    mem_reservation: 2048m
+    memswap_limit: 4096m
     pids_limit: 512
     deploy:
       resources:
-        limits: {cpus: "4.0", memory: 3584m, pids: 512}
-        reservations: {memory: 1536m}
+        limits: {cpus: "4.0", memory: 4096m, pids: 512}
+        reservations: {memory: 2048m}
     environment:
       CLICKHOUSE_DB: ${CLICKHOUSE_DB:-insiedr_analytics}
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
@@ -265,14 +269,14 @@ services:
     build: .
     init: true
     cpus: 3.0
-    mem_limit: 1792m
-    mem_reservation: 768m
-    memswap_limit: 1792m
+    mem_limit: 2048m
+    mem_reservation: 1024m
+    memswap_limit: 2048m
     pids_limit: 256
     deploy:
       resources:
-        limits: {cpus: "3.0", memory: 1792m, pids: 256}
-        reservations: {memory: 768m}
+        limits: {cpus: "3.0", memory: 2048m, pids: 256}
+        reservations: {memory: 1024m}
     cap_drop: [ALL]
     read_only: true
     tmpfs:
@@ -307,12 +311,12 @@ services:
       INSIEDR_INGEST_CONCURRENCY: ${INSIEDR_INGEST_CONCURRENCY:-16}
       INSIEDR_ENABLE_STARTUP_BACKFILL: "false"
       INSIEDR_PG_POOL_MIN: "2"
-      INSIEDR_PG_POOL_MAX: "12"
+      INSIEDR_PG_POOL_MAX: "16"
       INSIEDR_PG_POOL_WAIT_SECONDS: ${INSIEDR_PG_POOL_WAIT_SECONDS:-10}
-      INSIEDR_OUTBOX_POLL_SECONDS: ${INSIEDR_OUTBOX_POLL_SECONDS:-5}
-      INSIEDR_OUTBOX_BATCH_MIN: ${INSIEDR_OUTBOX_BATCH_MIN:-128}
+      INSIEDR_OUTBOX_POLL_SECONDS: ${INSIEDR_OUTBOX_POLL_SECONDS:-10}
+      INSIEDR_OUTBOX_BATCH_MIN: ${INSIEDR_OUTBOX_BATCH_MIN:-256}
       INSIEDR_OUTBOX_BATCH_MAX: ${INSIEDR_OUTBOX_BATCH_MAX:-1024}
-      INSIEDR_OUTBOX_BATCH_BYTES: ${INSIEDR_OUTBOX_BATCH_BYTES:-8388608}
+      INSIEDR_OUTBOX_BATCH_BYTES: ${INSIEDR_OUTBOX_BATCH_BYTES:-4194304}
       INSIEDR_OUTBOX_LEASE_SECONDS: ${INSIEDR_OUTBOX_LEASE_SECONDS:-120}
       INSIEDR_OUTBOX_RETENTION_HOURS: ${INSIEDR_OUTBOX_RETENTION_HOURS:-24}
       INSIEDR_MAINTENANCE_ENABLED: ${INSIEDR_MAINTENANCE_ENABLED:-true}
@@ -325,7 +329,9 @@ services:
       INSIEDR_CH_COLLECTOR_SCHEMA_VERSION: ${INSIEDR_CH_COLLECTOR_SCHEMA_VERSION:-1}
       INSIEDR_CH_ENDPOINT_EVENTS_ENABLED: ${INSIEDR_CH_ENDPOINT_EVENTS_ENABLED:-false}
       INSIEDR_CH_ENDPOINT_EVENTS_MODE: ${INSIEDR_CH_ENDPOINT_EVENTS_MODE:-off}
-      INSIEDR_HEARTBEAT_COALESCING_ENABLED: ${INSIEDR_HEARTBEAT_COALESCING_ENABLED:-false}
+      INSIEDR_HEARTBEAT_COALESCING_ENABLED: ${INSIEDR_HEARTBEAT_COALESCING_ENABLED:-true}
+      INSIEDR_HEARTBEAT_HISTORY_INTERVAL_SECONDS: ${INSIEDR_HEARTBEAT_HISTORY_INTERVAL_SECONDS:-300}
+      INSIEDR_GLOBAL_QUERY_BUDGET: ${INSIEDR_GLOBAL_QUERY_BUDGET:-3}
       INSIEDR_CLICKHOUSE_HOST: clickhouse
       INSIEDR_CLICKHOUSE_PORT: "8123"
       INSIEDR_CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
@@ -334,12 +340,12 @@ services:
       INSIEDR_CLICKHOUSE_SECURE: "false"
       INSIEDR_CLICKHOUSE_QUERY_TIMEOUT: "12"
       INSIEDR_CH_ROLLUPS_ENABLED: ${INSIEDR_CH_ROLLUPS_ENABLED:-false}
-      INSIEDR_CLICKHOUSE_MAX_MEMORY: "536870912"
-      INSIEDR_CH_BATCH_MAX_ROWS: "15000"
-      INSIEDR_CH_BATCH_MAX_BUFFER_ROWS: "30000"
-      INSIEDR_CH_BATCH_MAX_BYTES: "8388608"
-      INSIEDR_CH_BATCH_MAX_BUFFER_BYTES: "16777216"
-      INSIEDR_CH_BATCH_FLUSH_INTERVAL: "5.0"
+      INSIEDR_CLICKHOUSE_MAX_MEMORY: ${INSIEDR_CLICKHOUSE_MAX_MEMORY:-536870912}
+      INSIEDR_CH_BATCH_MAX_ROWS: ${INSIEDR_CH_BATCH_MAX_ROWS:-5000}
+      INSIEDR_CH_BATCH_MAX_BUFFER_ROWS: ${INSIEDR_CH_BATCH_MAX_BUFFER_ROWS:-20000}
+      INSIEDR_CH_BATCH_MAX_BYTES: ${INSIEDR_CH_BATCH_MAX_BYTES:-4194304}
+      INSIEDR_CH_BATCH_MAX_BUFFER_BYTES: ${INSIEDR_CH_BATCH_MAX_BUFFER_BYTES:-16777216}
+      INSIEDR_CH_BATCH_FLUSH_INTERVAL: ${INSIEDR_CH_BATCH_FLUSH_INTERVAL:-10.0}
       INSIEDR_DLQ_ENABLED: "true"
       INSIEDR_DLQ_DIR: /app/data/dlq
       OMP_NUM_THREADS: "1"

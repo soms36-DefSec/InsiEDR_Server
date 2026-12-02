@@ -42,6 +42,7 @@ function statusText(job: ExportStatusResponse): string {
 }
 
 export interface ExportMenuProps {
+  canCreate?: boolean;
   queryState: EventQueryState;
 }
 
@@ -50,7 +51,7 @@ export interface ExportMenuProps {
  * progress, errors and notices, and lists recent exports with download links. The server streams rows in
  * bounded chunks, so large exports never time out in the browser.
  */
-export const ExportMenu: React.FC<ExportMenuProps> = ({ queryState }) => {
+export const ExportMenu: React.FC<ExportMenuProps> = ({ queryState, canCreate = true }) => {
   const [open, setOpen] = useState(false);
   const [format, setFormat] = useState<ExportFormat>('csv');
   const [maxRows, setMaxRows] = useState<number>(100_000);
@@ -141,7 +142,7 @@ export const ExportMenu: React.FC<ExportMenuProps> = ({ queryState }) => {
             </button>
           </div>
 
-          <p className="mb-2 text-[11px] text-slate-600">
+          {canCreate && <><p className="mb-2 text-[11px] text-slate-600">
             Uses the current filters, search and time window. Exports run in the background; you can keep working.
           </p>
 
@@ -220,6 +221,7 @@ export const ExportMenu: React.FC<ExportMenuProps> = ({ queryState }) => {
             </p>
           )}
 
+          </>}
           <div className="mt-3 border-t border-slate-200 pt-2">
             <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Recent exports</span>
             {jobs.length === 0 ? (
@@ -247,7 +249,7 @@ export const ExportMenu: React.FC<ExportMenuProps> = ({ queryState }) => {
                             <Download className="h-3.5 w-3.5" aria-hidden="true" />
                           </a>
                         )}
-                        {(isActive(job) || job.status === 'completed') && (
+                        {canCreate && (isActive(job) || job.status === 'completed') && (
                           <button
                             type="button"
                             onClick={() => cancelMutation.mutate(job.export_id)}
@@ -275,3 +277,4 @@ export const ExportMenu: React.FC<ExportMenuProps> = ({ queryState }) => {
     </div>
   );
 };
+

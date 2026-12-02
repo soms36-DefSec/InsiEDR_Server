@@ -16,6 +16,7 @@ import {
   fetchEventsTail,
   fetchExports,
   fetchSavedViews,
+  isRateLimitError,
   saveSavedView,
   searchEvents,
   startEventExport,
@@ -217,8 +218,9 @@ export function useLiveTail(queryState: EventQueryState, pageSize = 100) {
         search: body.search,
         searchScope: body.search_scope,
       });
-    } catch {
-      return false;
+    } catch (err) {
+      // Transient HTTP 429 during live tailing should not trigger a heavier full /events/search fallback.
+      return isRateLimitError(err);
     }
     if (tail.has_more) return false;
     const current = qc.getQueryData<InfiniteData<EventSearchResponse, unknown>>(key);

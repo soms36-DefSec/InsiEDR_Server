@@ -13,6 +13,7 @@ import { Input } from '../../components/ui/Input';
 import { FOCUS_RING_CLASS } from '../../styles/monochrome';
 import type { EventQueryState, SavedView, TimePreset } from './event.types';
 import { useDeleteViewMutation, useSavedViews, useSaveViewMutation } from './useEventQuery';
+import { useOperator } from '../session/session';
 import { ExportMenu } from './ExportMenu';
 import { analyticsDelaySeconds, backendLabel, type RouteSource } from './routeMeta';
 
@@ -73,7 +74,9 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
   const [customStart, setCustomStart] = useState(queryState.startTime || '');
   const [customEnd, setCustomEnd] = useState(queryState.endTime || '');
 
-  const savedViewsQuery = useSavedViews(true);
+  const permissions = useOperator()?.permissions ?? [];
+  const can = (permission: string) => permissions.includes('admin') || permissions.includes(permission);
+  const savedViewsQuery = useSavedViews(can('saved_views:read'));
   const saveViewMutation = useSaveViewMutation();
   const deleteViewMutation = useDeleteViewMutation();
 
@@ -234,7 +237,7 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
           </span>
         )}
 
-        <div className="relative">
+        {can('saved_views:read') && <div className="relative">
           <Button
             type="button"
             size="sm"
@@ -283,20 +286,20 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
                           </span>
                         )}
                       </button>
-                      <button
+                      {can('saved_views:write') && <button
                         type="button"
                         onClick={() => deleteViewMutation.mutate(view.view_id)}
                         aria-label={`Delete view ${view.view_name}`}
                         className={`ml-2 rounded p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-800 cursor-pointer ${FOCUS_RING_CLASS}`}
                       >
                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
+                      </button>}
                     </div>
                   ))
                 )}
               </div>
 
-              <form onSubmit={handleSaveView} className="mt-3 space-y-2 border-t border-slate-200 pt-2.5">
+              {can('saved_views:write') && <form onSubmit={handleSaveView} className="mt-3 space-y-2 border-t border-slate-200 pt-2.5">
                 <Input
                   type="text"
                   placeholder="Save current filter & column view..."
@@ -325,12 +328,11 @@ export const LogToolbar: React.FC<LogToolbarProps> = ({
                     Save
                   </Button>
                 </div>
-              </form>
+              </form>}
             </div>
           )}
-        </div>
-
-        <ExportMenu queryState={queryState} />
+        </div>}
+        {can('exports:read') && <ExportMenu queryState={queryState} canCreate={can('exports:create')} />}
       </div>
     </div>
   );

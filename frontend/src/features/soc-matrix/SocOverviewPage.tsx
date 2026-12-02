@@ -103,7 +103,7 @@ export const SocOverviewPage: React.FC = () => {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-baseline gap-2.5">
-          <h1 className="text-base font-semibold tracking-tight text-slate-900">SOC Overview</h1>
+          <h1 className="soc-title">SOC Overview</h1>
           <p className="text-xs text-slate-600">
             Deterministic fleet posture, multi-domain behavioral vectors, and entity risk stratification
           </p>

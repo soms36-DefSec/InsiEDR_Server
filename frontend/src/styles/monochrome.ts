@@ -4,11 +4,11 @@ export const ENTERPRISE_FONT_FAMILY =
   'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
 
 export const VIOLET_THEME = {
-  navBg: '#2E1065',
-  primary: '#5B21B6',
-  primaryDark: '#4C1D95',
-  focus: '#7C3AED',
-  softBg: '#F5F3FF',
+  navBg: '#17181A',
+  primary: '#33434D',
+  primaryDark: '#17232A',
+  focus: '#337F77',
+  softBg: '#F4F5F5',
   amber: '#D97706',
   crimson: '#BE123C',
   slate: '#64748B',
@@ -19,7 +19,7 @@ export const VIOLET_THEME = {
 export const FOCUS_RING_CLASS =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-600';
 
-export const SURFACE_PANEL_CLASS = 'rounded-md border border-slate-200 bg-white shadow-xs';
+export const SURFACE_PANEL_CLASS = 'rounded-xl border border-slate-200 bg-white';
 
 export const SURFACE_HEADER_STRIP_CLASS =
   'border-b border-slate-200 bg-slate-50';
@@ -64,7 +64,7 @@ const SEVERITY_META_MAP: Record<NormalizedSeverityTier, SeverityMeta> = {
     badgeClass: 'border-violet-400 bg-violet-50 text-violet-900 font-medium',
     barClass: 'bg-violet-700',
     thresholdLabel: '40-69',
-    color: '#5B21B6',
+    color: '#33434D',
   },
   LOW: {
     tier: 'LOW',

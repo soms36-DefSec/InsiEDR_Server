@@ -404,7 +404,7 @@ async def request_case_evidence(
         from shared.crypto_utils import sign_hmac_sha256
 
         secret_key = config.load_aes_key()
-        payload = f"{task_id}:retrieve_case_evidence:{_json.dumps(params, separators=(',', ':'))}".encode("utf-8")
+        payload = f"{task_id}:retrieve_case_evidence:{_json.dumps(params, sort_keys=True, separators=(',', ':'))}".encode("utf-8")
         signature = sign_hmac_sha256(secret_key, payload)
     except Exception:
         signature = None

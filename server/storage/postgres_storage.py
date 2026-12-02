@@ -774,18 +774,28 @@ class PostgresStorage(BaseStorage):
                         collector_results_args.append(base_col_row)
 
                         if collector_result.get("collector") == "tamper" or collector_result.get("status") == "critical":
+                            col_name = str(collector_result.get("collector") or "unknown")
+                            is_tamper = col_name == "tamper"
+                            signals = {
+                                "collector": col_name,
+                                "hostname": collector_result.get("hostname"),
+                                "user": decrypted_payload.get("username"),
+                            }
+                            if is_tamper:
+                                signals["tamper_detector"] = {"is_anomaly": True}
+                            summary_text = (
+                                f"Agent Tamper Alert: Agent termination attempted on {collector_result.get('hostname')} by user {decrypted_payload.get('username')}. Msg: {collector_result.get('msg', 'Agent tried to terminate')}"
+                                if is_tamper
+                                else f"Critical Telemetry Alert ({col_name}) on {collector_result.get('hostname')} for user {decrypted_payload.get('username')}."
+                            )
                             base_risk_row = (
                                 payload_id,
                                 decrypted_payload.get("agent_id"),
                                 decrypted_payload.get("username"),
                                 100.0,
                                 "HIGH",
-                                Json({
-                                    "collector": "tamper",
-                                    "hostname": collector_result.get("hostname"),
-                                    "user": decrypted_payload.get("username")
-                                }),
-                                f"Agent Tamper Alert: Agent termination attempted on {collector_result.get('hostname')} by user {decrypted_payload.get('username')}. Msg: {collector_result.get('msg', 'Agent tried to terminate')}",
+                                Json(signals),
+                                summary_text,
                                 collector_result.get("collected_at"),
                             )
                             if has_mt:

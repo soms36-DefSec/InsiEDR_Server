@@ -1,12 +1,13 @@
 <clickhouse>
-    <!-- Tracked allocations, not an RSS limit. Compose supplies the hard limit. -->
-    <max_server_memory_usage>2684354560</max_server_memory_usage>
-    <max_concurrent_queries>4</max_concurrent_queries>
-    <mark_cache_size>134217728</mark_cache_size>
+    <!-- Tracked allocations, not an RSS limit. Compose supplies the hard limit (4096m). -->
+    <max_server_memory_usage>3221225472</max_server_memory_usage>
+    <max_concurrent_queries>3</max_concurrent_queries>
+    <mark_cache_size>268435456</mark_cache_size>
     <uncompressed_cache_size>0</uncompressed_cache_size>
     <compiled_expression_cache_size>33554432</compiled_expression_cache_size>
 
-    <background_pool_size>4</background_pool_size>
+    <!-- Limit background merge concurrency so merges do not starve PG WAL fsync on 25-IOPS disk. -->
+    <background_pool_size>2</background_pool_size>
     <background_merges_mutations_concurrency_ratio>2</background_merges_mutations_concurrency_ratio>
     <background_schedule_pool_size>16</background_schedule_pool_size>
     <background_move_pool_size>2</background_move_pool_size>
@@ -16,10 +17,10 @@
     <background_message_broker_schedule_pool_size>2</background_message_broker_schedule_pool_size>
     <background_distributed_schedule_pool_size>2</background_distributed_schedule_pool_size>
     <merge_tree>
-        <!-- Must remain below pool size * concurrency ratio (4 * 2 = 8). -->
-        <number_of_free_entries_in_pool_to_execute_mutation>2</number_of_free_entries_in_pool_to_execute_mutation>
-        <number_of_free_entries_in_pool_to_execute_optimize_entire_partition>2</number_of_free_entries_in_pool_to_execute_optimize_entire_partition>
-        <number_of_free_entries_in_pool_to_lower_max_size_of_merge>2</number_of_free_entries_in_pool_to_lower_max_size_of_merge>
+        <!-- Must remain below pool size * concurrency ratio (2 * 2 = 4). -->
+        <number_of_free_entries_in_pool_to_execute_mutation>1</number_of_free_entries_in_pool_to_execute_mutation>
+        <number_of_free_entries_in_pool_to_execute_optimize_entire_partition>1</number_of_free_entries_in_pool_to_execute_optimize_entire_partition>
+        <number_of_free_entries_in_pool_to_lower_max_size_of_merge>1</number_of_free_entries_in_pool_to_lower_max_size_of_merge>
     </merge_tree>
 
     <!-- Docker rotation does not cover these files. Keep both logs bounded. -->

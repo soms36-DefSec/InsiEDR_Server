@@ -36,7 +36,7 @@ async def _run_cancellable(request: Request, storage, fn):
 
     watcher = asyncio.create_task(watch_disconnect())
     try:
-        return await anyio.to_thread.run_sync(fn)
+        return await anyio.to_thread.run_sync(lambda: fn(qid))
     finally:
         done.set()
         watcher.cancel()
@@ -54,7 +54,7 @@ async def search_events(
     operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     service = EventQueryService(storage)
-    return await _run_cancellable(request, storage, lambda: service.search_events(operator, body))
+    return await _run_cancellable(request, storage, lambda qid: service.search_events(operator, body, query_id=qid))
 
 
 @router.post("/histogram")
@@ -65,7 +65,7 @@ async def events_histogram(
     operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     service = EventQueryService(storage)
-    return await _run_cancellable(request, storage, lambda: service.get_histogram(operator, body))
+    return await _run_cancellable(request, storage, lambda qid: service.get_histogram(operator, body, query_id=qid))
 
 
 @router.post("/facets")
@@ -76,7 +76,7 @@ async def events_facets(
     operator: DashboardPrincipal = Depends(dashboard_principal),
 ):
     service = EventQueryService(storage)
-    return await _run_cancellable(request, storage, lambda: service.get_facets(operator, body))
+    return await _run_cancellable(request, storage, lambda qid: service.get_facets(operator, body, query_id=qid))
 
 
 @router.get("/watermark")
@@ -123,7 +123,7 @@ async def events_tail(
         raise ValidationError(str(exc), status_code=422) from exc
     service = EventQueryService(storage)
     return await _run_cancellable(
-        request, storage, lambda: service.tail_events(operator, req, after_seq=after_seq, limit=limit)
+        request, storage, lambda qid: service.tail_events(operator, req, after_seq=after_seq, limit=limit, query_id=qid)
     )
 
 

@@ -22,7 +22,28 @@ FEATURE_ALIASES = {
     "suspicious_url_count": ("watchlisted_url_count",),
     # Persistence monitor currently emits a boolean instead of a count. A true
     # value remains usable by the existing numeric evidence checks as 1.
-    "persistence_modification_count": ("modifications_detected",),
+    "persistence_modification_count": ("modifications_detected", "persistence_modifications_detected"),
+    # Window-summary latched names -> heuristic/detector canonical names
+    "threat_triggered": ("decoy_threat_triggered",),
+    "modifications_detected": ("persistence_modifications_detected",),
+    "tunneling_detected": ("dns_tunneling_detected",),
+    "tunneling_process_count": ("peak_tunneling_processes",),
+    "unbacked_executable_regions": ("peak_unbacked_rwx",),
+    "threats_detected": ("memory_threats_detected",),
+    # Model V3 40-feature parity aliases across live collector batches and window summaries
+    "clipboard_copy_count": ("clipboard-monitor.clipboard_changes", "clipboard_changes"),
+    "lsass_handle_request_count": ("lsass-monitor.event_count",),
+    "wmi_query_count": ("wmi-activity.total_queries_captured",),
+    "dns_query_count": ("dns-monitor.total_queries_captured",),
+    "named_pipe_event_count": ("named-pipe-monitor.pipe_count", "ending_named_pipes", "pipe_count"),
+    "memory_dump_attempt_count": ("memory_threats_detected", "threats_detected"),
+    "temp_exec_count": ("executables_from_temp_folder", "peak_temp_executables"),
+    "mean_process_count": ("process_count", "ending_process_count"),
+    "peak_process_count": ("process_count",),
+    "unique_filename_count": ("daily_unique_filename_count",),
+    "new_filename_count": ("daily_new_filename_count",),
+    "file_access_entropy": ("daily_file_access_entropy",),
+    "after_hours_usb_ratio": ("after_hours_usb_usage",),
 }
 
 
@@ -64,12 +85,13 @@ def extract_features_from_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     collectors = payload.get("collectors", [])
     if isinstance(collectors, list):
         for col in collectors:
-            if not isinstance(col, dict) or col.get("status") != "success":
+            if not isinstance(col, dict) or col.get("status") not in ("success", "critical"):
                 continue
             col_payload = col.get("payload")
             if not isinstance(col_payload, dict):
                 continue
-            _flatten_features(col_payload, features, features.get("username"))
+            col_name = str(col.get("collector") or "").strip()
+            _flatten_features(col_payload, features, features.get("username"), collector_prefix=col_name or None)
 
     # 3. Apply canonical aliases
     for canonical, aliases in FEATURE_ALIASES.items():
@@ -103,7 +125,12 @@ def extract_features_from_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     return features
 
 
-def _flatten_features(source: Dict[str, Any], target: Dict[str, Any], username: Any = None) -> None:
+def _flatten_features(
+    source: Dict[str, Any],
+    target: Dict[str, Any],
+    username: Any = None,
+    collector_prefix: str | None = None,
+) -> None:
     clean_user = str(username or "").strip().casefold()
     user_metric_hints = {
         "logon_count", "logoff_count", "failed_logons", "successful_logons",
@@ -114,15 +141,22 @@ def _flatten_features(source: Dict[str, Any], target: Dict[str, Any], username: 
             if clean_user and value and all(isinstance(item, dict) for item in value.values()):
                 user_entry = next((item for user, item in value.items() if str(user).strip().casefold() == clean_user), None)
                 if user_entry is not None:
-                    _flatten_features(user_entry, target, username)
+                    _flatten_features(user_entry, target, username, collector_prefix=collector_prefix)
                     continue
                 if any(user_metric_hints.intersection(item) for item in value.values()):
                     # Do not combine another user's logon counters into this
                     # payload if the active root user cannot be matched.
                     continue
-            _flatten_features(value, target, username)
+            _flatten_features(value, target, username, collector_prefix=collector_prefix)
         else:
-            target.setdefault(str(key), value)
+            key_str = str(key)
+            target.setdefault(key_str, value)
+            if collector_prefix and "." not in key_str and "=" not in key_str:
+                target.setdefault(f"{collector_prefix}.{key_str}", value)
+            if "." in key_str and "=" not in key_str:
+                _, leaf = key_str.split(".", 1)
+                if "." not in leaf:
+                    target.setdefault(leaf, value)
 
 
 def process_telemetry_risk(storage, payload: Dict[str, Any], *, emit: bool = True) -> Dict[str, Any]:

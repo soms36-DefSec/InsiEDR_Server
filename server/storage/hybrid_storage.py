@@ -285,7 +285,6 @@ class HybridStorage(BaseStorage):
                 os_version=os_ver,
                 status=status,
             )
-            return
         self.fleet.upsert_agent_heartbeat(
             agent_id=agent_id,
             hostname=hostname,

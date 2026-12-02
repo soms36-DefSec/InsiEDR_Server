@@ -33,13 +33,13 @@ export const SOCLayout: React.FC = () => {
     healthQuery.isError && !isRateLimitError(healthQuery.error);
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#F8FAFC] text-slate-900">
+    <div className="soc-shell">
       <TopNavbar
         health={healthQuery.data}
         healthError={nonRateLimitHealthError}
       />
 
-      <main className="mx-auto w-full max-w-[1800px] flex-1 px-4 py-4 sm:px-6">
+      <main className="soc-main">
         <ErrorBoundary>
           <Outlet />
         </ErrorBoundary>

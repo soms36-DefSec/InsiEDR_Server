@@ -330,7 +330,6 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
     # Register API routers (v1 SOC APIs, WS /ws/soc, Agent Ingestion, Auth, Docs, Dashboard)
     from server.api.ingestion import admission_controller, router as ingestion_bp, ws_ingest_router
     from server.api.v1.websocket import SOCConnectionManager
-    from server.api.model_review import router as model_review_router
     from server.api.endpoint_events import router as endpoint_events_router
 
     app.state.admission_controller = admission_controller
@@ -354,7 +353,6 @@ def create_app(*, storage=None, apply_migrations: bool = True) -> FastAPI:
     app.include_router(docs_bp)
     app.include_router(keys_bp)
     app.include_router(dashboard_bp)
-    app.include_router(model_review_router)
     app.include_router(endpoint_events_router)
     if ((config.environment == "staging" and os.environ.get("INSIEDR_SCENARIO_REPLAY_ENABLED") == "true")
             or os.environ.get("INSIEDR_MAIN_PRESENTATION_ENABLED") == "true"):

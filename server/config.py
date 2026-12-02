@@ -450,9 +450,9 @@ class ServerConfig:
     def ch_batch_max_rows(self) -> int:
         """Maximum rows held in the ClickHouse in-memory batch buffer before size flush."""
         try:
-            return int(os.environ.get("INSIEDR_CH_BATCH_MAX_ROWS", "10000"))
+            return int(os.environ.get("INSIEDR_CH_BATCH_MAX_ROWS", "5000"))
         except ValueError:
-            return 10000
+            return 5000
 
     @property
     def ch_batch_max_buffer_rows(self) -> int:
@@ -465,11 +465,11 @@ class ServerConfig:
 
     @property
     def ch_batch_max_bytes(self) -> int:
-        """Maximum bytes held in the ClickHouse in-memory batch buffer before flush (default 8 MB)."""
+        """Maximum bytes held in the ClickHouse in-memory batch buffer before flush (default 4 MB)."""
         try:
-            return int(os.environ.get("INSIEDR_CH_BATCH_MAX_BYTES", str(8 * 1024 * 1024)))
+            return int(os.environ.get("INSIEDR_CH_BATCH_MAX_BYTES", str(4 * 1024 * 1024)))
         except ValueError:
-            return 8 * 1024 * 1024
+            return 4 * 1024 * 1024
 
     @property
     def ch_batch_max_buffer_bytes(self) -> int:
@@ -484,9 +484,9 @@ class ServerConfig:
     def ch_batch_flush_interval(self) -> float:
         """Seconds between periodic ClickHouse batch flushes."""
         try:
-            return float(os.environ.get("INSIEDR_CH_BATCH_FLUSH_INTERVAL", "2.0"))
+            return float(os.environ.get("INSIEDR_CH_BATCH_FLUSH_INTERVAL", "10.0"))
         except ValueError:
-            return 2.0
+            return 10.0
 
     @property
     def ch_endpoint_events_enabled(self) -> bool:

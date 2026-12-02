@@ -67,7 +67,9 @@ def partition_end(bound):
         return None
 
 
-def _limits(cur, statement_timeout='15s'):
+def _limits(cur, statement_timeout=None):
+    if statement_timeout is None:
+        statement_timeout = os.environ.get('INSIEDR_MAINTENANCE_STATEMENT_TIMEOUT', '120s')
     cur.execute("SET LOCAL lock_timeout = '1s'")
     cur.execute(sql.SQL('SET LOCAL statement_timeout = {}').format(sql.Literal(statement_timeout)))
 

@@ -206,18 +206,16 @@ export function useLiveEvents({
         } else {
           useWorkspaceStore.getState().addPendingEvents(count, msg.watermark);
         }
-      } else if (msg.type === 'alert.created' || msg.type === 'alert.updated') {
-        void qc.invalidateQueries({ queryKey: ['alerts'] });
       } else if (msg.type === 'endpoint.status') {
-        void qc.invalidateQueries({ queryKey: ['endpoints'] });
+        void qc.invalidateQueries({ queryKey: ['matrix-endpoints'] });
       } else if (msg.type === 'system.health') {
         void qc.invalidateQueries({ queryKey: ['system-health'] });
       } else if (msg.type === 'export.completed') {
         void qc.invalidateQueries({ queryKey: ['exports'] });
       } else if (msg.type === 'resync.required') {
         void reconcileWatermark();
-        void qc.invalidateQueries({ queryKey: ['alerts'] });
-        void qc.invalidateQueries({ queryKey: ['endpoints'] });
+        void qc.invalidateQueries({ queryKey: ['matrix-endpoints'] });
+        void qc.invalidateQueries({ queryKey: ['matrix-risk-events'] });
       }
     });
 

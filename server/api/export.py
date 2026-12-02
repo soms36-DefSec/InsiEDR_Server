@@ -7,12 +7,13 @@ import json
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Generator
+from typing import Any, Callable, Generator, Iterable
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from server.api.deps import get_storage, dashboard_principal, DashboardPrincipal
 from server.config import config
 from server.risk.presentation import is_test_risk_event
+from server.security.tenant_scope import DEFAULT_TENANT_ID, normalize_tenant_id
 
 router = APIRouter(prefix="/api", tags=["Streaming Export"])
 bp = router  # Backward compatibility alias
@@ -24,6 +25,80 @@ def _format_timestamp(val: Any) -> str:
     if isinstance(val, datetime):
         return val.isoformat()
     return str(val or "")
+
+
+def _safe_csv_row(values: Iterable[Any]) -> list[Any]:
+    from server.services import export_engine as engine
+
+    return [engine.sanitize_spreadsheet_cell(v) for v in values]
+
+
+def _safe_xlsx_row(values: Iterable[Any]) -> list[Any]:
+    from server.services import export_engine as engine
+
+    return [engine._xlsx_value(v) for v in values]
+
+
+def _agent_tenant_lookup(storage) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    if storage is not None and callable(getattr(storage, "list_agents", None)):
+        try:
+            for agent in storage.list_agents(limit=5000, offset=0) or []:
+                aid = str(agent.get("agent_id") or "")
+                raw_tid = agent.get("tenant_id")
+                if aid and raw_tid is not None and str(raw_tid).strip():
+                    mapping[aid] = normalize_tenant_id(str(raw_tid))
+        except Exception:
+            pass
+    return mapping
+
+
+def _row_belongs_to_tenant(row: dict[str, Any], tenant_id: str | None, agent_tenants: dict[str, str]) -> bool:
+    if not tenant_id:
+        return True
+    raw_tid = row.get("tenant_id")
+    if raw_tid is not None and str(raw_tid).strip():
+        return normalize_tenant_id(str(raw_tid)) == tenant_id
+    aid = str(row.get("agent_id") or "")
+    owner = agent_tenants.get(aid) or config.agent_tenants.get(aid, DEFAULT_TENANT_ID)
+    return normalize_tenant_id(owner) == tenant_id
+
+
+def _has_sql_storage(storage) -> bool:
+    pg = getattr(storage, "pg", storage) if storage is not None else None
+    return callable(getattr(pg, "connection", None))
+
+
+def _iter_chunked_rows(
+    storage,
+    fetch_page: Callable[[int, int], list[dict[str, Any]]],
+    limit: int,
+    *,
+    tenant_id: str | None = None,
+) -> Generator[list[dict[str, Any]], None, None]:
+    """Fetch rows in bounded CHUNK_BATCH_SIZE batches under export admission control when SQL-backed."""
+    from server.services import export_engine as engine
+
+    agent_tenants = _agent_tenant_lookup(storage) if tenant_id else {}
+    sql_backed = _has_sql_storage(storage)
+    offset = 0
+    exported = 0
+    while exported < limit:
+        batch_limit = min(CHUNK_BATCH_SIZE, limit - exported)
+        if sql_backed:
+            with engine.admit_export_chunk(storage):
+                rows = list(fetch_page(batch_limit, offset) or [])
+        else:
+            rows = list(fetch_page(batch_limit, offset) or [])
+        if not rows:
+            break
+        filtered = [r for r in rows if _row_belongs_to_tenant(r, tenant_id, agent_tenants)] if tenant_id else rows
+        if filtered:
+            yield filtered[: limit - exported]
+            exported += len(filtered[: limit - exported])
+        offset += len(rows)
+        if len(rows) < batch_limit:
+            break
 
 
 def _stream_csv_logs(storage, filters: dict[str, Any], limit: int) -> Generator[str, None, None]:
@@ -70,7 +145,7 @@ def _stream_csv_logs(storage, filters: dict[str, Any], limit: int) -> Generator[
             elif row.get("encrypted_envelope_json"):
                 payload_str = str(row["encrypted_envelope_json"])
 
-            writer.writerow([
+            writer.writerow(_safe_csv_row([
                 row.get("event_id") or row.get("id") or row.get("payload_id", ""),
                 _format_timestamp(row.get("timestamp") or row.get("collected_at") or row.get("payload_collected_at") or row.get("received_at")),
                 row.get("agent_id", ""),
@@ -79,7 +154,7 @@ def _stream_csv_logs(storage, filters: dict[str, Any], limit: int) -> Generator[
                 row.get("collector_name") or row.get("collector", ""),
                 row.get("status") or row.get("validation_status", ""),
                 payload_str or str(row.get("summary_preview") or ""),
-            ])
+            ]))
 
         yield buffer.getvalue()
         buffer.seek(0)
@@ -140,7 +215,7 @@ def _stream_json_logs(storage, filters: dict[str, Any], limit: int) -> Generator
             break
 
 
-def _stream_csv_threats(storage, limit: int) -> Generator[str, None, None]:
+def _stream_csv_threats(storage, limit: int, *, tenant_id: str | None = None) -> Generator[str, None, None]:
     """Generator yielding CSV rows for risk events."""
     buffer = io.StringIO()
     writer = csv.writer(buffer)
@@ -161,15 +236,12 @@ def _stream_csv_threats(storage, limit: int) -> Generator[str, None, None]:
     buffer.seek(0)
     buffer.truncate(0)
 
-    offset = 0
-    exported = 0
-
-    while exported < limit:
-        batch_limit = min(CHUNK_BATCH_SIZE, limit - exported)
-        rows = storage.list_risk_events(limit=batch_limit, offset=offset)
-        if not rows:
-            break
-
+    for rows in _iter_chunked_rows(
+        storage,
+        lambda b_lim, off: storage.list_risk_events(limit=b_lim, offset=off),
+        limit,
+        tenant_id=tenant_id,
+    ):
         for row in rows:
             signals_str = ""
             signals = row.get("correlated_signals_json")
@@ -178,7 +250,7 @@ def _stream_csv_threats(storage, limit: int) -> Generator[str, None, None]:
             elif signals is not None:
                 signals_str = str(signals)
 
-            writer.writerow([
+            writer.writerow(_safe_csv_row([
                 row.get("id", ""),
                 _format_timestamp(row.get("created_at")),
                 row.get("payload_id", ""),
@@ -189,40 +261,25 @@ def _stream_csv_threats(storage, limit: int) -> Generator[str, None, None]:
                 row.get("summary", ""),
                 signals_str,
                 "TEST" if is_test_risk_event(row, config.test_agent_ids) else "PRODUCTION",
-            ])
+            ]))
 
         yield buffer.getvalue()
         buffer.seek(0)
         buffer.truncate(0)
 
-        count = len(rows)
-        exported += count
-        offset += count
-        if count < batch_limit:
-            break
 
-
-def _stream_json_threats(storage, limit: int) -> Generator[str, None, None]:
+def _stream_json_threats(storage, limit: int, *, tenant_id: str | None = None) -> Generator[str, None, None]:
     """Generator yielding JSON lines for risk events."""
-    offset = 0
-    exported = 0
-
-    while exported < limit:
-        batch_limit = min(CHUNK_BATCH_SIZE, limit - exported)
-        rows = storage.list_risk_events(limit=batch_limit, offset=offset)
-        if not rows:
-            break
-
+    for rows in _iter_chunked_rows(
+        storage,
+        lambda b_lim, off: storage.list_risk_events(limit=b_lim, offset=off),
+        limit,
+        tenant_id=tenant_id,
+    ):
         for row in rows:
             tagged = dict(row)
             tagged["is_test"] = is_test_risk_event(row, config.test_agent_ids)
             yield json.dumps(tagged, default=str) + "\n"
-
-        count = len(rows)
-        exported += count
-        offset += count
-        if count < batch_limit:
-            break
 
 
 @router.get("/v1/export/logs")
@@ -342,11 +399,11 @@ async def export_threats(
     timestamp_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
     if export_format in ("json", "jsonl"):
-        generator = _stream_json_threats(storage, bounded_limit)
+        generator = _stream_json_threats(storage, bounded_limit, tenant_id=operator.tenant_id)
         mimetype = "application/x-ndjson"
         filename = f"insiedr_threats_{timestamp_str}.jsonl"
     else:
-        generator = _stream_csv_threats(storage, bounded_limit)
+        generator = _stream_csv_threats(storage, bounded_limit, tenant_id=operator.tenant_id)
         mimetype = "text/csv; charset=utf-8"
         filename = f"insiedr_threats_{timestamp_str}.csv"
 
@@ -596,7 +653,7 @@ def _build_excel_training_dataset(
     ws2.append(header_row(ws2, headers_ws2, "0F766E"))
 
     for user, collected_at, agent_id, hostname, params in all_rows_data:
-        row_vals = [user, collected_at, agent_id, hostname]
+        row_vals = [engine._xlsx_value(v) for v in (user, collected_at, agent_id, hostname)]
         for f_name in sorted_features:
             val = params.get(f_name, 0.0)
             try:
@@ -683,7 +740,7 @@ def _stream_csv_training_dataset(
             parameters = _extract_parameters(storage, row)
             parameters_str = json.dumps(parameters, default=str)
 
-            writer.writerow([
+            writer.writerow(_safe_csv_row([
                 user,
                 collected_at,
                 parameters_str,
@@ -691,7 +748,7 @@ def _stream_csv_training_dataset(
                 agent_id,
                 hostname,
                 payload_id,
-            ])
+            ]))
 
         yield buffer.getvalue()
         buffer.seek(0)
@@ -856,7 +913,30 @@ async def export_training_dataset(
 # --------------------------------------------------------------------------
 
 
-def _stream_csv_features(storage, filters: dict[str, Any], limit: int) -> Generator[str, None, None]:
+def _write_only_header(ws, names: list[str], color: str) -> list[Any]:
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    fill = PatternFill(start_color=color, end_color=color, fill_type="solid")
+    align = Alignment(horizontal="center", vertical="center")
+    cells = []
+    for name in names:
+        cell = WriteOnlyCell(ws, value=name)
+        cell.font = font
+        cell.fill = fill
+        cell.alignment = align
+        cells.append(cell)
+    return cells
+
+
+def _stream_csv_features(
+    storage,
+    filters: dict[str, Any],
+    limit: int,
+    *,
+    tenant_id: str | None = None,
+) -> Generator[str, None, None]:
     """Generator yielding CSV rows for normalized features."""
     buffer = io.StringIO()
     writer = csv.writer(buffer)
@@ -877,14 +957,15 @@ def _stream_csv_features(storage, filters: dict[str, Any], limit: int) -> Genera
     buffer.seek(0)
     buffer.truncate(0)
 
-    offset = 0
-    exported = 0
-    while exported < limit:
-        batch_limit = min(CHUNK_BATCH_SIZE, limit - exported)
-        rows = storage.list_normalized_features(limit=batch_limit, offset=offset, **filters) if hasattr(storage, "list_normalized_features") else []
-        if not rows:
-            break
+    if not hasattr(storage, "list_normalized_features"):
+        return
 
+    for rows in _iter_chunked_rows(
+        storage,
+        lambda b_lim, off: storage.list_normalized_features(limit=b_lim, offset=off, **filters),
+        limit,
+        tenant_id=tenant_id,
+    ):
         for row in rows:
             val = row.get("feature_value_numeric")
             if val is None:
@@ -892,7 +973,7 @@ def _stream_csv_features(storage, filters: dict[str, Any], limit: int) -> Genera
             if val is None and row.get("feature_value_json") is not None:
                 val = json.dumps(row["feature_value_json"])
 
-            writer.writerow([
+            writer.writerow(_safe_csv_row([
                 row.get("id", ""),
                 row.get("payload_id", ""),
                 _format_timestamp(row.get("feature_timestamp") or row.get("created_at")),
@@ -903,39 +984,29 @@ def _stream_csv_features(storage, filters: dict[str, Any], limit: int) -> Genera
                 row.get("feature_name", ""),
                 str(val if val is not None else ""),
                 row.get("source_quality", ""),
-            ])
+            ]))
 
         yield buffer.getvalue()
         buffer.seek(0)
         buffer.truncate(0)
 
-        count = len(rows)
-        exported += count
-        offset += count
-        if count < batch_limit:
-            break
 
-
-def _build_excel_features(storage, filters: dict[str, Any], limit: int) -> bytes:
-    """Build styled Excel workbook (.xlsx) for normalized features."""
-    import openpyxl
-    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+def _build_excel_features(
+    storage,
+    filters: dict[str, Any],
+    limit: int,
+    *,
+    tenant_id: str | None = None,
+    dest: str | None = None,
+) -> bytes | str:
+    """Build write-only streaming Excel workbook (.xlsx) for normalized features."""
+    from openpyxl import Workbook
     from openpyxl.utils import get_column_letter
+    from server.services import export_engine as engine
 
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "Normalized_Features"
-
-    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-    header_fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
-    center_align = Alignment(horizontal="center", vertical="center")
-    left_align = Alignment(horizontal="left", vertical="center")
-    thin_border = Border(
-        left=Side(style="thin", color="E2E8F0"),
-        right=Side(style="thin", color="E2E8F0"),
-        top=Side(style="thin", color="E2E8F0"),
-        bottom=Side(style="thin", color="E2E8F0"),
-    )
+    engine._patch_openpyxl_tempdir()
+    wb = Workbook(write_only=True)
+    ws = wb.create_sheet("Normalized_Features")
 
     headers = [
         "Feature ID",
@@ -950,77 +1021,63 @@ def _build_excel_features(storage, filters: dict[str, Any], limit: int) -> bytes
         "Text / JSON Value",
         "Source Quality",
     ]
-    ws.append(headers)
-
     for col_idx in range(1, len(headers) + 1):
-        cell = ws.cell(row=1, column=col_idx)
-        cell.font = header_font
-        cell.fill = header_fill
-        cell.alignment = center_align
-        cell.border = thin_border
-    ws.row_dimensions[1].height = 26
+        ws.column_dimensions[get_column_letter(col_idx)].width = 22
     ws.freeze_panes = "A2"
+    ws.append(_write_only_header(ws, headers, "1E3A8A"))
 
-    rows = storage.list_normalized_features(limit=limit, offset=0, **filters) if hasattr(storage, "list_normalized_features") else []
-    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    if hasattr(storage, "list_normalized_features"):
+        for rows in _iter_chunked_rows(
+            storage,
+            lambda b_lim, off: storage.list_normalized_features(limit=b_lim, offset=off, **filters),
+            limit,
+            tenant_id=tenant_id,
+        ):
+            for r in rows:
+                num_val = r.get("feature_value_numeric")
+                txt_val = r.get("feature_value_text")
+                if txt_val is None and r.get("feature_value_json") is not None:
+                    txt_val = json.dumps(r["feature_value_json"])
 
-    for idx, r in enumerate(rows, start=2):
-        num_val = r.get("feature_value_numeric")
-        txt_val = r.get("feature_value_text")
-        if txt_val is None and r.get("feature_value_json") is not None:
-            txt_val = json.dumps(r["feature_value_json"])
+                ws.append(_safe_xlsx_row([
+                    r.get("id", ""),
+                    r.get("payload_id", ""),
+                    _format_timestamp(r.get("feature_timestamp") or r.get("created_at")),
+                    r.get("agent_id", ""),
+                    r.get("username", ""),
+                    r.get("hostname", ""),
+                    r.get("collector", ""),
+                    r.get("feature_name", ""),
+                    num_val if num_val is not None else "",
+                    str(txt_val or ""),
+                    r.get("source_quality", ""),
+                ]))
 
-        ws.append([
-            r.get("id", ""),
-            r.get("payload_id", ""),
-            _format_timestamp(r.get("feature_timestamp") or r.get("created_at")),
-            r.get("agent_id", ""),
-            r.get("username", ""),
-            r.get("hostname", ""),
-            r.get("collector", ""),
-            r.get("feature_name", ""),
-            num_val if num_val is not None else "",
-            str(txt_val or ""),
-            r.get("source_quality", ""),
-        ])
-        is_even = (idx % 2 == 0)
-        for col_idx in range(1, len(headers) + 1):
-            c = ws.cell(row=idx, column=col_idx)
-            c.border = thin_border
-            c.alignment = left_align
-            if is_even:
-                c.fill = zebra_fill
-
-    for col in ws.columns:
-        col_letter = get_column_letter(col[0].column)
-        max_len = max(len(str(cell.value or "")) for cell in col[:100])
-        ws.column_dimensions[col_letter].width = min(max(max_len + 3, 14), 50)
-
+    if dest is not None:
+        wb.save(dest)
+        return dest
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
 
 
-def _build_excel_keystrokes(storage, limit: int, username: str | None = None, agent_id: str | None = None) -> bytes:
-    """Build Excel workbook (.xlsx) dedicated to Keystroke Dynamics biometrics."""
-    import openpyxl
-    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+def _build_excel_keystrokes(
+    storage,
+    limit: int,
+    username: str | None = None,
+    agent_id: str | None = None,
+    *,
+    tenant_id: str | None = None,
+    dest: str | None = None,
+) -> bytes | str:
+    """Build write-only streaming Excel workbook (.xlsx) dedicated to Keystroke Dynamics biometrics."""
+    from openpyxl import Workbook
     from openpyxl.utils import get_column_letter
+    from server.services import export_engine as engine
 
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "Keystroke_Dynamics"
-
-    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-    header_fill = PatternFill(start_color="0D9488", end_color="0D9488", fill_type="solid")
-    center_align = Alignment(horizontal="center", vertical="center")
-    left_align = Alignment(horizontal="left", vertical="center")
-    thin_border = Border(
-        left=Side(style="thin", color="E2E8F0"),
-        right=Side(style="thin", color="E2E8F0"),
-        top=Side(style="thin", color="E2E8F0"),
-        bottom=Side(style="thin", color="E2E8F0"),
-    )
+    engine._patch_openpyxl_tempdir()
+    wb = Workbook(write_only=True)
+    ws = wb.create_sheet("Keystroke_Dynamics")
 
     headers = [
         "Username",
@@ -1035,74 +1092,74 @@ def _build_excel_keystrokes(storage, limit: int, username: str | None = None, ag
         "Backspace Ratio",
         "Raw Keystroke Timings [dwell, flight]",
     ]
-    ws.append(headers)
-
     for col_idx in range(1, len(headers) + 1):
-        cell = ws.cell(row=1, column=col_idx)
-        cell.font = header_font
-        cell.fill = header_fill
-        cell.alignment = center_align
-        cell.border = thin_border
-    ws.row_dimensions[1].height = 26
+        ws.column_dimensions[get_column_letter(col_idx)].width = 45 if col_idx == len(headers) else 20
     ws.freeze_panes = "E2"
+    ws.append(_write_only_header(ws, headers, "0D9488"))
 
-    collector_rows = storage.list_collector_results(limit=limit, offset=0, collector="keystroke-collector", username=username) if hasattr(storage, "list_collector_results") else []
-    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    if hasattr(storage, "list_collector_results"):
+        for rows in _iter_chunked_rows(
+            storage,
+            lambda b_lim, off: storage.list_collector_results(
+                limit=b_lim, offset=off, collector="keystroke-collector", username=username
+            ),
+            limit,
+            tenant_id=tenant_id,
+        ):
+            for r in rows:
+                if agent_id and str(r.get("agent_id") or "") != agent_id:
+                    continue
+                p = r.get("payload_json") or {}
+                if isinstance(p, str):
+                    try:
+                        p = json.loads(p)
+                    except Exception:
+                        p = {}
+                features = r.get("features_json") or {}
+                if isinstance(features, str):
+                    try:
+                        features = json.loads(features)
+                    except Exception:
+                        features = {}
 
-    for idx, r in enumerate(collector_rows, start=2):
-        p = r.get("payload_json") or {}
-        if isinstance(p, str):
-            try:
-                p = json.loads(p)
-            except Exception:
-                p = {}
-        features = r.get("features_json") or {}
-        if isinstance(features, str):
-            try:
-                features = json.loads(features)
-            except Exception:
-                features = {}
+                mean_flight = p.get("mean_flight_time_ms") or features.get("mean_flight_time_ms") or ""
+                std_flight = p.get("std_flight_time_ms") or features.get("std_flight_time_ms") or ""
+                mean_dwell = p.get("mean_dwell_time_ms") or features.get("mean_dwell_time_ms") or ""
+                std_dwell = p.get("std_dwell_time_ms") or features.get("std_dwell_time_ms") or ""
+                speed_cpm = p.get("typing_speed_cpm") or features.get("typing_speed_cpm") or ""
+                backspace = p.get("backspace_ratio") or features.get("backspace_ratio") or ""
+                raw_timings = json.dumps(p.get("keystroke_timings") or [])
 
-        mean_flight = p.get("mean_flight_time_ms") or features.get("mean_flight_time_ms") or ""
-        std_flight = p.get("std_flight_time_ms") or features.get("std_flight_time_ms") or ""
-        mean_dwell = p.get("mean_dwell_time_ms") or features.get("mean_dwell_time_ms") or ""
-        std_dwell = p.get("std_dwell_time_ms") or features.get("std_dwell_time_ms") or ""
-        speed_cpm = p.get("typing_speed_cpm") or features.get("typing_speed_cpm") or ""
-        backspace = p.get("backspace_ratio") or features.get("backspace_ratio") or ""
-        raw_timings = json.dumps(p.get("keystroke_timings") or [])
+                ws.append(_safe_xlsx_row([
+                    r.get("username", ""),
+                    r.get("hostname", ""),
+                    r.get("agent_id", ""),
+                    _format_timestamp(r.get("collector_collected_at") or r.get("received_at")),
+                    mean_flight,
+                    std_flight,
+                    mean_dwell,
+                    std_dwell,
+                    speed_cpm,
+                    backspace,
+                    raw_timings,
+                ]))
 
-        ws.append([
-            r.get("username", ""),
-            r.get("hostname", ""),
-            r.get("agent_id", ""),
-            _format_timestamp(r.get("collector_collected_at") or r.get("received_at")),
-            mean_flight,
-            std_flight,
-            mean_dwell,
-            std_dwell,
-            speed_cpm,
-            backspace,
-            raw_timings,
-        ])
-        is_even = (idx % 2 == 0)
-        for col_idx in range(1, len(headers) + 1):
-            c = ws.cell(row=idx, column=col_idx)
-            c.border = thin_border
-            c.alignment = left_align
-            if is_even:
-                c.fill = zebra_fill
-
-    for col in ws.columns:
-        col_letter = get_column_letter(col[0].column)
-        max_len = max(len(str(cell.value or "")) for cell in col[:100])
-        ws.column_dimensions[col_letter].width = min(max(max_len + 3, 14), 60)
-
+    if dest is not None:
+        wb.save(dest)
+        return dest
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
 
 
-def _stream_csv_keystrokes(storage, limit: int, username: str | None = None) -> Generator[str, None, None]:
+def _stream_csv_keystrokes(
+    storage,
+    limit: int,
+    username: str | None = None,
+    agent_id: str | None = None,
+    *,
+    tenant_id: str | None = None,
+) -> Generator[str, None, None]:
     """Generator yielding CSV rows dedicated to Keystroke Dynamics."""
     buffer = io.StringIO()
     writer = csv.writer(buffer)
@@ -1124,37 +1181,49 @@ def _stream_csv_keystrokes(storage, limit: int, username: str | None = None) -> 
     buffer.seek(0)
     buffer.truncate(0)
 
-    collector_rows = storage.list_collector_results(limit=limit, offset=0, collector="keystroke-collector", username=username) if hasattr(storage, "list_collector_results") else []
-    for r in collector_rows:
-        p = r.get("payload_json") or {}
-        if isinstance(p, str):
-            try:
-                p = json.loads(p)
-            except Exception:
-                p = {}
-        features = r.get("features_json") or {}
-        if isinstance(features, str):
-            try:
-                features = json.loads(features)
-            except Exception:
-                features = {}
+    if not hasattr(storage, "list_collector_results"):
+        return
 
-        writer.writerow([
-            r.get("username", ""),
-            r.get("hostname", ""),
-            r.get("agent_id", ""),
-            _format_timestamp(r.get("collector_collected_at") or r.get("received_at")),
-            p.get("mean_flight_time_ms") or features.get("mean_flight_time_ms") or "",
-            p.get("std_flight_time_ms") or features.get("std_flight_time_ms") or "",
-            p.get("mean_dwell_time_ms") or features.get("mean_dwell_time_ms") or "",
-            p.get("std_dwell_time_ms") or features.get("std_dwell_time_ms") or "",
-            p.get("typing_speed_cpm") or features.get("typing_speed_cpm") or "",
-            p.get("backspace_ratio") or features.get("backspace_ratio") or "",
-            json.dumps(p.get("keystroke_timings") or []),
-        ])
-        yield buffer.getvalue()
-        buffer.seek(0)
-        buffer.truncate(0)
+    for collector_rows in _iter_chunked_rows(
+        storage,
+        lambda b_lim, off: storage.list_collector_results(
+            limit=b_lim, offset=off, collector="keystroke-collector", username=username
+        ),
+        limit,
+        tenant_id=tenant_id,
+    ):
+        for r in collector_rows:
+            if agent_id and str(r.get("agent_id") or "") != agent_id:
+                continue
+            p = r.get("payload_json") or {}
+            if isinstance(p, str):
+                try:
+                    p = json.loads(p)
+                except Exception:
+                    p = {}
+            features = r.get("features_json") or {}
+            if isinstance(features, str):
+                try:
+                    features = json.loads(features)
+                except Exception:
+                    features = {}
+
+            writer.writerow(_safe_csv_row([
+                r.get("username", ""),
+                r.get("hostname", ""),
+                r.get("agent_id", ""),
+                _format_timestamp(r.get("collector_collected_at") or r.get("received_at")),
+                p.get("mean_flight_time_ms") or features.get("mean_flight_time_ms") or "",
+                p.get("std_flight_time_ms") or features.get("std_flight_time_ms") or "",
+                p.get("mean_dwell_time_ms") or features.get("mean_dwell_time_ms") or "",
+                p.get("std_dwell_time_ms") or features.get("std_dwell_time_ms") or "",
+                p.get("typing_speed_cpm") or features.get("typing_speed_cpm") or "",
+                p.get("backspace_ratio") or features.get("backspace_ratio") or "",
+                json.dumps(p.get("keystroke_timings") or []),
+            ]))
+            yield buffer.getvalue()
+            buffer.seek(0)
+            buffer.truncate(0)
 
 
 @router.get("/v1/export/features")
@@ -1200,22 +1269,26 @@ async def export_features(
 
     if export_format == "xlsx":
         try:
-            excel_bytes = await anyio.to_thread.run_sync(
-                lambda: _build_excel_features(storage, filters, bounded_limit)
+            from starlette.background import BackgroundTask
+            from server.api.v1.exports import file_download_response
+            from server.services import export_engine as engine
+
+            spill = engine.exports_dir() / f"export_features_{timestamp_str}_{uuid.uuid4().hex[:8]}.xlsx"
+            await anyio.to_thread.run_sync(
+                lambda: _build_excel_features(
+                    storage, filters, bounded_limit, tenant_id=operator.tenant_id, dest=str(spill)
+                )
             )
             filename = f"insiedr_features_{timestamp_str}.xlsx"
-            return Response(
-                content=excel_bytes,
-                media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                headers={
-                    "Content-Disposition": f'attachment; filename="{filename}"',
-                    "Cache-Control": "no-cache",
-                },
+            response = file_download_response(
+                spill, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", filename, None
             )
+            response.background = BackgroundTask(lambda: spill.unlink(missing_ok=True))
+            return response
         except Exception as exc:
             return JSONResponse({"ok": False, "error": f"Failed to generate Excel features: {exc}"}, status_code=500)
     else:
-        generator = _stream_csv_features(storage, filters, bounded_limit)
+        generator = _stream_csv_features(storage, filters, bounded_limit, tenant_id=operator.tenant_id)
         filename = f"insiedr_features_{timestamp_str}.csv"
         return StreamingResponse(
             generator,
@@ -1259,22 +1332,29 @@ async def export_keystrokes(
 
     if export_format == "xlsx":
         try:
-            excel_bytes = await anyio.to_thread.run_sync(
-                lambda: _build_excel_keystrokes(storage, bounded_limit, username=username, agent_id=agent_id)
+            from starlette.background import BackgroundTask
+            from server.api.v1.exports import file_download_response
+            from server.services import export_engine as engine
+
+            spill = engine.exports_dir() / f"export_keystrokes_{timestamp_str}_{uuid.uuid4().hex[:8]}.xlsx"
+            await anyio.to_thread.run_sync(
+                lambda: _build_excel_keystrokes(
+                    storage, bounded_limit, username=username, agent_id=agent_id,
+                    tenant_id=operator.tenant_id, dest=str(spill),
+                )
             )
             filename = f"insiedr_keystroke_biometrics_{timestamp_str}.xlsx"
-            return Response(
-                content=excel_bytes,
-                media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                headers={
-                    "Content-Disposition": f'attachment; filename="{filename}"',
-                    "Cache-Control": "no-cache",
-                },
+            response = file_download_response(
+                spill, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", filename, None
             )
+            response.background = BackgroundTask(lambda: spill.unlink(missing_ok=True))
+            return response
         except Exception as exc:
             return JSONResponse({"ok": False, "error": f"Failed to generate Excel keystrokes: {exc}"}, status_code=500)
     else:
-        generator = _stream_csv_keystrokes(storage, bounded_limit, username=username)
+        generator = _stream_csv_keystrokes(
+            storage, bounded_limit, username=username, agent_id=agent_id, tenant_id=operator.tenant_id
+        )
         filename = f"insiedr_keystroke_biometrics_{timestamp_str}.csv"
         return StreamingResponse(
             generator,
@@ -1461,6 +1541,8 @@ def _stream_csv_collector_dataset(
     collector: str,
     filters: dict[str, Any],
     limit: int,
+    *,
+    tenant_id: str | None = None,
 ) -> Generator[str, None, None]:
     """Stream CSV rows for a specific collector with dynamic column unrolling.
     
@@ -1487,6 +1569,7 @@ def _stream_csv_collector_dataset(
     # records merged with known collector features, avoiding disk spooling entirely.
     sample_limit = min(limit, 2500)
     prefetched_rows: list[tuple[list[str], dict[str, Any]]] = []
+    agent_tenants = _agent_tenant_lookup(storage) if tenant_id else {}
     offset = 0
 
     while offset < sample_limit:
@@ -1495,6 +1578,8 @@ def _stream_csv_collector_dataset(
         if not rows:
             break
         for record in rows:
+            if tenant_id and not _row_belongs_to_tenant(record, tenant_id, agent_tenants):
+                continue
             payload = _resolve_collector_payload(record, collector)
             flat = flatten_collector_payload(payload)
             columns.update(flat.keys())
@@ -1520,7 +1605,7 @@ def _stream_csv_collector_dataset(
 
     # Stream the prefetched sample batch
     for index, (base, flat) in enumerate(prefetched_rows):
-        writer.writerow(base + [flat.get(column, "") for column in feature_columns])
+        writer.writerow(_safe_csv_row(base + [flat.get(column, "") for column in feature_columns]))
         if (index + 1) % 100 == 0:
             yield buffer.getvalue()
             buffer.seek(0)
@@ -1544,6 +1629,8 @@ def _stream_csv_collector_dataset(
             if not rows:
                 break
             for index, record in enumerate(rows):
+                if tenant_id and not _row_belongs_to_tenant(record, tenant_id, agent_tenants):
+                    continue
                 payload = _resolve_collector_payload(record, collector)
                 flat = flatten_collector_payload(payload)
                 base = [
@@ -1553,7 +1640,7 @@ def _stream_csv_collector_dataset(
                     record.get("agent_id") or "",
                     record.get("status") or "success",
                 ]
-                writer.writerow(base + [flat.get(column, "") for column in feature_columns])
+                writer.writerow(_safe_csv_row(base + [flat.get(column, "") for column in feature_columns]))
                 if (index + 1) % 100 == 0:
                     yield buffer.getvalue()
                     buffer.seek(0)
@@ -1708,7 +1795,9 @@ async def export_collector_dataset(
         filters["end_time"] = end_iso
 
     filename = _build_collector_filename(collector, start_date, end_date, username)
-    generator = _stream_csv_collector_dataset(storage, collector.strip(), filters, bounded_limit)
+    generator = _stream_csv_collector_dataset(
+        storage, collector.strip(), filters, bounded_limit, tenant_id=operator.tenant_id
+    )
 
     return StreamingResponse(
         generator,

@@ -6,6 +6,7 @@ import { FOCUS_RING_CLASS } from '../../styles/monochrome';
 import type { EventQueryState, FacetsResponse, SearchScope } from './event.types';
 
 export interface FilterBuilderProps {
+  allowPayload?: boolean;
   queryState: EventQueryState;
   facets: FacetsResponse | undefined;
   onPatchFilters: (patch: Partial<EventQueryState['filters']>) => void;
@@ -31,6 +32,7 @@ export const FilterBuilder: React.FC<FilterBuilderProps> = ({
   facets,
   onPatchFilters,
   onChangeSearch,
+  allowPayload = false,
   onChangeScope,
   onReset,
 }) => {
@@ -154,7 +156,7 @@ export const FilterBuilder: React.FC<FilterBuilderProps> = ({
             className="w-full"
           >
             <option value="metadata">Scope: Metadata</option>
-            <option value="payload">Scope: Full Payload</option>
+            {allowPayload && <option value="payload">Scope: Full Payload</option>}
           </Select>
         </div>
 

@@ -395,3 +395,89 @@ def test_export_directory_falls_back_when_not_writable(monkeypatch, tmp_path):
     engine._dir_cache.clear()
     assert engine.exports_dir() == (tmp_path / "dlq" / "exports").resolve()
     engine._dir_cache.clear()
+
+
+def test_export_sanitizes_spreadsheet_formulas_and_enforces_feature_tenant_isolation(monkeypatch):
+    import openpyxl
+    from fastapi.testclient import TestClient
+    from server.app import create_app
+
+    # 1. Formula injection neutralization while preserving numeric scalars and plain negative numbers
+    assert engine.sanitize_spreadsheet_cell("=CMD|'/C calc'!A0") == "'=CMD|'/C calc'!A0"
+    assert engine.sanitize_spreadsheet_cell("+1+cmd") == "'+1+cmd"
+    assert engine.sanitize_spreadsheet_cell("-@SUM(1,1)") == "'-@SUM(1,1)"
+    assert engine.sanitize_spreadsheet_cell("\t=1") == "'\t=1"
+    assert engine.sanitize_spreadsheet_cell("-42.5") == "-42.5"
+    assert engine.sanitize_spreadsheet_cell(50) == 50
+
+    csv_text = "".join(engine.iter_csv([[{
+        "event_id": "1",
+        "event_time": "2026-11-29T00:00:00Z",
+        "ingest_time": "2026-11-29T00:00:01Z",
+        "endpoint_id": "ep-1",
+        "hostname": "host-1",
+        "user_name": "=HYPERLINK(\"http://evil\")",
+        "event_type": "process-watcher",
+        "event_action": "spawn",
+        "severity": 70,
+        "process_name": "powershell.exe",
+        "file_path": "+cmd",
+        "dest_ip": None,
+        "status": "success",
+        "summary_preview": "@SUM(1+1)",
+        "file_hash": "",
+        "process_guid": "",
+        "usb_device_id": "",
+        "payload_id": "p-1",
+    }]], include_payload=False))
+    parsed_rows = list(csv.reader(io.StringIO(csv_text)))
+    row = dict(zip(parsed_rows[0], parsed_rows[1]))
+    assert row["user_name"].startswith("'=")
+    assert row["file_path"] == "'+cmd"
+    assert row["summary_preview"] == "'@SUM(1+1)"
+    assert row["severity"] == "70"
+
+    # 2. /api/v1/export/features.xlsx isolates cross-tenant rows and neutralizes cells
+    class MultiTenantFeatureStorage:
+        def list_agents(self, limit=5000, offset=0):
+            return [
+                {"agent_id": "ep-alpha", "tenant_id": "tenant-alpha"},
+                {"agent_id": "ep-beta", "tenant_id": "tenant-beta"},
+            ]
+
+        def list_normalized_features(self, limit=1000, offset=0, **kwargs):
+            return [
+                {
+                    "id": 1,
+                    "payload_id": "p-a",
+                    "agent_id": "ep-alpha",
+                    "username": "=evil",
+                    "hostname": "host-a",
+                    "collector": "process",
+                    "feature_name": "spawn_count",
+                    "feature_value_numeric": 3,
+                    "source_quality": "high",
+                },
+                {
+                    "id": 2,
+                    "payload_id": "p-b",
+                    "agent_id": "ep-beta",
+                    "username": "secret-beta-user",
+                    "hostname": "host-b",
+                    "collector": "process",
+                    "feature_name": "spawn_count",
+                    "feature_value_numeric": 9,
+                    "source_quality": "high",
+                },
+            ]
+
+    monkeypatch.setenv("INSIEDR_DEFAULT_TENANT_ID", "tenant-alpha")
+    client = TestClient(create_app(storage=MultiTenantFeatureStorage(), apply_migrations=False))
+    res = client.get("/api/v1/export/features.xlsx")
+    assert res.status_code == 200
+    wb = openpyxl.load_workbook(io.BytesIO(res.content), read_only=True)
+    vals = list(wb["Normalized_Features"].iter_rows(values_only=True))
+    assert len(vals) == 2
+    assert vals[1][4] == "'=evil"
+    assert vals[1][8] == 3
+    assert [r[4] for r in vals[1:]] == ["'=evil"]

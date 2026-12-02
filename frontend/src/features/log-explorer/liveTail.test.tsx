@@ -2,7 +2,7 @@ import { act, renderHook } from '@testing-library/react';
 import { QueryClient, QueryClientProvider, type InfiniteData } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fetchEventsTail } from '../../services/api.client';
+import { ApiError, fetchEventsTail } from '../../services/api.client';
 import type { EventSearchResponse, EventTailResponse, SecurityEvent } from '../../types/soc';
 import { DEFAULT_QUERY_STATE } from './filterParams';
 import {
@@ -134,5 +134,13 @@ describe('useLiveTail', () => {
     qc.setQueryData(key, data([page([ev(1, 10, '2026-11-28T10:00:01Z')]), page([ev(0, 9, '2026-11-28T10:00:00Z')])]));
     await expect(result.current()).resolves.toBe(false);
     expect(fetchEventsTail).toHaveBeenCalledTimes(2);
+  });
+
+  it('defers quietly without falling back to full search on HTTP 429 rate limits', async () => {
+    qc.setQueryData(key, data([page([ev(1, 10, '2026-11-28T10:00:01Z')], 10)]));
+    const { result } = renderHook(() => useLiveTail(DEFAULT_QUERY_STATE), { wrapper });
+
+    vi.mocked(fetchEventsTail).mockRejectedValueOnce(new ApiError('busy', 429, 'QUERY_ADMISSION_THROTTLED', 2));
+    await expect(result.current()).resolves.toBe(true);
   });
 });

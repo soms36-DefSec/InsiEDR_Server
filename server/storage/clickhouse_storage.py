@@ -790,10 +790,14 @@ class ClickHouseStorage:
 
             # Check for tamper alert
             if collector_name == "tamper" or status == "critical":
+                is_tamper = collector_name == "tamper"
                 risk_count = risk_seen_counts.get(collector_name, 0)
                 risk_seen_counts[collector_name] = risk_count + 1
                 risk_suffix = f"{payload_id}:risk:{collector_name}:{risk_count}" if risk_count > 0 else f"{payload_id}:risk:{collector_name}"
                 risk_id = str(uuid.uuid5(uuid.NAMESPACE_OID, risk_suffix))
+                sig_payload = {"collector": collector_name, "hostname": cr.get("hostname")}
+                if is_tamper:
+                    sig_payload["tamper_detector"] = {"is_anomaly": True}
                 risk_rows.append({
                     "id": risk_id,
                     "payload_id": str(payload_id),
@@ -801,8 +805,12 @@ class ClickHouseStorage:
                     "username": username_val,
                     "risk_score": 100.0,
                     "risk_level": "critical",
-                    "correlated_signals_json": _json_str({"collector": collector_name, "hostname": cr.get("hostname")}),
-                    "summary": f"Agent Tamper Alert: Forced termination or tampering detected on {cr.get('hostname')}.",
+                    "correlated_signals_json": _json_str(sig_payload),
+                    "summary": (
+                        f"Agent Tamper Alert: Forced termination or tampering detected on {cr.get('hostname')}."
+                        if is_tamper
+                        else f"Critical Telemetry Alert ({collector_name}) detected on {cr.get('hostname')}."
+                    ),
                     "created_at": col_collected_dt,
                 })
 

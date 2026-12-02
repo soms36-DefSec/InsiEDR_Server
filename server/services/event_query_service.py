@@ -330,6 +330,8 @@ class EventQueryService:
         self,
         principal: DashboardPrincipal,
         req: EventSearchRequest,
+        *,
+        query_id: str | None = None,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
         plan = compile_search_plan(principal, req)
@@ -375,7 +377,9 @@ class EventQueryService:
             key = self._live_key("search", principal, plan, backend=decision.backend, window=window)
             shared, status = live_search_cache.get_or_compute(
                 key,
-                lambda: self._execute_search(plan, watermark, snapshot_seq, None, fkey, t0, decision, rstatus),
+                lambda: self._execute_search(
+                    plan, watermark, snapshot_seq, None, fkey, t0, decision, rstatus, query_id=query_id
+                ),
                 generation=generation,
             )
             return self._personalize_live_page(shared, status, fkey, tenant_id, t0)
@@ -400,7 +404,9 @@ class EventQueryService:
         if cached is not None:
             return cached
 
-        response = self._execute_search(plan, watermark, snapshot_seq, cursor_pos, fkey, t0, decision, rstatus)
+        response = self._execute_search(
+            plan, watermark, snapshot_seq, cursor_pos, fkey, t0, decision, rstatus, query_id=query_id
+        )
         ttl = 30.0 if plan["cursor"] or plan["snapshot"] else 3.0
         api_cache.set(cache_key, response, ttl=ttl)
         return response
@@ -438,11 +444,13 @@ class EventQueryService:
         t0: float,
         decision: router.RouteDecision,
         rstatus: router.ReplicationStatus,
+        *,
+        query_id: str | None = None,
     ) -> dict[str, Any]:
         tenant_id = plan["tenant_id"]
         latest_seq = int(watermark["ingest_seq"])
         backend = decision.backend
-        with query_scheduler.admit(plan["workload"], storage=self.storage) as (policy, qid):
+        with query_scheduler.admit(plan["workload"], storage=self.storage, query_id=query_id) as (policy, qid):
             if backend == router.CH:
                 try:
                     items, has_more, partial = self._search_clickhouse(
@@ -965,6 +973,8 @@ class EventQueryService:
         req: EventSearchRequest,
         after_seq: int,
         limit: int = 200,
+        *,
+        query_id: str | None = None,
     ) -> dict[str, Any]:
         """Rows committed after ``after_seq`` in ingest order, for the dashboard's live prepend.
 
@@ -980,7 +990,7 @@ class EventQueryService:
         key = self._live_key("tail", principal, plan, backend=router.PG, after=after, limit=lim)
         shared, status = live_tail_cache.get_or_compute(
             key,
-            lambda: self._tail_uncached(plan, after, lim, t0),
+            lambda: self._tail_uncached(plan, after, lim, t0, query_id=query_id),
             generation=announced_generation(tenant_id),
         )
         meta = dict(shared["meta"])
@@ -990,14 +1000,14 @@ class EventQueryService:
         return {**shared, "meta": meta}
 
     def _tail_uncached(
-        self, plan: dict[str, Any], after: int, lim: int, t0: float
+        self, plan: dict[str, Any], after: int, lim: int, t0: float, *, query_id: str | None = None
     ) -> dict[str, Any]:
         tenant_id = plan["tenant_id"]
         watermark = live_watermarks.peek_committed(self.storage, tenant_id)
 
         pg = getattr(self.storage, "pg", self.storage)
         rows: list[dict[str, Any]] = []
-        with query_scheduler.admit("recent_endpoint_search", storage=self.storage):
+        with query_scheduler.admit("recent_endpoint_search", storage=self.storage, query_id=query_id):
             with pg.connection() as conn, closing(conn.cursor()) as cur:
                 is_sqlite = _is_sqlite_cursor(cur)
                 schema = _collector_results_schema(pg, cur, is_sqlite)
@@ -1423,10 +1433,12 @@ class EventQueryService:
         api_cache.set(cache_key, value, ttl=15.0)
         return value
 
-    def get_histogram(self, principal: DashboardPrincipal, req: EventAggregateRequest) -> dict[str, Any]:
+    def get_histogram(
+        self, principal: DashboardPrincipal, req: EventAggregateRequest, *, query_id: str | None = None
+    ) -> dict[str, Any]:
         plan = compile_search_plan(principal, req)
         return self._aggregate(
-            "histogram", principal, plan, lambda decision, rstatus: self._histogram_routed(plan, decision)
+            "histogram", principal, plan, lambda decision, rstatus: self._histogram_routed(plan, decision, query_id=query_id)
         )
 
     @staticmethod
@@ -1443,11 +1455,11 @@ class EventQueryService:
         return "1d"
 
     def _histogram_routed(
-        self, plan: dict[str, Any], decision: router.RouteDecision
+        self, plan: dict[str, Any], decision: router.RouteDecision, *, query_id: str | None = None
     ) -> tuple[dict[str, Any], str, router.RouteDecision]:
         interval = self._histogram_interval(plan)
         backend = decision.backend
-        with query_scheduler.admit("dashboard_aggregate", storage=self.storage) as (policy, qid):
+        with query_scheduler.admit("dashboard_aggregate", storage=self.storage, query_id=query_id) as (policy, qid):
             try:
                 if backend == router.CH:
                     buckets = self._histogram_clickhouse(
@@ -1684,20 +1696,22 @@ class EventQueryService:
 
     # ------------------------------------------------------------------ facets
 
-    def get_facets(self, principal: DashboardPrincipal, req: EventAggregateRequest) -> dict[str, Any]:
+    def get_facets(
+        self, principal: DashboardPrincipal, req: EventAggregateRequest, *, query_id: str | None = None
+    ) -> dict[str, Any]:
         plan = compile_search_plan(principal, req)
         return self._aggregate(
-            "facets", principal, plan, lambda decision, rstatus: self._facets_routed(plan, decision)
+            "facets", principal, plan, lambda decision, rstatus: self._facets_routed(plan, decision, query_id=query_id)
         )
 
     _FACET_LIMITS = {"event_types": 20, "hostnames": 15, "users": 15, "statuses": 10, "processes": 15}
 
     def _facets_routed(
-        self, plan: dict[str, Any], decision: router.RouteDecision
+        self, plan: dict[str, Any], decision: router.RouteDecision, *, query_id: str | None = None
     ) -> tuple[dict[str, Any], str, router.RouteDecision]:
         backend = decision.backend
         approximate = False
-        with query_scheduler.admit("dashboard_aggregate", storage=self.storage) as (policy, qid):
+        with query_scheduler.admit("dashboard_aggregate", storage=self.storage, query_id=query_id) as (policy, qid):
             try:
                 if backend == router.CH:
                     body = self._facets_clickhouse(plan, policy.max_execution_time, policy.max_threads, qid)

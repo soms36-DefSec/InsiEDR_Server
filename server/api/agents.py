@@ -37,7 +37,7 @@ def _sync_queue_task(
     from shared.crypto_utils import sign_hmac_sha256
 
     task_id = str(uuid.uuid4())
-    params_str = json.dumps(params or {}, separators=(",", ":"))
+    params_str = json.dumps(params or {}, sort_keys=True, separators=(",", ":"))
     payload = f"{task_id}:{command}:{params_str}".encode("utf-8")
 
     signature = None
@@ -110,6 +110,56 @@ async def get_agents(
         if normalize_tenant_id(a.get("tenant_id") or config.agent_tenants.get(str(a.get("agent_id") or ""), DEFAULT_TENANT_ID)) == operator.tenant_id
     ]
     return {"ok": True, "agents": scoped}
+
+
+@router.get("/agents/tamper-alerts")
+@router.get("/v1/agents/tamper-alerts")
+async def get_tamper_alerts(
+    limit: int = Query(50, ge=1, le=500),
+    storage=Depends(get_storage),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
+):
+    """Returns recent risk events where tamper_detector fired."""
+    if storage is None:
+        return JSONResponse({"ok": False, "error": "storage is not configured", "alerts": []}, status_code=503)
+
+    try:
+        risk_events = await anyio.to_thread.run_sync(
+            lambda: storage.list_risk_events(limit=500, offset=0)
+        ) if hasattr(storage, "list_risk_events") else []
+
+        tamper_alerts = []
+        for ev in risk_events:
+            try:
+                signals = ev.get("correlated_signals_json")
+                if isinstance(signals, str):
+                    signals = json.loads(signals)
+                elif signals is None:
+                    signals = {}
+
+                if signals.get("tamper_detector", {}).get("is_anomaly") is True:
+                    level = (ev.get("risk_level") or "").upper()
+                    if not level or level in ["NONE", "INFO"]:
+                        score = float(ev.get("risk_score") or 0.0)
+                        if score >= 90.0:
+                            level = "CRITICAL"
+                        elif score >= 70.0:
+                            level = "HIGH"
+                        elif score >= 40.0:
+                            level = "MEDIUM"
+                        else:
+                            level = "LOW"
+                    ev["risk_level"] = level
+                    tamper_alerts.append(ev)
+            except Exception:
+                continue
+
+            if len(tamper_alerts) >= limit:
+                break
+
+        return {"ok": True, "alerts": tamper_alerts}
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e), "alerts": []}, status_code=500)
 
 
 @router.get("/agents/{agent_id}")
@@ -653,6 +703,156 @@ async def rollback_agent_files(
     }
 
 
+@router.post("/agents/{agent_id}/diagnostics")
+@router.post("/v1/agents/{agent_id}/diagnostics")
+async def request_agent_diagnostics(
+    agent_id: str,
+    request: Request,
+    storage=Depends(get_storage),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
+):
+    """Queue redacted sensor diagnostics export task on the endpoint."""
+    if storage is None:
+        return JSONResponse({"ok": False, "error": "storage is not configured"}, status_code=503)
+
+    task_id = await _queue_task_with_audit(
+        storage=storage,
+        agent_id=agent_id,
+        command="export_diagnostics",
+        params={},
+        operator=operator,
+        request=request,
+    )
+
+    try:
+        dispatch_agent_event({
+            "event_type": "task_queued",
+            "agent_id": agent_id,
+            "task_id": task_id,
+            "command": "export_diagnostics",
+        })
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "agent_id": agent_id,
+        "task_id": task_id,
+        "command": "export_diagnostics",
+        "status": "queued",
+    }
+
+
+@router.post("/agents/{agent_id}/policy")
+@router.post("/v1/agents/{agent_id}/policy")
+async def push_agent_signed_policy(
+    agent_id: str,
+    request: Request,
+    storage=Depends(get_storage),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
+):
+    """Queue an HMAC-signed PolicyMatrix update task for the endpoint."""
+    if storage is None:
+        return JSONResponse({"ok": False, "error": "storage is not configured"}, status_code=503)
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+
+    policy_matrix = body.get("policy_matrix") if isinstance(body, dict) else None
+    if not isinstance(policy_matrix, dict) or not policy_matrix.get("policy_version"):
+        return JSONResponse({"ok": False, "error": "A valid 'policy_matrix' object with 'policy_version' is required"}, status_code=400)
+
+    task_params = {"policy_matrix": policy_matrix}
+    task_id = await _queue_task_with_audit(
+        storage=storage,
+        agent_id=agent_id,
+        command="apply_signed_policy",
+        params=task_params,
+        operator=operator,
+        request=request,
+    )
+
+    try:
+        dispatch_agent_event({
+            "event_type": "task_queued",
+            "agent_id": agent_id,
+            "task_id": task_id,
+            "command": "apply_signed_policy",
+        })
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "agent_id": agent_id,
+        "task_id": task_id,
+        "command": "apply_signed_policy",
+        "status": "queued",
+    }
+
+
+@router.post("/agents/{agent_id}/runtime-config")
+@router.post("/v1/agents/{agent_id}/runtime-config")
+async def push_agent_runtime_config(
+    agent_id: str,
+    request: Request,
+    storage=Depends(get_storage),
+    operator: DashboardPrincipal = Depends(dashboard_principal),
+):
+    """Queue a signed runtime configuration update (USB policy, keystrokes, redaction, autonomous containment)."""
+    if storage is None:
+        return JSONResponse({"ok": False, "error": "storage is not configured"}, status_code=503)
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "JSON object body required"}, status_code=400)
+
+    allowed_keys = (
+        "approved_usb_ids",
+        "keystroke_biometrics_enabled",
+        "autonomous_containment_enabled",
+        "redact_command_lines",
+    )
+    task_params = {k: body[k] for k in allowed_keys if k in body}
+    if not task_params:
+        return JSONResponse(
+            {"ok": False, "error": f"At least one runtime config field required: {', '.join(allowed_keys)}"},
+            status_code=400,
+        )
+
+    task_id = await _queue_task_with_audit(
+        storage=storage,
+        agent_id=agent_id,
+        command="update_runtime_config",
+        params=task_params,
+        operator=operator,
+        request=request,
+    )
+
+    try:
+        dispatch_agent_event({
+            "event_type": "task_queued",
+            "agent_id": agent_id,
+            "task_id": task_id,
+            "command": "update_runtime_config",
+        })
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "agent_id": agent_id,
+        "task_id": task_id,
+        "command": "update_runtime_config",
+        "status": "queued",
+    }
+
+
 @router.get("/agents/{agent_id}/tasks")
 @router.get("/v1/agents/{agent_id}/tasks")
 async def get_agent_tasks(
@@ -676,58 +876,3 @@ async def get_agent_tasks(
         "agent_id": agent_id,
         "tasks": tasks,
     }
-
-
-# --------------------------------------------------------------------------
-# Tamper Alerts
-# --------------------------------------------------------------------------
-
-
-@router.get("/agents/tamper-alerts")
-@router.get("/v1/agents/tamper-alerts")
-async def get_tamper_alerts(
-    limit: int = Query(50, ge=1, le=500),
-    storage=Depends(get_storage),
-    operator: DashboardPrincipal = Depends(dashboard_principal),
-):
-    """Returns recent risk events where tamper_detector fired."""
-    if storage is None:
-        return JSONResponse({"ok": False, "error": "storage is not configured", "alerts": []}, status_code=503)
-
-    try:
-        risk_events = await anyio.to_thread.run_sync(
-            lambda: storage.list_risk_events(limit=500, offset=0)
-        ) if hasattr(storage, "list_risk_events") else []
-
-        tamper_alerts = []
-        for ev in risk_events:
-            try:
-                signals = ev.get("correlated_signals_json")
-                if isinstance(signals, str):
-                    signals = json.loads(signals)
-                elif signals is None:
-                    signals = {}
-
-                if signals.get("tamper_detector", {}).get("is_anomaly") is True:
-                    level = (ev.get("risk_level") or "").upper()
-                    if not level or level in ["NONE", "INFO"]:
-                        score = float(ev.get("risk_score") or 0.0)
-                        if score >= 90.0:
-                            level = "CRITICAL"
-                        elif score >= 70.0:
-                            level = "HIGH"
-                        elif score >= 40.0:
-                            level = "MEDIUM"
-                        else:
-                            level = "LOW"
-                    ev["risk_level"] = level
-                    tamper_alerts.append(ev)
-            except Exception:
-                continue
-
-            if len(tamper_alerts) >= limit:
-                break
-
-        return {"ok": True, "alerts": tamper_alerts}
-    except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e), "alerts": []}, status_code=500)
