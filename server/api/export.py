@@ -454,8 +454,8 @@ def _resolve_decrypted_payload(row: dict[str, Any]) -> dict[str, Any] | None:
                 plugin = registry.get(scheme)
                 if plugin and hasattr(plugin, "decrypt"):
                     plaintext_bytes = plugin.decrypt(envelope)
-                    from shared.protocol import parse_json_bytes
-                    resolved = parse_json_bytes(plaintext_bytes)
+                    from server.crypto.stored_payload import decode_stored_payload
+                    resolved = decode_stored_payload(plaintext_bytes, envelope)
                     row["_export_decrypted_payload"] = resolved
                     return resolved
             except Exception:

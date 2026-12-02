@@ -15,6 +15,13 @@ const FORMATS: Array<{ value: ExportFormat; label: string; hint: string }> = [
   { value: 'xlsx', label: 'XLSX', hint: 'Excel workbook' },
 ];
 
+// Streaming endpoints for the ML team; the server requires exports:read.
+const ML_DATASETS = [
+  { label: 'Training data (CSV)', href: '/api/v1/export/training-dataset.csv?days=30' },
+  { label: 'Training data (JSONL)', href: '/api/v1/export/training-dataset.json?days=30' },
+  { label: 'Features (CSV)', href: '/api/v1/export/features.csv' },
+];
+
 const ROW_LIMITS = [10_000, 100_000, 1_000_000];
 
 function isActive(job: ExportStatusResponse): boolean {
@@ -222,6 +229,21 @@ export const ExportMenu: React.FC<ExportMenuProps> = ({ queryState, canCreate = 
           )}
 
           </>}
+          <div className="mt-3 border-t border-slate-200 pt-2" data-testid="export-ml-datasets">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">ML datasets · last 30 days</span>
+            <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1">
+              {ML_DATASETS.map((dataset) => (
+                <a
+                  key={dataset.href}
+                  href={dataset.href}
+                  download
+                  className={`text-xs font-medium text-violet-900 underline ${FOCUS_RING_CLASS}`}
+                >
+                  {dataset.label}
+                </a>
+              ))}
+            </div>
+          </div>
           <div className="mt-3 border-t border-slate-200 pt-2">
             <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Recent exports</span>
             {jobs.length === 0 ? (

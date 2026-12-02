@@ -19,7 +19,7 @@ export function LoginPage({ unavailable, checking, retry }: { unavailable: boole
     setError('');
     try {
       await client.cancelQueries({ queryKey: ['operator-session'] });
-      const session = await requestSession('POST', key);
+      const session = await requestSession('POST', key, undefined, username.trim());
       if (!session.authenticated) throw new Error('Sign-in was unsuccessful.');
       form.reset();
       client.removeQueries({ predicate: query => query.queryKey[0] !== 'operator-session' });
@@ -68,7 +68,7 @@ export function LoginPage({ unavailable, checking, retry }: { unavailable: boole
             Securing critical<br />infrastructure
           </h1>
           <p className="mt-2 text-xs font-medium tracking-wide text-zinc-500">
-            Insider threat intelligence
+            Insider Intelligence and Response
           </p>
         </div>
       </section>
@@ -106,12 +106,12 @@ export function LoginPage({ unavailable, checking, retry }: { unavailable: boole
               required
               maxLength={4096}
               autoComplete="current-password"
-              placeholder="Enter operator key"
+              placeholder="Enter your password"
               className="w-full py-2.5 text-sm text-zinc-900 outline-none"
             />
             <button
               type="button"
-              aria-label={visible ? 'Hide key' : 'Show key'}
+              aria-label={visible ? 'Hide password' : 'Show password'}
               onClick={() => setVisible(!visible)}
               className="ml-2 text-zinc-400 hover:text-zinc-700"
             >

@@ -23,13 +23,13 @@ it('restores the original deep link after cookie-session authentication', async 
       roles: ['auditor'], permissions: ['events:read'] }));
   vi.stubGlobal('fetch', fetch);
   openExplorer();
-  const input = await screen.findByLabelText('Operator key');
+  const input = await screen.findByLabelText('Password');
   expect(window.location.pathname).toBe('/dashboard/login');
   fireEvent.change(input, { target: { value: 'test-key' } });
   fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
   await screen.findByText('case-review');
   expect(fetch).toHaveBeenCalledWith('/api/auth/session', expect.objectContaining({
-    method: 'POST', body: JSON.stringify({ operator_key: 'test-key' }),
+    method: 'POST', body: JSON.stringify({ username: 'admin', operator_key: 'test-key' }),
   }));
   expect(window.location.href).toContain('/dashboard/log-explorer?host=alpha#detail');
 });

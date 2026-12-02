@@ -13,7 +13,8 @@ from starlette.requests import HTTPConnection
 
 from server.config import config
 from server.api.errors import AuthenticationError, ForbiddenError
-from server.api.operator_sessions import COOKIE_NAME, resolve_session
+from server.api.operator_sessions import COOKIE_NAME, resolve_session, resolve_user_session
+from server.security import accounts
 from server.security.rbac import expand_permissions, has_permission as rbac_has_permission
 from server.security.tenant_scope import DEFAULT_TENANT_ID, deterministic_analyst_id
 
@@ -197,6 +198,9 @@ ROUTE_PERMISSIONS = {
     "cancel_or_delete_export": "exports:create",
     "create_investigation_case": "cases:write",
     "attach_event_to_case": "cases:write",
+    "list_dashboard_users": "admin",
+    "create_dashboard_user": "admin",
+    "delete_dashboard_user": "admin",
 }
 MODULE_READ_PERMISSIONS = {"server.api.export": "exports:read", "server.api.v1.exports": "exports:read"}
 
@@ -222,6 +226,15 @@ def operator_for_key(key: str, client_ip: str | None) -> DashboardPrincipal | No
     )
 
 
+def operator_for_account(account: dict[str, Any], client_ip: str | None) -> DashboardPrincipal:
+    return DashboardPrincipal(
+        actor=account["username"],
+        tenant_id=config.default_tenant_id,
+        client_ip=client_ip,
+        roles=frozenset({account["role"]}),
+    )
+
+
 def resolve_operator(request: HTTPConnection) -> DashboardPrincipal | None:
     """Return the signed-in operator from X-Operator-Key / Bearer or the session cookie, else None."""
     client_ip = extract_client_ip(request)
@@ -230,7 +243,11 @@ def resolve_operator(request: HTTPConnection) -> DashboardPrincipal | None:
             tenant_id=config.default_tenant_id, client_ip=client_ip, roles=frozenset({"admin"}))
     key = _extract_token(request, specific_header="X-Operator-Key")
     if not key:
-        session = resolve_session(request.cookies.get(COOKIE_NAME))
+        cookie = request.cookies.get(COOKIE_NAME)
+        user = resolve_user_session(cookie, lambda name: accounts.get_account(get_storage(request), name))
+        if user:
+            return operator_for_account(user[0], client_ip)
+        session = resolve_session(cookie)
         key = session[0] if session else None
     return operator_for_key(key, client_ip) if key else None
 

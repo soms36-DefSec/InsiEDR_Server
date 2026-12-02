@@ -341,8 +341,8 @@ def telemetry_event_detail(storage, event_id: str) -> dict[str, Any] | None:
                             plugin = registry.get(scheme)
                             if plugin and hasattr(plugin, "decrypt"):
                                 plaintext_bytes = plugin.decrypt(envelope)
-                                from shared.protocol import parse_json_bytes
-                                decrypted_full = parse_json_bytes(plaintext_bytes)
+                                from server.crypto.stored_payload import decode_stored_payload
+                                decrypted_full = decode_stored_payload(plaintext_bytes, envelope)
                                 if isinstance(decrypted_full, dict):
                                     for col_item in decrypted_full.get("collectors", []):
                                         item_name = str(col_item.get("collector") or "").lower()

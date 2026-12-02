@@ -1,23 +1,33 @@
-"""Dashboard sign-in: GET / POST / DELETE /api/auth/session."""
+"""Dashboard sign-in (/api/auth/session) and accounts (/api/auth/users)."""
 from __future__ import annotations
 
 import threading
 import time
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from server.api.deps import (
     DashboardPrincipal,
+    dashboard_principal,
     extract_client_ip,
     get_storage,
     is_https_request,
+    operator_for_account,
     operator_for_key,
     resolve_operator,
 )
-from server.api.operator_sessions import COOKIE_NAME, SESSION_SECONDS, issue_session, resolve_session
+from server.api.operator_sessions import (
+    COOKIE_NAME,
+    SESSION_SECONDS,
+    issue_session,
+    issue_user_session,
+    resolve_session,
+    resolve_user_session,
+)
 from server.config import config
+from server.security import accounts
 from server.security.audit import record_audit_event
 
 router = APIRouter(prefix="/api/auth", tags=["Operator Authentication"])
@@ -29,7 +39,15 @@ _failures_lock = threading.Lock()
 
 
 class OperatorLoginRequest(BaseModel):
-    operator_key: str = Field(min_length=1, max_length=4096)
+    operator_key: str = Field(min_length=1, max_length=1024)
+    username: str | None = Field(default=None, max_length=64)
+
+
+class CreateUserRequest(BaseModel):
+    username: str = Field(min_length=3, max_length=32)
+    email: str = Field(min_length=3, max_length=254, pattern=r"^[^@\s]+@[^@\s]+$")
+    role: str
+    password: str = Field(min_length=1, max_length=1024)
 
 
 def _recent_failures(ip: str, *, add: bool = False) -> int:
@@ -61,13 +79,13 @@ def _session_body(principal: DashboardPrincipal, expires_at: int | None = None) 
     return body
 
 
-def _audit(request: Request, actor: str, action: str, outcome: str) -> None:
+def _audit(request: Request, actor: str, action: str, outcome: str, resource: str = "operator_session") -> None:
     record_audit_event(
         get_storage(request),
         tenant_id=config.default_tenant_id,
         actor=actor,
         action=action,
-        resource_type="operator_session",
+        resource_type=resource,
         outcome=outcome,
         ip_address=extract_client_ip(request),
     )
@@ -79,7 +97,9 @@ def get_operator_session(request: Request, response: Response):
     principal = resolve_operator(request)
     if principal is None:
         return {"authenticated": False, "auth_required": True}
-    session = resolve_session(request.cookies.get(COOKIE_NAME))
+    cookie = request.cookies.get(COOKIE_NAME)
+    session = resolve_session(cookie) or resolve_user_session(
+        cookie, lambda name: accounts.get_account(get_storage(request), name))
     return _session_body(principal, session[1] if session else None)
 
 
@@ -92,14 +112,23 @@ def create_operator_session(body: OperatorLoginRequest, request: Request):
             status_code=429,
             headers={"Retry-After": str(FAILURE_WINDOW_SECONDS)},
         )
-    principal = operator_for_key(body.operator_key, ip)
+    username = (body.username or "").strip().lower()
+    principal, cookie, expires_at = None, "", 0
+    if not username or username in accounts.RESERVED_USERNAMES:
+        principal = operator_for_key(body.operator_key, ip)
+        if principal:
+            cookie, expires_at = issue_session(body.operator_key)
+    else:
+        account = accounts.check_login(get_storage(request), username, body.operator_key)
+        if account:
+            principal = operator_for_account(account, ip)
+            cookie, expires_at = issue_user_session(account)
     if principal is None:
         _recent_failures(ip, add=True)
         _audit(request, "anonymous", "auth.login", "denied")
-        return JSONResponse({"detail": "Invalid operator key"}, status_code=401)
+        return JSONResponse({"detail": "Invalid username or password"}, status_code=401)
     with _failures_lock:
         _failures.pop(ip, None)
-    cookie, expires_at = issue_session(body.operator_key)
     _audit(request, principal.actor, "auth.login", "allowed")
     response = JSONResponse(_session_body(principal, expires_at), headers={"Cache-Control": "no-store"})
     response.set_cookie(
@@ -122,3 +151,38 @@ def delete_operator_session(request: Request):
     response = JSONResponse({"authenticated": False, "auth_required": config.operator_auth_enforced})
     response.delete_cookie(COOKIE_NAME, path="/")
     return response
+
+
+@router.get("/users")
+def list_dashboard_users(request: Request, operator: DashboardPrincipal = Depends(dashboard_principal)):
+    return {"items": accounts.list_accounts(get_storage(request))}
+
+
+@router.post("/users", status_code=201)
+def create_dashboard_user(
+    body: CreateUserRequest, request: Request, operator: DashboardPrincipal = Depends(dashboard_principal)
+):
+    username = body.username.strip().lower()
+    problem = accounts.password_problem(body.password)
+    if not accounts.USERNAME_RE.match(username) or username in accounts.RESERVED_USERNAMES:
+        problem = "Use 3-32 letters, digits, dots, dashes or underscores. 'admin' is reserved."
+    elif body.role not in accounts.ACCOUNT_ROLES:
+        problem = "Unknown role"
+    if problem:
+        return JSONResponse({"detail": problem}, status_code=422)
+    if not accounts.create_account(get_storage(request), username, body.email.strip(), body.role, body.password):
+        return JSONResponse({"detail": "That username already exists"}, status_code=409)
+    _audit(request, operator.actor, "users.create", "allowed", f"dashboard_user:{username}")
+    return {"username": username, "role": body.role}
+
+
+@router.delete("/users/{username}")
+def delete_dashboard_user(
+    username: str, request: Request, operator: DashboardPrincipal = Depends(dashboard_principal)
+):
+    if operator.actor == username:
+        return JSONResponse({"detail": "You cannot delete your own account"}, status_code=409)
+    if not accounts.delete_account(get_storage(request), username):
+        return JSONResponse({"detail": "No such account"}, status_code=404)
+    _audit(request, operator.actor, "users.delete", "allowed", f"dashboard_user:{username}")
+    return {"deleted": username}
