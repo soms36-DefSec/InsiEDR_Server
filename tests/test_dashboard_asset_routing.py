@@ -14,6 +14,9 @@ def client():
 
 def test_missing_asset_returns_404_not_html(client):
     """Missing CSS/JS/SVG assets must return 404, NEVER index.html with 200 OK."""
+    if not (DIST_DIR / "index.html").is_file():
+        pytest.skip("Frontend dist assets not built in this test run")
+
     # Under /assets/
     resp = client.get("/assets/nonexistent-style-12345.css")
     assert resp.status_code == 404

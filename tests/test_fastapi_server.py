@@ -481,6 +481,10 @@ def test_agent_telemetry_ingestion_backward_compatibility(client, mock_storage, 
 
 def test_dashboard_serving(client):
     """Verify that the compiled React SPA dashboard is served correctly at /dashboard/."""
+    from server.dashboard import DIST_DIR
+
+    if not (DIST_DIR / "index.html").is_file():
+        pytest.skip("Frontend dist assets not built in this test run")
     resp = client.get("/dashboard/")
     assert resp.status_code == 200
     assert "text/html" in resp.headers.get("content-type", "")

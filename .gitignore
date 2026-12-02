@@ -40,9 +40,6 @@ full_repo_dump.txt
 reports/
 .dist/
 dist/
-!server/dashboard/dist/
-server/dashboard/dist/assets/index-B1lRvZLv.css
-server/dashboard/dist/assets/index-CGSJOXTZ.js
 build/
 deploy/*
 !deploy/clickhouse/
