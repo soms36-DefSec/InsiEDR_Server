@@ -111,7 +111,7 @@
   --nav-surface: #141416;
   --text-primary: #f4f4f5;
   --text-secondary: #a1a1aa;
-  --text-muted: #71717a;
+  --text-muted: #94949e;
   --border-default: #27272a;
   --border-strong: #3f3f46;
 }
@@ -119,19 +119,6 @@
   background-color: var(--surface-page);
   color: var(--text-primary);
 }
-:root[data-theme="dark"] .soc-shell { color: var(--text-primary); }
-:root[data-theme="dark"] .soc-rail nav a.active { background: #27272a; color: #ffffff; }
-:root[data-theme="dark"] .soc-rail nav a:hover,
-:root[data-theme="dark"] .rail-footer button:hover,
-:root[data-theme="dark"] .rail-toggle:hover { background: #202024; }
-:root[data-theme="dark"] .operator-card { background: #18181b; border-color: #27272a; }
-:root[data-theme="dark"] .rail-head img { mix-blend-mode: normal; filter: brightness(1.05); }
-:root[data-theme="dark"] .rail-toggle { border-color: #27272a; color: #a1a1aa; }
-:root[data-theme="dark"] .soc-main .bg-white { background-color: var(--surface-panel) !important; }
-:root[data-theme="dark"] .soc-main .text-slate-900,
-:root[data-theme="dark"] .soc-main .text-gray-900 { color: var(--text-primary) !important; }
-:root[data-theme="dark"] .soc-main .text-slate-600,
-:root[data-theme="dark"] .soc-main .text-slate-500 { color: var(--text-secondary) !important; }
 .soc-shell { display:flex; align-items:flex-start; min-height:100vh; color:#191b1a; }
 .soc-main { flex:1; min-width:0; max-width:1800px; margin:auto; margin-block:0; padding:clamp(16px,2vw,36px); }
 .soc-title,.login-panel h2,.login-brand h1 { font-size:clamp(26px,2.4vw,38px); font-weight:530; letter-spacing:-.045em; line-height:1.16; }
@@ -198,3 +185,65 @@
   .soc-rail nav { order:3; width:100%; }
   .rail-head img { width:84px; }
 }
+
+/* Dark theme. Tailwind utilities read these variables, so remapping the palette inside .soc-shell recolours
+   every control. Solid fills that carry white text are listed separately below. */
+:root[data-theme="dark"] { color-scheme: dark; }
+:root[data-theme="dark"] .soc-shell {
+  color: var(--text-primary);
+  --color-white: #161618;
+  --color-slate-50: #1c1c1f;
+  --color-slate-100: #232327;
+  --color-slate-200: #2c2c31;
+  --color-slate-300: #3f3f46;
+  --color-slate-400: #85858f;
+  --color-slate-500: #a1a1aa;
+  --color-slate-600: #b4b4bd;
+  --color-slate-700: #d4d4d8;
+  --color-slate-800: #e4e4e7;
+  --color-slate-900: #f4f4f5;
+  --color-violet-50: #1d2926;
+  --color-violet-100: #24332f;
+  --color-violet-200: #30443f;
+  --color-violet-300: #3d574f;
+  --color-violet-400: #55796f;
+  --color-violet-500: #6fa396;
+  --color-violet-600: #7cc0b0;
+  --color-violet-700: #8fcfc0;
+  --color-violet-800: #a3dacd;
+  --color-violet-900: #b9e6db;
+  --color-violet-950: #d6f2ea;
+  --color-rose-50: #33161d;
+  --color-rose-300: #7f2b40;
+  --color-rose-700: #fb7185;
+  --color-rose-800: #fda4af;
+  --color-rose-900: #fecdd3;
+  --color-amber-50: #30230d;
+  --color-amber-400: #8a6116;
+  --color-amber-500: #b27c1b;
+  --color-amber-800: #fcd34d;
+  --color-amber-900: #fde68a;
+  --color-emerald-50: #0f2a22;
+  --color-emerald-300: #1f5f4c;
+  --color-emerald-600: #34d399;
+  --color-emerald-700: #6ee7b7;
+  --color-emerald-800: #86efc5;
+  --color-red-500: #f87171;
+  --color-red-600: #f87171;
+}
+:root[data-theme="dark"] .soc-shell .text-white { color: #fff; }
+:root[data-theme="dark"] .soc-shell .hover\:text-white:hover { color: #fff; }
+:root[data-theme="dark"] .soc-shell :is(.bg-violet-700, .bg-violet-800, .bg-violet-950) { background-color: #2f6f62; }
+:root[data-theme="dark"] .soc-shell .hover\:bg-violet-900:hover { background-color: #3a8373; }
+:root[data-theme="dark"] .soc-shell :is(.border-violet-800, .border-violet-900) { border-color: #3f8c7b; }
+:root[data-theme="dark"] .soc-shell :is(.bg-rose-700, .hover\:bg-rose-700:hover) { background-color: #be123c; }
+:root[data-theme="dark"] .soc-shell .bg-slate-900 { background-color: #3f3f46; }
+:root[data-theme="dark"] .soc-shell .bg-zinc-900 { background-color: #f4f4f5; color: #18181b; }
+:root[data-theme="dark"] .soc-shell .hover\:bg-zinc-800:hover { background-color: #d4d4d8; }
+:root[data-theme="dark"] .soc-rail nav a.active { background: #27272a; color: #fff; }
+:root[data-theme="dark"] :is(.soc-rail nav a, .rail-footer button, .rail-toggle):hover { background: #202024; }
+:root[data-theme="dark"] .operator-card { background: #1c1c1f; }
+:root[data-theme="dark"] :is(.rail-label, .rail-footer small, .operator-card span) { color: var(--text-secondary); }
+:root[data-theme="dark"] .rail-toggle { border-color: #3f3f46; color: #d4d4d8; }
+/* The logo is a JPEG on white: inverting and screening it drops the white box on a dark sidebar. */
+:root[data-theme="dark"] .rail-head img { filter: invert(1) hue-rotate(180deg); mix-blend-mode: screen; }

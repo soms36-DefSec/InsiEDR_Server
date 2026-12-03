@@ -5,6 +5,18 @@ import type { HistogramBucket, HistogramResponse } from '../../types/soc';
 import { ENTERPRISE_FONT_FAMILY, FOCUS_RING_CLASS, VIOLET_THEME } from '../../styles/monochrome';
 import { formatDateTime } from '../../utils/formatters';
 import { isRateLimitError } from '../../services/api.client';
+import { useDarkMode } from '../../utils/useDarkMode';
+
+const CHART_LIGHT = {
+  line: '#33434D', point: '#FFFFFF', muted: '#64748B', label: '#475569', axis: '#CBD5E1',
+  grid: '#F1F5F9', panel: '#FFFFFF', text: '#0F172A', heading: '#17232A', warn: '#B45309', alert: '#BE123C',
+  area: ['rgba(51, 127, 119, 0.28)', 'rgba(51, 127, 119, 0)'],
+};
+const CHART_DARK: typeof CHART_LIGHT = {
+  line: '#7CC0B0', point: '#161618', muted: '#85858F', label: '#A1A1AA', axis: '#3F3F46',
+  grid: '#27272A', panel: '#1C1C1F', text: '#F4F4F5', heading: '#B9E6DB', warn: '#FCD34D', alert: '#FDA4AF',
+  area: ['rgba(124, 192, 176, 0.32)', 'rgba(124, 192, 176, 0)'],
+};
 
 export interface EventTimelineProps {
   histogram: HistogramResponse | undefined;
@@ -62,6 +74,7 @@ export const EventTimeline: React.FC<EventTimelineProps> = ({
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
   const chartInstanceRef = useRef<echarts.ECharts | null>(null);
   const [brushActive, setBrushActive] = useState(false);
+  const colors = useDarkMode() ? CHART_DARK : CHART_LIGHT;
   const [isZoomed, setIsZoomed] = useState(false);
 
   const buckets = useMemo(() => normalizeMinuteBuckets(histogram), [histogram]);
@@ -115,11 +128,11 @@ export const EventTimeline: React.FC<EventTimelineProps> = ({
       markLines.push({
         yAxis: Math.round(stats.mean * 10) / 10,
         name: 'Baseline',
-        lineStyle: { color: '#64748B', type: 'dashed', width: 1 },
+        lineStyle: { color: colors.muted, type: 'dashed', width: 1 },
         label: {
           formatter: `Baseline: ${stats.mean.toFixed(1)}`,
           position: 'insideEndTop',
-          color: '#475569',
+          color: colors.label,
           fontSize: 10,
         },
       });
@@ -132,7 +145,7 @@ export const EventTimeline: React.FC<EventTimelineProps> = ({
         label: {
           formatter: `Spike >${Math.ceil(stats.anomalyThreshold)}`,
           position: 'insideStartTop',
-          color: '#B45309',
+          color: colors.warn,
           fontSize: 10,
         },
       });
@@ -143,8 +156,8 @@ export const EventTimeline: React.FC<EventTimelineProps> = ({
       return {
         value: b.count,
         itemStyle: isAnomaly
-          ? { color: VIOLET_THEME.crimson, borderColor: '#FFFFFF', borderWidth: 1.5 }
-          : { color: VIOLET_THEME.primary, borderColor: '#FFFFFF', borderWidth: 1 },
+          ? { color: VIOLET_THEME.crimson, borderColor: colors.point, borderWidth: 1.5 }
+          : { color: colors.line, borderColor: colors.point, borderWidth: 1 },
         symbolSize: isAnomaly ? 7 : 4,
       };
     });
@@ -163,8 +176,8 @@ export const EventTimeline: React.FC<EventTimelineProps> = ({
           throttleDelay: 120,
           brushStyle: {
             borderWidth: 1,
-            color: 'rgba(91, 33, 182, 0.15)',
-            borderColor: VIOLET_THEME.primary,
+            color: colors.area[0],
+            borderColor: colors.line,
           },
         },
         dataZoom: [
@@ -178,10 +191,10 @@ export const EventTimeline: React.FC<EventTimelineProps> = ({
         ],
         tooltip: {
           trigger: 'axis',
-          backgroundColor: '#FFFFFF',
-          borderColor: VIOLET_THEME.primary,
+          backgroundColor: colors.panel,
+          borderColor: colors.line,
           borderWidth: 1,
-          textStyle: { color: '#0F172A', fontSize: 11, fontFamily: ENTERPRISE_FONT_FAMILY },
+          textStyle: { color: colors.text, fontSize: 11, fontFamily: ENTERPRISE_FONT_FAMILY },
           axisPointer: {
             type: 'line',
             lineStyle: { color: VIOLET_THEME.focus, width: 1, type: 'dashed' },
@@ -197,13 +210,13 @@ export const EventTimeline: React.FC<EventTimelineProps> = ({
             const deltaPct =
               stats.mean > 0 ? (((bucket.count - stats.mean) / stats.mean) * 100).toFixed(0) : null;
             return [
-              `<div style="font-weight:600;color:#2E1065;margin-bottom:4px;">${escapeHtml(formatDateTime(bucket.timestamp))}</div>`,
+              `<div style="font-weight:600;color:${colors.heading};margin-bottom:4px;">${escapeHtml(formatDateTime(bucket.timestamp))}</div>`,
               `<div>Events: <b>${bucket.count.toLocaleString()}</b> (${sharePct}% of window)</div>`,
               stats.mean > 0
-                ? `<div style="color:#475569;">Baseline mean: ${stats.mean.toFixed(1)}${deltaPct !== null ? ` (${Number(deltaPct) >= 0 ? '+' : ''}${deltaPct}%)` : ''}</div>`
+                ? `<div style="color:${colors.label};">Baseline mean: ${stats.mean.toFixed(1)}${deltaPct !== null ? ` (${Number(deltaPct) >= 0 ? '+' : ''}${deltaPct}%)` : ''}</div>`
                 : '',
               isAnomalous
-                ? `<div style="margin-top:3px;color:#BE123C;font-weight:600;">&#9679; Baseline anomaly spike</div>`
+                ? `<div style="margin-top:3px;color:${colors.alert};font-weight:600;">&#9679; Baseline anomaly spike</div>`
                 : '',
             ].join('');
           },
@@ -214,14 +227,14 @@ export const EventTimeline: React.FC<EventTimelineProps> = ({
           data: buckets.map((b) =>
             b.timestamp.length >= 16 ? b.timestamp.slice(11, 16) : b.timestamp,
           ),
-          axisLine: { lineStyle: { color: '#CBD5E1' } },
-          axisLabel: { color: '#475569', fontSize: 10 },
+          axisLine: { lineStyle: { color: colors.axis } },
+          axisLabel: { color: colors.label, fontSize: 10 },
         },
         yAxis: {
           type: 'value',
           minInterval: 1,
-          splitLine: { lineStyle: { color: '#F1F5F9' } },
-          axisLabel: { color: '#475569', fontSize: 10 },
+          splitLine: { lineStyle: { color: colors.grid } },
+          axisLabel: { color: colors.label, fontSize: 10 },
         },
         series: [
           {
@@ -231,13 +244,13 @@ export const EventTimeline: React.FC<EventTimelineProps> = ({
             showSymbol: buckets.length <= 64,
             symbol: 'circle',
             lineStyle: {
-              color: VIOLET_THEME.primary,
+              color: colors.line,
               width: 2,
             },
             areaStyle: {
               color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-                { offset: 0, color: 'rgba(91, 33, 182, 0.4)' },
-                { offset: 1, color: 'rgba(91, 33, 182, 0.0)' },
+                { offset: 0, color: colors.area[0] },
+                { offset: 1, color: colors.area[1] },
               ]),
             },
             markLine:
@@ -310,7 +323,7 @@ export const EventTimeline: React.FC<EventTimelineProps> = ({
         onSelectBucketRange(startIso, endIso);
       });
     }
-  }, [buckets, histogram, onSelectBucketRange, stats]);
+  }, [buckets, colors, histogram, onSelectBucketRange, stats]);
 
   const toggleBrushMode = () => {
     const chart = chartInstanceRef.current;
