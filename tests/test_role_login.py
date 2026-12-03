@@ -23,7 +23,7 @@ def client(monkeypatch):
     monkeypatch.setenv("INSIEDR_DASHBOARD_AUTH_ENFORCED", "true")
     monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", KEYS["admin"])
     monkeypatch.setenv("INSIEDR_OPERATOR_ROLES",
-                       f"{KEYS['viewer']}:soc_viewer;{KEYS['senior']}:senior_analyst;short:admin")
+                       f"{KEYS['viewer']}:soc_viewer;{KEYS['senior']}:senior_analyst")
     monkeypatch.setenv("INSIEDR_SECRET_KEY", "test-secret-value")
     auth._failures.clear()
     yield TestClient(create_app(storage=Mock(), apply_migrations=False), raise_server_exceptions=False)
@@ -86,9 +86,19 @@ def test_login_session_and_logout(client):
     assert client.get("/api/auth/session").json()["authenticated"] is False
 
 
-@pytest.mark.parametrize("key", ["wrong-key-0123456789", "short"])
-def test_wrong_and_short_keys_are_rejected(client, key):
+@pytest.mark.parametrize("key", ["wrong-key-0123456789", "not-the-key"])
+def test_wrong_keys_are_rejected(client, key):
     assert login(client, key).status_code == 401
+
+
+def test_short_keys_work_in_development_only(monkeypatch):
+    from server.config import config
+
+    monkeypatch.setenv("INSIEDR_OPERATOR_API_KEY", "sastra123")
+    monkeypatch.setenv("INSIEDR_ENVIRONMENT", "development")
+    assert "sastra123" in config.operator_roles
+    monkeypatch.setenv("INSIEDR_ENVIRONMENT", "production")
+    assert "sastra123" not in config.operator_roles
 
 
 def test_roles_are_enforced_by_the_api(client):

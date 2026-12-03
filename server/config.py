@@ -220,11 +220,16 @@ class ServerConfig:
         return [x.strip() for x in raw.split(",") if x.strip()]
 
     @property
+    def operator_key_min_length(self) -> int:
+        return 16 if self.is_production else 1
+
+    @property
     def operator_roles(self) -> dict[str, set[str]]:
         """Dashboard keys and their roles.
 
         INSIEDR_OPERATOR_API_KEY is an admin key. INSIEDR_OPERATOR_ROLES adds more as
-        'key:role1,role2;key2:role'. Keys shorter than 16 characters are ignored.
+        'key:role1,role2;key2:role'. In production, keys shorter than 16 characters are ignored;
+        in development any non-empty key is accepted (for lab testing).
         """
         entries: list[tuple[str, str]] = []
         for entry in os.environ.get("INSIEDR_OPERATOR_ROLES", "").split(";"):
@@ -235,7 +240,7 @@ class ServerConfig:
         return {
             key: {r.strip() for r in roles.split(",") if r.strip()}
             for key, roles in entries
-            if len(key) >= 16
+            if len(key) >= self.operator_key_min_length
         }
 
     @property
