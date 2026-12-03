@@ -16,6 +16,7 @@ import pytest
 from server.models.manifest import SCHEMA_PATH, load_manifest, parse_manifest
 from server.models.outputs import ModelOutputError, validate_outputs
 from server.models import registry
+from tests.route_helpers import all_routes
 from server.models.registry import (
     discover_model, get_active_manifest, record_discovery, refresh_active_model,
 )
@@ -290,7 +291,7 @@ def test_app_registers_models_router_and_starts_with_broken_model(monkeypatch, s
     monkeypatch.delenv("INSIEDR_DATABASE_DSN", raising=False)
     monkeypatch.delenv("DATABASE_DSN", raising=False)
     app = create_app(storage=None, apply_migrations=False)
-    paths = {getattr(route, "path", None) for route in app.routes}
+    paths = {getattr(route, "path", None) for route in all_routes(app)}
     assert {"/api/v1/models", "/api/v1/models/active"} <= paths
     with TestClient(app):  # lifespan runs discovery; it must not raise
         pass

@@ -10,6 +10,7 @@ from server.api.deps import ROUTE_PERMISSIONS, dashboard_principal, required_per
 from server.api.operator_sessions import COOKIE_NAME
 from server.app import create_app
 from server.security.rbac import has_permission
+from tests.route_helpers import all_routes
 
 KEYS = {
     "admin": "admin-key-0123456789",
@@ -40,14 +41,8 @@ def _dashboard_routes(app):
             yield sub.call
             yield from calls(sub)
 
-    def walk(routes):
-        for route in routes:
-            if hasattr(route, "dependant"):
-                yield route
-            elif hasattr(route, "routes"):
-                yield from walk(route.routes)
-
-    return [r for r in walk(app.routes) if dashboard_principal in set(calls(r.dependant))]
+    return [r for r in all_routes(app)
+            if getattr(r, "dependant", None) is not None and dashboard_principal in set(calls(r.dependant))]
 
 
 def test_every_dashboard_route_rejects_anonymous(client):
@@ -60,7 +55,9 @@ def test_every_dashboard_route_rejects_anonymous(client):
 
 
 def test_every_write_route_has_an_explicit_permission(client):
-    missing = {r.endpoint.__name__ for r in _dashboard_routes(client.app)
+    routes = _dashboard_routes(client.app)
+    assert len(routes) > 80  # an empty list would make this check pass without checking anything
+    missing = {r.endpoint.__name__ for r in routes
                if not r.methods <= {"GET", "HEAD"} and r.endpoint.__name__ not in ROUTE_PERMISSIONS}
     assert missing == set()
 

@@ -15,6 +15,7 @@ from server.api import deps
 from server.api.deps import DashboardPrincipal, dashboard_principal, extract_client_ip, is_trusted_proxy
 from server.app import create_app
 from tests.test_hardening_verification import HardenedMockStorage
+from tests.route_helpers import all_routes, is_route_type
 
 DOCKER_PROXY = "172.18.0.5"   # nginx on the compose network
 LAB_PC = "172.16.40.17"       # a lab agent PC: same 172.16.0.0/12 block, must NOT be trusted
@@ -41,8 +42,8 @@ def env(monkeypatch):
 
 
 def _dashboard_routes(app):
-    for route in app.routes:
-        if not isinstance(route, APIRoute):
+    for route in all_routes(app):
+        if not is_route_type(route, APIRoute):
             continue
         calls = []
         stack = [route.dependant]
@@ -157,7 +158,7 @@ def test_soc_websocket_needs_no_credentials(env):
     client = TestClient(app)
     with client.websocket_connect("/ws/soc") as ws:
         assert ws.receive_json()["type"] in ("heartbeat", "resync.required")
-    assert any(isinstance(r, APIWebSocketRoute) and r.path == "/ws/soc" for r in app.routes)
+    assert any(is_route_type(r, APIWebSocketRoute) and r.path == "/ws/soc" for r in all_routes(app))
 
 
 def test_cross_site_state_change_is_rejected_but_same_origin_and_agents_pass(env):
