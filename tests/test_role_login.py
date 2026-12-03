@@ -135,6 +135,19 @@ def test_repeated_failures_are_throttled(client):
     assert login(client, KEYS["admin"]).status_code == 429
 
 
+def test_one_users_failures_do_not_lock_out_others(client):
+    for _ in range(auth.MAX_FAILURES):
+        body = {"username": "someone-else", "operator_key": "wrong-key-0123456789"}
+        assert client.post("/api/auth/session", json=body).status_code in (401, 500)
+    assert login(client, KEYS["admin"]).status_code == 200
+
+
+def test_one_address_cannot_try_many_usernames_forever(client):
+    for _ in range(auth.MAX_FAILURES_PER_IP):
+        auth._recent_failures("testclient", add=True)
+    assert login(client, KEYS["admin"]).status_code == 429
+
+
 def test_websocket_needs_login(client):
     with pytest.raises(WebSocketDisconnect):
         with client.websocket_connect("/ws/soc"):

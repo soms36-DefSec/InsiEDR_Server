@@ -32,7 +32,9 @@ from server.security.audit import record_audit_event
 
 router = APIRouter(prefix="/api/auth", tags=["Operator Authentication"])
 
+# Many people can share one address (NAT), so failures count per address AND username, with a higher cap per address.
 MAX_FAILURES = 5
+MAX_FAILURES_PER_IP = 50
 FAILURE_WINDOW_SECONDS = 300
 _failures: dict[str, list[float]] = {}
 _failures_lock = threading.Lock()
@@ -50,19 +52,19 @@ class CreateUserRequest(BaseModel):
     password: str = Field(min_length=1, max_length=1024)
 
 
-def _recent_failures(ip: str, *, add: bool = False) -> int:
+def _recent_failures(bucket: str, *, add: bool = False) -> int:
     now = time.monotonic()
     with _failures_lock:
         if len(_failures) > 1000:
             for known in [k for k, v in _failures.items() if now - v[-1] > FAILURE_WINDOW_SECONDS]:
                 del _failures[known]
-        recent = [t for t in _failures.get(ip, []) if now - t < FAILURE_WINDOW_SECONDS]
+        recent = [t for t in _failures.get(bucket, []) if now - t < FAILURE_WINDOW_SECONDS]
         if add:
             recent.append(now)
         if recent:
-            _failures[ip] = recent
+            _failures[bucket] = recent
         else:
-            _failures.pop(ip, None)
+            _failures.pop(bucket, None)
         return len(recent)
 
 
@@ -106,13 +108,14 @@ def get_operator_session(request: Request, response: Response):
 @router.post("/session")
 def create_operator_session(body: OperatorLoginRequest, request: Request):
     ip = extract_client_ip(request) or "unknown"
-    if _recent_failures(ip) >= MAX_FAILURES:
+    username = (body.username or "").strip().lower()
+    user_bucket = f"{ip}|{username or 'admin'}"
+    if _recent_failures(user_bucket) >= MAX_FAILURES or _recent_failures(ip) >= MAX_FAILURES_PER_IP:
         return JSONResponse(
             {"detail": "Too many failed sign-ins. Try again in a few minutes."},
             status_code=429,
             headers={"Retry-After": str(FAILURE_WINDOW_SECONDS)},
         )
-    username = (body.username or "").strip().lower()
     principal, cookie, expires_at = None, "", 0
     if not username or username in accounts.RESERVED_USERNAMES:
         principal = operator_for_key(body.operator_key, ip)
@@ -124,11 +127,12 @@ def create_operator_session(body: OperatorLoginRequest, request: Request):
             principal = operator_for_account(account, ip)
             cookie, expires_at = issue_user_session(account)
     if principal is None:
+        _recent_failures(user_bucket, add=True)
         _recent_failures(ip, add=True)
         _audit(request, "anonymous", "auth.login", "denied")
         return JSONResponse({"detail": "Invalid username or password"}, status_code=401)
     with _failures_lock:
-        _failures.pop(ip, None)
+        _failures.pop(user_bucket, None)
     _audit(request, principal.actor, "auth.login", "allowed")
     response = JSONResponse(_session_body(principal, expires_at), headers={"Cache-Control": "no-store"})
     response.set_cookie(

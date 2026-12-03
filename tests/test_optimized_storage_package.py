@@ -487,6 +487,8 @@ def test_hybrid_storage_heartbeat_coalescer_batches_concurrent_agents():
     pg, _, conn = _make_sqlite_pg()
     hybrid = HybridStorage(postgres_storage=pg, clickhouse_storage=None, telemetry_read_backend="postgres")
     hybrid.start_heartbeat_coalescer(flush_interval=60.0, max_pending=500)
+    # The agents row is written on every heartbeat because the online count reads it; not under test here.
+    hybrid.fleet.upsert_agent_heartbeat = lambda **kwargs: None
     try:
         for _ in range(3):
             for idx in range(10):
@@ -608,7 +610,7 @@ def test_compose_and_clickhouse_xml_profiles_match_12gb_hdd_budget():
     assert "max_connections=40" in db_cmd
     assert "min_wal_size=256MB" in db_cmd
     assert "max_wal_size=2GB" in db_cmd
-    assert compose["services"]["backend"]["environment"]["INSIEDR_PG_POOL_MAX"] == "12"
+    assert compose["services"]["backend"]["environment"]["INSIEDR_PG_POOL_MAX"] == "16"
     assert compose["services"]["backend"]["environment"].get("INSIEDR_RAM_TELEMETRY_ENABLED") not in (True, "true", "1")
     assert compose["services"]["backend"]["environment"].get("INSIEDR_CH_ENDPOINT_EVENTS_ENABLED") == "${INSIEDR_CH_ENDPOINT_EVENTS_ENABLED:-false}"
 

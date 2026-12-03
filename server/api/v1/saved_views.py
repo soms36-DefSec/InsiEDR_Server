@@ -60,7 +60,7 @@ async def list_saved_views(
                 SELECT view_id, tenant_id, analyst_id, view_name, filters, columns,
                        sort_config, time_config, is_shared, created_at, updated_at
                 FROM soc_saved_views
-                WHERE tenant_id = %s AND (analyst_id = %s OR is_shared = TRUE OR is_shared = 1)
+                WHERE tenant_id = %s AND (analyst_id = %s OR is_shared = TRUE)
                 ORDER BY updated_at DESC
                 LIMIT 100
                 """,

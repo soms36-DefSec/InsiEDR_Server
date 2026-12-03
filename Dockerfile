@@ -23,7 +23,7 @@ RUN npm run build
 FROM python:3.11-slim AS python-builder
 
 WORKDIR /build
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources && apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
     build-essential libpq-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt requirements-postgres.txt ./
@@ -38,7 +38,7 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONPATH="/app"
 
 # Only runtime libraries; healthchecks use Python's standard library.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources && apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
     libpq5 \
     && rm -rf /var/lib/apt/lists/*
 
