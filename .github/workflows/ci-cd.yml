@@ -85,7 +85,11 @@ jobs:
             echo "::warning::Cross-repository HPKE suites require INSIEDR_AGENT_REF. Delivery requires the full suite."
             args+=(--ignore=tests/test_hpke.py --ignore=tests/test_hpke_stress_benchmark.py)
           fi
-          python -m pytest -q --junitxml=backend-results.xml "${args[@]}"
+          set -o pipefail
+          python -m pytest -q -rfE --junitxml=backend-results.xml "${args[@]}" 2>&1 | tee pytest.log || {
+            grep -E '^(FAILED|ERROR) ' pytest.log | head -n 9 | sed 's/^/::error::/'
+            exit 1
+          }
       - name: Audit installed Python dependencies
         if: success() || failure()
         run: python -m pip_audit --local

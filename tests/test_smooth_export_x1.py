@@ -481,3 +481,60 @@ def test_export_sanitizes_spreadsheet_formulas_and_enforces_feature_tenant_isola
     assert vals[1][4] == "'=evil"
     assert vals[1][8] == 3
     assert [r[4] for r in vals[1:]] == ["'=evil"]
+
+
+def test_payloads_stored_only_encrypted_are_decrypted_for_export(l1_env, monkeypatch):
+    from server.crypto import stored_payload
+
+    _client, pg, conn = l1_env
+    monkeypatch.setenv("INSIEDR_STORE_PLAINTEXT_PAYLOADS", "false")
+    t1, t2 = "2026-12-03T10:00:00.000+00:00", "2026-12-03T10:00:01.000+00:00"
+    entries = [
+        {"collector": "usb", "status": "success", "collected_at": t1, "payload": {"n": 1}},
+        {"collector": "usb", "status": "success", "collected_at": t2, "payload": {"n": 2}},
+        {"collector": "dns", "status": "success", "collected_at": t1, "payload": {"n": 3}},
+        {"collector": "file", "status": "success", "collected_at": t1, "payload": {"n": 4}},
+        {"collector": "file", "status": "success", "collected_at": t1, "payload": {"n": 5}},
+    ]
+    _ingest(pg, payload_id="enc-1", tenant=ALPHA, collectors=entries)
+    monkeypatch.setattr(stored_payload, "decrypt_stored_envelope",
+                        lambda envelope, scheme=None: {"collectors": entries})
+    rows = conn.execute("SELECT id, payload_id, collector, collector_collected_at FROM collector_results "
+                        "WHERE payload_id = 'enc-1' ORDER BY id").fetchall()
+    items = [{"event_id": str(r[0]), "payload_id": r[1], "event_type": r[2], "event_time": r[3]} for r in rows]
+    stats = engine.ExportStats()
+    engine.attach_payloads(pg, router.PG, ALPHA, items, stats)
+
+    values = [json.loads(it["payload_json"])["n"] if it["payload_json"] else None for it in items]
+    assert values == [1, 2, 3, None, None]  # two identical type+time events cannot be told apart, so no guess
+    assert stats.payload_sources["decrypted"] == 3 and stats.payload_sources["missing"] == 2
+
+
+def test_undecryptable_payload_does_not_break_the_export(l1_env, monkeypatch):
+    _client, pg, conn = l1_env
+    monkeypatch.setenv("INSIEDR_STORE_PLAINTEXT_PAYLOADS", "false")
+    _seed(pg, 1, prefix="lost")
+    row = conn.execute("SELECT id FROM collector_results WHERE payload_id = 'lost-0'").fetchone()
+    items = [{"event_id": str(row[0]), "payload_id": "lost-0", "event_type": "process-watcher",
+              "event_time": datetime.now(timezone.utc).isoformat()}]
+    engine.attach_payloads(pg, router.PG, ALPHA, items)
+    assert items[0]["payload_json"] is None
+
+
+def test_clickhouse_event_detail_decrypts_when_no_plaintext_is_stored(l1_env, monkeypatch):
+    from server.crypto import stored_payload
+
+    _client, pg, _conn = l1_env
+    event_id, when = str(UUID(int=9)), "2026-12-03T10:00:00.000+00:00"
+    entry = {"id": event_id, "collector": "usb", "status": "success", "collected_at": when, "payload": {"n": 7}}
+    monkeypatch.setenv("INSIEDR_STORE_PLAINTEXT_PAYLOADS", "false")
+    _ingest(pg, payload_id="enc-2", tenant=ALPHA, collectors=[entry])
+    monkeypatch.setattr(stored_payload, "decrypt_stored_envelope",
+                        lambda envelope, scheme=None: {"collectors": [entry]})
+    ch = SimpleNamespace(
+        is_connected=lambda: True, _query=lambda *a, **k: None,
+        get_telemetry_event_detail=lambda _id: {
+            "event_id": event_id, "payload_id": "enc-2", "collector_name": "usb", "status": "success",
+            "timestamp": when, "payload": {}, "tenant_id": ALPHA})
+    detail = EventQueryService(RoutedStorage(pg, ch, "auto")).get_event_detail(OP, event_id)
+    assert detail["payload"] == {"n": 7}

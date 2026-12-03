@@ -1349,6 +1349,17 @@ class EventQueryService:
         status = str(detail.get("status") or "success")
         payload_obj = detail.get("payload") or {}
         pid = str(detail.get("payload_id") or "")
+        if not payload_obj and pid and use_clickhouse:
+            # ClickHouse holds no plaintext when INSIEDR_STORE_PLAINTEXT_PAYLOADS=false: decrypt the stored envelope.
+            from server.services.export_engine import PAYLOAD_COLUMN, _attach_decrypted
+
+            item = {"event_id": clean_id, "payload_id": pid, "event_type": cname,
+                    "event_time": str(detail.get("timestamp") or detail.get("collected_at") or "")}
+            try:
+                if _attach_decrypted(self.storage, [item]):
+                    payload_obj = json.loads(item[PAYLOAD_COLUMN])
+            except Exception as exc:
+                logger.warning("Could not decrypt the payload of event %s: %s", clean_id, type(exc).__name__)
         soc = extract_soc_fields(cname, status, payload_obj, payload_id=pid)
 
         related_events: list[dict[str, Any]] = []

@@ -398,8 +398,84 @@ def _ch_payloads(storage: Any, tenant_id: str, items: list[dict[str, Any]], *, b
     return out
 
 
+def _envelopes(storage: Any, payload_ids: list[str]) -> dict[str, Any]:
+    """Encrypted envelopes by payload id: PostgreSQL first, then ClickHouse, which keeps them longer."""
+    out: dict[str, Any] = {}
+    pg = getattr(storage, "pg", storage)
+    if callable(getattr(pg, "connection", None)):
+        with pg.connection() as conn, closing(conn.cursor()) as cur:
+            cur.execute(
+                "SELECT payload_id, encrypted_envelope_json FROM raw_payloads WHERE payload_id IN ("
+                + ",".join("%s" for _ in payload_ids) + ")",
+                tuple(payload_ids),
+            )
+            out = {str(pid): envelope for pid, envelope in cur.fetchall() if envelope}
+    missing = tuple(pid for pid in payload_ids if pid not in out)
+    if missing and router.clickhouse_available(storage):
+        from server.services.event_query_service import EventQueryService
+
+        policy = query_scheduler.policies["export_job"]
+        try:
+            res = EventQueryService._run_ch_query(
+                storage.ch, "SELECT payload_id, encrypted_envelope_json FROM raw_payloads WHERE payload_id IN %(pids)s",
+                {"pids": missing}, {"max_execution_time": policy.max_execution_time, "max_threads": policy.max_threads},
+                f"insiedr-export-envelope-{uuid.uuid4().hex[:12]}",
+            )
+            out.update({str(r[0]): r[1] for r in getattr(res, "result_rows", None) or [] if r[1]})
+        except Exception as exc:
+            logger.warning("Export envelope lookup on ClickHouse failed: %s", exc)
+    return out
+
+
+def _attach_decrypted(storage: Any, items: list[dict[str, Any]]) -> int:
+    """Fill payloads that are stored only encrypted (INSIEDR_STORE_PLAINTEXT_PAYLOADS=false)."""
+    from server.crypto.stored_payload import decrypt_stored_envelope
+
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for it in items:
+        if not it.get(PAYLOAD_COLUMN) and it.get("payload_id"):
+            groups.setdefault(str(it["payload_id"]), []).append(it)
+    hits = failed = 0
+    ids = list(groups)
+    for start in range(0, len(ids), 100):  # envelopes can be large, so only 100 are in memory at once
+        for pid, envelope in _envelopes(storage, ids[start:start + 100]).items():
+            try:
+                collectors = (decrypt_stored_envelope(envelope) or {}).get("collectors") or []
+            except Exception:
+                failed += 1
+                continue
+            for it in groups.get(pid, []):
+                found = [c for c in collectors if c.get("collector") == it.get("event_type")]
+                if len(found) > 1:
+                    # Several events of one type: use the event id or the exact time, and never guess.
+                    when = _parse_time(it["event_time"])
+                    found = [c for c in found if str(c.get("id")) == str(it["event_id"])] or [
+                        c for c in found if when is not None and c.get("collected_at")
+                        and _parse_time(c["collected_at"]) == when]
+                text = _payload_text(found[0].get("payload")) if len(found) == 1 else None
+                if text is not None:
+                    it[PAYLOAD_COLUMN] = text
+                    hits += 1
+    if failed:
+        logger.warning("Export could not decrypt %d stored payloads (is their AES key still configured?)", failed)
+    return hits
+
+
 def attach_payloads(storage: Any, backend: str, tenant_id: str, items: list[dict[str, Any]],
                     stats: ExportStats | None = None, *, now: datetime | None = None) -> None:
+    """Set ``item['payload_json']`` for one chunk from stored plaintext, else by decrypting the stored envelope."""
+    _attach_stored(storage, backend, tenant_id, items, stats, now=now)
+    if all(it.get(PAYLOAD_COLUMN) for it in items):
+        return
+    hits = _attach_decrypted(storage, items)
+    if hits and stats is not None:
+        stats.payload_sources["decrypted"] = stats.payload_sources.get("decrypted", 0) + hits
+        if "missing" in stats.payload_sources:
+            stats.payload_sources["missing"] = max(0, stats.payload_sources["missing"] - hits)
+
+
+def _attach_stored(storage: Any, backend: str, tenant_id: str, items: list[dict[str, Any]],
+                   stats: ExportStats | None = None, *, now: datetime | None = None) -> None:
     """Set ``item['payload_json']`` for one chunk: PostgreSQL inside its payload retention, else ClickHouse."""
     if not items:
         return

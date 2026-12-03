@@ -1,6 +1,7 @@
 """Decode a decrypted, stored telemetry payload back into the internal payload dictionary."""
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from server.ingestion.decompression import decompress_bytes_bounded
@@ -8,6 +9,20 @@ from server.ingestion.models import TelemetryBatch, batch_to_internal_payload
 from shared.protocol import parse_json_bytes
 
 ZSTD_MAGIC = bytes.fromhex("28b52ffd")
+
+
+def decrypt_stored_envelope(envelope: Any, scheme: str | None = None) -> dict[str, Any] | None:
+    """Decrypt a stored envelope (dict or JSON text). Raises when its key is no longer configured."""
+    if isinstance(envelope, str):
+        envelope = json.loads(envelope) if envelope else None
+    if not isinstance(envelope, dict):
+        return None
+    from server.plugin_registry import registry
+
+    if not registry.schemes():
+        registry.initialize()
+    plugin = registry.get(envelope.get("scheme") or scheme or "aes-256-gcm")
+    return decode_stored_payload(plugin.decrypt(envelope), envelope)
 
 
 def decode_stored_payload(plaintext: bytes, envelope: dict[str, Any]) -> dict[str, Any]:

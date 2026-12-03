@@ -111,8 +111,11 @@ def main() -> int:
         tokens[agent] = r.json().get("agent_token") if r.status_code == 200 else None
     check("every agent enrolls", all(tokens.values()), r.text)
 
+    sealed: dict[str, bytes] = {}  # like the agent's spool: a retry resends the same encrypted bytes
+
     def send(batch: dict, token: str | None):
-        return http.post("/api/v1/ingest/batch", content=wire(batch, aes_key), headers={
+        body = sealed.setdefault(batch["batch_id"], wire(batch, aes_key))
+        return http.post("/api/v1/ingest/batch", content=body, headers={
             "Content-Type": "application/x-protobuf", "X-CRYPTO-SCHEME": "aes-256-gcm", "X-KEY-ID": "default",
             "X-AGENT-ID": batch["endpoint_id"], **({"Authorization": f"Bearer {token}"} if token else {})})
 
@@ -130,6 +133,8 @@ def main() -> int:
     print(f"      average {1000 * (time.monotonic() - started) / expected:.0f} ms per batch")
     r = send(first, tokens[agents[0]])
     check("resending a batch is safe", r.status_code == 202 and r.json().get("duplicate") is True, r.text)
+    sealed.pop(first["batch_id"])
+    check("a reused batch id with other bytes is refused", send(first, tokens[agents[0]]).status_code == 409)
 
     # ---- display
     body = {"time_range": {"start": iso(now - timedelta(hours=1)), "end": iso(now + timedelta(minutes=2))},
