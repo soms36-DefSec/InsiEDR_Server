@@ -73,7 +73,7 @@ jobs:
           path: .ci/windows-agent
           persist-credentials: false
       - run: python -m pip install -r requirements.txt -r requirements-postgres.txt -r requirements-test.txt
-      - run: ruff check
+      - run: ruff check --output-format=github
       - run: mypy
       - name: Test backend
         env:
@@ -233,9 +233,59 @@ jobs:
           if-no-files-found: error
           retention-days: 2
 
+  # The real Compose stack with throwaway secrets: receive -> store -> display -> export.
+  end-to-end:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Create throwaway configuration
+        run: |
+          umask 077
+          {
+            echo "INSIEDR_ENVIRONMENT=development"
+            echo "INSIEDR_AUTH_ENFORCED=true"
+            echo "INSIEDR_CRYPTO_SCHEME=aes-256-gcm"
+            echo "INSIEDR_STORE_PLAINTEXT_PAYLOADS=false"
+            echo "INSIEDR_ENABLE_DETECTION_PIPELINE=false"
+            for name in INSIEDR_AES_KEY INSIEDR_ENROLLMENT_TOKEN INSIEDR_OPERATOR_API_KEY INSIEDR_SECRET_KEY                         POSTGRES_PASSWORD REDIS_PASSWORD CLICKHOUSE_PASSWORD; do
+              value="$(openssl rand -hex 32)"
+              echo "::add-mask::$value"
+              echo "$name=$value"
+            done
+          } > "$RUNNER_TEMP/e2e.raw"
+          grep '^::add-mask::' "$RUNNER_TEMP/e2e.raw"
+          grep -v '^::add-mask::' "$RUNNER_TEMP/e2e.raw" > .env
+          rm "$RUNNER_TEMP/e2e.raw"
+          mkdir -p data/dlq backups/clickhouse
+          sudo chown -R 10001:10001 data/dlq
+          sudo chown -R 101:101 backups/clickhouse
+      - name: Build and start the stack
+        run: docker compose up -d --build --wait --wait-timeout 600 db redis clickhouse backend nginx
+      - name: Check the dashboard through nginx
+        run: |
+          curl -fsS --retry 5 --retry-all-errors http://127.0.0.1/api/health/ready
+          curl -fsSL http://127.0.0.1/ | grep -q '<div id="root"'
+      - name: Run the end-to-end test
+        run: |
+          set -o pipefail
+          docker compose exec -T backend python scripts/e2e_smoke.py --i-know-this-writes-test-data 2>&1 | tee e2e.log || {
+            grep '^FAIL' e2e.log | head -n 8 | sed 's/^/::error::/'
+            grep -q ' passed, ' e2e.log || tail -n 1 e2e.log | sed 's/^/::error::/'
+            exit 1
+          }
+      - name: Show service logs
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --tail 200 backend db clickhouse nginx
+          docker compose logs --no-color --no-log-prefix backend | grep -E 'ERROR|CRITICAL|Error:' | tail -n 5 | sed 's/^/::error::/' || true
+
   publish:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
-    needs: [secrets, backend, kafka-ingestion, frontend, manifests, images]
+    needs: [secrets, backend, kafka-ingestion, frontend, manifests, images, end-to-end]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

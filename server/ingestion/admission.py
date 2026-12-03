@@ -5,7 +5,7 @@ import os
 import shutil
 import threading
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 from server.config import config
 from server.ingestion.rate_limiter import EndpointTokenBucketLimiter

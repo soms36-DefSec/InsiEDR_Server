@@ -11,6 +11,14 @@ let server, browser, base;
 
 const TENANT_ID = '6b92290b-4bb1-5b8d-835b-606fb4e55a40';
 
+const SIGNED_IN = {
+  authenticated: true,
+  auth_required: true,
+  actor: 'e2e-admin',
+  roles: ['admin'],
+  permissions: [],
+};
+
 function makeSystemHealth() {
   return {
     ok: true,
@@ -79,34 +87,22 @@ after(async () => {
   await server?.close();
 });
 
-test('dashboard opens directly on SOC Overview with strictly 2 nav tabs and zero AI/ML labels', async () => {
+test('signed-out visitors get the login page; signing in opens Log Explorer with no AI/ML labels', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-  const sessionCalls = [];
+  let signedIn = false;
+  let loginBody = null;
 
-  await page.routeWebSocket('**/ws/soc*', (route) => {
-    route.send(
-      JSON.stringify({
-        version: 1,
-        type: 'heartbeat',
-        sequence: 1,
-        scope: 'tenant',
-        tenant_id: TENANT_ID,
-        server_time: new Date().toISOString(),
-      }),
-    );
-  });
-
+  await page.routeWebSocket('**/ws/soc*', () => {});
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === '/api/auth/session') {
-      sessionCalls.push(route.request().method());
-      await route.fulfill({ status: 404, json: { detail: 'Not Found' } });
+      if (route.request().method() === 'POST') {
+        loginBody = route.request().postDataJSON();
+        signedIn = true;
+      }
+      await route.fulfill({ json: signedIn ? SIGNED_IN : { authenticated: false, auth_required: true } });
     } else if (url.pathname === '/api/v1/system/health') {
       await route.fulfill({ json: makeSystemHealth() });
-    } else if (url.pathname === '/api/v1/endpoints') {
-      await route.fulfill({ json: { items: [], summary: { total: 500, online: 487, offline: 13 } } });
-    } else if (url.pathname === '/api/risk-events') {
-      await route.fulfill({ json: { ok: true, risk_events: [] } });
     } else {
       await route.fulfill({ json: { items: [] } });
     }
@@ -114,16 +110,23 @@ test('dashboard opens directly on SOC Overview with strictly 2 nav tabs and zero
 
   try {
     await page.goto(base);
-    await page.getByRole('heading', { name: 'SOC Overview' }).waitFor();
-    assert.ok(page.url().includes('/overview'));
+    await page.getByRole('heading', { name: 'Sign in' }).waitFor();
+    assert.ok(page.url().includes('/login'));
+    assert.equal(await page.getByRole('navigation', { name: 'SOC Modules' }).count(), 0);
 
-    const navLinks = await page.getByRole('navigation', { name: 'SOC Modules' }).getByRole('link').allTextContents();
-    assert.deepEqual(navLinks, ['Log Explorer', 'SOC Overview']);
-    assert.equal(await page.getByLabel('Operator API Key').count(), 0);
-    assert.deepEqual(sessionCalls, []);
+    await page.locator('input:not([type=password]):not([type=checkbox])').first().fill('admin');
+    await page.locator('input[type=password]').fill('browser-test-only');
+    await page.getByRole('button', { name: 'Sign in' }).click();
+
+    const nav = page.getByRole('navigation', { name: 'SOC Modules' });
+    await nav.waitFor();
+    assert.ok(page.url().includes('/log-explorer'));
+    assert.deepEqual(loginBody, { username: 'admin', operator_key: 'browser-test-only' });
+    assert.deepEqual(await nav.getByRole('link').allTextContents(), ['Log Explorer', 'Users and access']);
+    await page.getByText('System healthy').waitFor();
 
     const bodyText = await page.evaluate(() => document.body.innerText);
-    assert.ok(!/Model V3|Model VQ|Isolation Forest|XGBoost|Machine Learning/i.test(bodyText));
+    assert.ok(!/SOC Overview|Model V3|Model VQ|Isolation Forest|XGBoost|Machine Learning/i.test(bodyText));
   } finally {
     await page.close();
   }
@@ -159,7 +162,9 @@ test('WS /ws/soc answers heartbeat, coalesces telemetry bursts, reconnects with 
 
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/v1/events/search') {
+    if (url.pathname === '/api/auth/session') {
+      await route.fulfill({ json: SIGNED_IN });
+    } else if (url.pathname === '/api/v1/events/search') {
       searchCount += 1;
       await route.fulfill({
         json: {
@@ -329,7 +334,7 @@ test('50,000 rows: virtualized EventTable bounded DOM, smooth scroll, keyboard s
   }
 });
 
-test('HTTP 429 retry recovers silently with zero error banner, drawer XSS immunity, pivots, and SOC Overview', async () => {
+test('HTTP 429 retry recovers silently with zero error banner, drawer XSS immunity, pivots, and no overflow', async () => {
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   const errors = [];
   page.on('pageerror', (err) => errors.push(err.message));
@@ -355,7 +360,9 @@ test('HTTP 429 retry recovers silently with zero error banner, drawer XSS immuni
 
   await page.route('**/api/**', async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === '/api/v1/events/search') {
+    if (url.pathname === '/api/auth/session') {
+      await route.fulfill({ json: SIGNED_IN });
+    } else if (url.pathname === '/api/v1/events/search') {
       searchAttempts += 1;
       // Simulate transient HTTP 429 on first search call (with 1s Retry-After)
       if (searchAttempts === 1) {
@@ -473,36 +480,6 @@ test('HTTP 429 retry recovers silently with zero error banner, drawer XSS immuni
           summary: { total: 500, online: 487, offline: 13 },
         },
       });
-    } else if (url.pathname === '/api/risk-events') {
-      await route.fulfill({
-        json: {
-          ok: true,
-          risk_events: [
-            {
-              id: 1,
-              agent_id: 'ep-usb',
-              hostname: 'USB-HOST-1',
-              username: 'alice',
-              risk_score: 94,
-              created_at: new Date().toISOString(),
-              correlated_signals_json: {
-                cert_scenarios: [{ id: 'CERT-EXFIL', description: 'Bulk archive staging' }],
-                heuristics: {
-                  detections: [
-                    {
-                      scenario: 'Sensitive File Staging',
-                      severity: 'CRITICAL',
-                      score: 94,
-                      reasons: ['High volume read/write pattern'],
-                    },
-                  ],
-                  domain_scores: { LOGON: 20, FILE: 92, DEVICE: 40, HTTP: 15 },
-                },
-              },
-            },
-          ],
-        },
-      });
     } else {
       await route.fulfill({ json: { items: [] } });
     }
@@ -553,24 +530,6 @@ test('HTTP 429 retry recovers silently with zero error banner, drawer XSS immuni
     await page.waitForFunction(() => window.location.search.includes('user_name=alice'));
     assert.equal(searchRequests.at(-1).filters.user_name, 'alice');
 
-    // Navigate to SOC Overview (renamed from SOC Matrix)
-    await page.getByRole('link', { name: 'SOC Overview', exact: true }).click();
-    await page.getByRole('heading', { name: 'SOC Overview' }).waitFor();
-    await page.getByText('Endpoint & User Risk Overview', { exact: true }).waitFor();
-    await page.getByText('Attack Surface & Domain Vectors', { exact: true }).waitFor();
-    await page.getByText('Online Fleet Ratio', { exact: true }).waitFor();
-    await page.getByText('Mean Threat Score', { exact: true }).waitFor();
-    await page.getByText('Top Risk Entities', { exact: true }).waitFor();
-
-    // Open behavioral drill-down drawer and verify zero ML/V3 labels
-    const overviewRow = page.getByRole('row').filter({ hasText: 'USB-HOST-1' });
-    await overviewRow.click();
-    await page.getByRole('dialog').getByText('SOC Action Protocol', { exact: true }).waitFor();
-    await page.getByRole('dialog').getByText('Sensitive File Staging', { exact: true }).waitFor();
-    const drawerText = await page.getByRole('dialog').innerText();
-    assert.ok(!/Model V3|Isolation Forest|RVFL|Forecasted/i.test(drawerText));
-    await page.keyboard.press('Escape');
-
     // Verify white body background & zero overflow on desktop + mobile (390px)
     const desktopMetrics = await page.evaluate(() => ({
       bg: getComputedStyle(document.body).backgroundColor,
@@ -586,14 +545,7 @@ test('HTTP 429 retry recovers silently with zero error banner, drawer XSS immuni
     );
     assert.ok(mobileOverflow <= 1, `Mobile overflowX=${mobileOverflow}`);
 
-    await page.getByRole('button', { name: 'Open navigation menu' }).click();
-    await page.getByRole('navigation', { name: 'Mobile SOC Modules' }).getByRole('link', { name: 'Log Explorer' }).click();
-    await page.getByRole('heading', { name: 'Log Explorer' }).waitFor();
-
-    const postNavMobileOverflow = await page.evaluate(
-      () => document.documentElement.scrollWidth - window.innerWidth,
-    );
-    assert.ok(postNavMobileOverflow <= 1, `Log Explorer mobile overflowX=${postNavMobileOverflow}`);
+    await page.getByRole('navigation', { name: 'SOC Modules' }).getByRole('link', { name: 'Log Explorer' }).waitFor();
 
     assert.deepEqual(errors, []);
   } finally {
