@@ -605,6 +605,7 @@ class PostgresStorage(BaseStorage):
                     decrypted_hash = self._sha256_hex(self._stable_json(decrypted_payload))
 
                     # Authoritative Identity Check via payload_registry (I03, I05)
+                    registry_checked = False
                     try:
                         cursor.execute(
                             self._sql("""
@@ -619,6 +620,7 @@ class PostgresStorage(BaseStorage):
                             (payload_id, agent_id, cipher_hash, decrypted_hash),
                         )
                         reg_row = cursor.fetchone()
+                        registry_checked = True
                         if not reg_row:
                             cursor.execute(
                                 self._sql("SELECT ciphertext_hash, decrypted_hash FROM payload_registry WHERE payload_id = %s"),
@@ -637,6 +639,14 @@ class PostgresStorage(BaseStorage):
                             raise
                         # Table may not exist yet in lightweight test setups without migrations
                         pass
+                    if not registry_checked:
+                        # received_at is the arrival time, so ON CONFLICT (payload_id, received_at) no longer
+                        # catches a resend; without the registry, look the payload up instead.
+                        cursor.execute(self._sql("SELECT 1 FROM raw_payloads WHERE payload_id = %s LIMIT 1"),
+                                       (payload_id,))
+                        if cursor.fetchone():
+                            conn.commit()
+                            return False
 
                     raw_seq: int | None = None
                     if not is_sqlite and has_mt:
@@ -663,7 +673,7 @@ class PostgresStorage(BaseStorage):
                                 hostname, username, crypto_scheme, key_id, nonce_hash, ciphertext_hash, decrypted_payload_hash,
                                 encrypted_envelope_json, validation_status, tenant_id, ingest_seq
                             ) VALUES (
-                                %s, %s, COALESCE(%s::timestamp, CURRENT_TIMESTAMP), %s, %s,
+                                %s, %s, CURRENT_TIMESTAMP, %s, %s,
                                 %s, %s, %s, %s, %s, %s, %s,
                                 %s, %s, %s, %s
                             )
@@ -673,7 +683,6 @@ class PostgresStorage(BaseStorage):
                             (
                                 payload_id,
                                 decrypted_payload.get("agent_id"),
-                                decrypted_payload.get("collected_at"),
                                 envelope.get("created_at"),
                                 decrypted_payload.get("collected_at"),
                                 decrypted_payload.get("hostname"),
@@ -697,7 +706,7 @@ class PostgresStorage(BaseStorage):
                                 hostname, username, crypto_scheme, key_id, nonce_hash, ciphertext_hash, decrypted_payload_hash,
                                 encrypted_envelope_json, validation_status
                             ) VALUES (
-                                %s, %s, COALESCE(%s::timestamp, CURRENT_TIMESTAMP), %s, %s,
+                                %s, %s, CURRENT_TIMESTAMP, %s, %s,
                                 %s, %s, %s, %s, %s, %s, %s,
                                 %s, %s
                             )
@@ -707,7 +716,6 @@ class PostgresStorage(BaseStorage):
                             (
                                 payload_id,
                                 decrypted_payload.get("agent_id"),
-                                decrypted_payload.get("collected_at"),
                                 envelope.get("created_at"),
                                 decrypted_payload.get("collected_at"),
                                 decrypted_payload.get("hostname"),
