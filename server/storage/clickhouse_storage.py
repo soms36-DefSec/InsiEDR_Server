@@ -1000,7 +1000,7 @@ class ClickHouseStorage:
                    decrypted_payload_hash, encrypted_envelope_json, validation_status
             FROM raw_payloads
             {where_sql}
-            ORDER BY received_at DESC
+            ORDER BY received_at DESC, payload_id DESC
             LIMIT %(limit)s OFFSET %(offset)s
         """
         params["limit"] = limit

@@ -1322,7 +1322,7 @@ class PostgresStorage(BaseStorage):
                            encrypted_envelope_json, validation_status
                     FROM raw_payloads rp
                     {where_sql}
-                    ORDER BY rp.received_at DESC
+                    ORDER BY rp.received_at DESC, rp.payload_id DESC
                     LIMIT %s OFFSET %s
                     """,
                     tuple(params + [limit, offset]),

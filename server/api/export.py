@@ -496,6 +496,32 @@ def _prepare_training_export_page(storage, rows: list[dict[str, Any]]) -> None:
             row["_features_loaded"] = True
 
 
+def _freeze_export_window(filters: dict[str, Any]) -> dict[str, Any]:
+    """Pin the export to the logs that existed when it started (bug 4).
+
+    The training exports page newest-first with LIMIT/OFFSET; logs arriving mid-export would shift every later
+    page, repeating rows and pushing the oldest ones past the row limit.
+    """
+    frozen = dict(filters)
+    if not frozen.get("end_time"):
+        frozen["end_time"] = datetime.now(timezone.utc).isoformat()
+    return frozen
+
+
+def _training_page(storage, filters: dict[str, Any], limit: int, offset: int,
+                   seen: set[str]) -> tuple[list[dict[str, Any]], int]:
+    """One page of logs without rows already exported. Returns (new rows, rows fetched) so paging stays exact."""
+    fetched = storage.list_logs(limit=limit, offset=offset, **filters)
+    fresh = []
+    for row in fetched:
+        key = str(row.get("payload_id") or row.get("id") or "")
+        if key and key in seen:
+            continue
+        seen.add(key)
+        fresh.append(row)
+    return fresh, len(fetched)
+
+
 def _extract_parameters(storage, row: dict[str, Any]) -> dict[str, Any]:
     """Extract model training feature parameters from a telemetry log record."""
     # 1. First extract on-the-fly from decrypted collector payload (Zero DB queries!)
@@ -508,7 +534,8 @@ def _extract_parameters(storage, row: dict[str, Any]) -> dict[str, Any]:
                 if key not in ("collectors", "payload_id", "agent_id", "hostname", "username", "collected_at"):
                     features[key] = value
         for collector in payload_obj.get("collectors", []):
-            if not isinstance(collector, dict) or collector.get("status") != "success":
+            # Every status counts: critical and failed windows are the ones the ML team most needs (bug 3).
+            if not isinstance(collector, dict):
                 continue
             col_payload = collector.get("payload")
             if not isinstance(col_payload, dict):
@@ -601,13 +628,15 @@ def _build_excel_training_dataset(
 
     offset = 0
     exported = 0
+    filters = _freeze_export_window(filters)
+    seen: set[str] = set()
     all_rows_data = []
     all_feature_keys = set()
 
     while exported < limit:
         batch_limit = min(CHUNK_BATCH_SIZE, limit - exported)
-        rows = storage.list_logs(limit=batch_limit, offset=offset, **filters)
-        if not rows:
+        rows, fetched = _training_page(storage, filters, batch_limit, offset, seen)
+        if not fetched:
             break
         _prepare_training_export_page(storage, rows)
 
@@ -635,7 +664,7 @@ def _build_excel_training_dataset(
             )])
             all_rows_data.append((user, collected_at, agent_id, hostname, parameters))
 
-        count = len(rows)
+        count = fetched
         exported += count
         offset += count
         if count < batch_limit:
@@ -714,11 +743,13 @@ def _stream_csv_training_dataset(
 
     offset = 0
     exported = 0
+    filters = _freeze_export_window(filters)
+    seen: set[str] = set()
 
     while exported < limit:
         batch_limit = min(CHUNK_BATCH_SIZE, limit - exported)
-        rows = storage.list_logs(limit=batch_limit, offset=offset, **filters)
-        if not rows:
+        rows, fetched = _training_page(storage, filters, batch_limit, offset, seen)
+        if not fetched:
             break
         _prepare_training_export_page(storage, rows)
 
@@ -754,7 +785,7 @@ def _stream_csv_training_dataset(
         buffer.seek(0)
         buffer.truncate(0)
 
-        count = len(rows)
+        count = fetched
         exported += count
         offset += count
         if count < batch_limit:
@@ -769,11 +800,13 @@ def _stream_json_training_dataset(
     """Generator yielding NDJSON lines for ML training dataset."""
     offset = 0
     exported = 0
+    filters = _freeze_export_window(filters)
+    seen: set[str] = set()
 
     while exported < limit:
         batch_limit = min(CHUNK_BATCH_SIZE, limit - exported)
-        rows = storage.list_logs(limit=batch_limit, offset=offset, **filters)
-        if not rows:
+        rows, fetched = _training_page(storage, filters, batch_limit, offset, seen)
+        if not fetched:
             break
         _prepare_training_export_page(storage, rows)
 
@@ -801,7 +834,7 @@ def _stream_json_training_dataset(
             }
             yield json.dumps(record, default=str) + "\n"
 
-        count = len(rows)
+        count = fetched
         exported += count
         offset += count
         if count < batch_limit:
