@@ -180,6 +180,8 @@ async def system_health(
             retention = {"error": type(exc).__name__}
 
         alerts = list(snap.get("alerts") or [])
+        from server.ingestion.ingest_warnings import ingest_warnings
+        alerts.extend(ingest_warnings.alerts())
         if ch_status == "unavailable" and getattr(storage, "telemetry_read_backend", "postgres") == "clickhouse":
             alerts.append("clickhouse_unavailable")
         if ep_counts["offline"] > 0:

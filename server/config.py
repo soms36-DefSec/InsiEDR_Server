@@ -705,6 +705,15 @@ class ServerConfig:
         return out
 
     @property
+    def max_future_skew_hours(self) -> int:
+        """Events dated further ahead than this are refused. Smaller clock errors are stored and flagged."""
+        try:
+            value = int(os.environ.get("INSIEDR_MAX_FUTURE_SKEW_HOURS", "48"))
+        except ValueError:
+            value = 48
+        return min(max(value, 1), 24 * 365)
+
+    @property
     def replay_window_hours(self) -> int:
         raw = os.environ.get("INSIEDR_REPLAY_WINDOW_HOURS", "24")
         try:

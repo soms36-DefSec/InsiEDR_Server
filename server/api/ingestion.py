@@ -30,6 +30,7 @@ from server.api.errors import AuthenticationError, ForbiddenError
 from server.config import config
 from server.ingestion.admission import AdmissionController
 from server.ingestion.decompression import DecompressionError, decompress_bytes_bounded, read_bounded_payload
+from server.ingestion.ingest_warnings import CLOCK_AHEAD, UNDECRYPTABLE, ingest_warnings
 from server.ingestion.kafka_buffer import submit_telemetry
 from server.ingestion.models import (
     AgentPolicyResponse,
@@ -74,6 +75,49 @@ class UnsupportedMediaTypeError(ValueError):
     status_code = 415
 
 
+# Retry interval suggested to agents for a batch the server cannot decrypt (the agent caps waits at 120 s).
+UNDECRYPTABLE_RETRY_MS = 60_000
+
+
+class UndecryptableBatchError(Exception):
+    """The envelope is well formed but no configured key opens it (wrong, missing or expired key).
+
+    Deliberately not a ValueError: a 4xx answer makes the agent discard the batch for good, but the logs are
+    fine and arrive once the key is fixed, so the routes answer 503 and the agent keeps retrying.
+    """
+
+    status_code = 503
+
+    def __init__(self, scheme: str, key_id: str, reason: str) -> None:
+        super().__init__(f"Cannot decrypt this batch with the server's keys (scheme {scheme}, key_id "
+                         f"'{key_id or '-'}'): {reason}")
+        self.scheme, self.key_id, self.reason = scheme, key_id, reason
+
+
+def _decrypt_envelope(plugin: Any, envelope: Mapping[str, Any], scheme: str) -> bytes:
+    try:
+        return plugin.decrypt(envelope)
+    except Exception as exc:
+        raise UndecryptableBatchError(scheme, str(envelope.get("key_id") or ""), str(exc)[:200]) from exc
+
+
+def _undecryptable_reply(exc: UndecryptableBatchError, endpoint_id: str, client_ip: str | None) -> dict[str, Any]:
+    ingestion_metrics.inc("ingest_undecryptable_batches_total")
+    ingest_warnings.note(UNDECRYPTABLE, endpoint_id)
+    logger.error(
+        "Cannot decrypt a batch from %s (%s): scheme %s, key_id '%s': %s. The agent keeps it and retries; check "
+        "INSIEDR_AES_KEY / INSIEDR_PREVIOUS_AES_KEYS on the server and the key on that PC.",
+        endpoint_id or "unknown agent", client_ip or "unknown address", exc.scheme, exc.key_id, exc.reason,
+    )
+    return {
+        "ok": False,
+        "status_code": 503,
+        "error": "undecryptable_batch",
+        "detail": str(exc),
+        "retry_after_ms": UNDECRYPTABLE_RETRY_MS,
+    }
+
+
 def _normalize_content_type(raw: str | None) -> str:
     return (raw or "").split(";", 1)[0].strip().lower()
 
@@ -103,10 +147,10 @@ def _decode_protobuf_batch_bytes(raw_bytes: bytes, headers: Mapping[str, str]) -
         scheme = str(envelope_obj.get("scheme") or "")
         plugin = registry.get(scheme)
         if plugin is None:
-            raise ValueError(f"Unsupported crypto scheme: {scheme}")
+            raise UndecryptableBatchError(scheme, str(envelope_obj.get("key_id") or ""), "no key configured for this scheme")
         if hasattr(plugin, "validate_envelope"):
             plugin.validate_envelope(envelope_obj)
-        plaintext = plugin.decrypt(envelope_obj)
+        plaintext = _decrypt_envelope(plugin, envelope_obj, scheme)
         inner_encoding = envelope_obj.get("compression") or headers.get("X-PAYLOAD-COMPRESSION") or headers.get("x-payload-compression")
         if inner_encoding:
             plaintext = decompress_bytes_bounded(plaintext, str(inner_encoding), MAX_DECODED_BATCH_BYTES)
@@ -148,10 +192,10 @@ def _decode_json_batch_bytes(raw_bytes: bytes, headers: Mapping[str, str]) -> tu
     if scheme in (CRYPTO_SCHEME_AESGCM, CRYPTO_SCHEME_HPKE):
         plugin = registry.get(str(scheme))
         if plugin is None:
-            raise ValueError(f"Unsupported crypto scheme: {scheme}")
+            raise UndecryptableBatchError(str(scheme), str(obj.get("key_id") or ""), "no key configured for this scheme")
         if hasattr(plugin, "validate_envelope"):
             plugin.validate_envelope(obj)
-        plaintext = plugin.decrypt(obj)
+        plaintext = _decrypt_envelope(plugin, obj, str(scheme))
         inner_encoding = obj.get("compression") or headers.get("X-PAYLOAD-COMPRESSION") or headers.get("x-payload-compression")
         if inner_encoding:
             plaintext = decompress_bytes_bounded(plaintext, str(inner_encoding), MAX_DECODED_BATCH_BYTES)
@@ -281,21 +325,30 @@ def _screen_batch(
             "send an AES-256-GCM or HPKE WireEnvelope",
         )
     window_hours = config.replay_window_hours
-    screened, counts = screen_event_times(batch, replay_window_hours=window_hours)
+    future_hours = config.max_future_skew_hours
+    screened, counts = screen_event_times(batch, replay_window_hours=window_hours, max_future_hours=future_hours)
+    if counts.get("ahead"):
+        ingestion_metrics.inc("ingest_clock_ahead_events_total", counts["ahead"])
+        ingest_warnings.note(CLOCK_AHEAD, str(batch.endpoint_id))
+        logger.warning(
+            "Clock on %s runs about %d min ahead: stored %d events from batch %s with their own (future) time. "
+            "Fix that PC's clock; its events sort ahead of the real time until then.",
+            batch.endpoint_id, counts["max_ahead_seconds"] // 60, counts["ahead"], batch.batch_id,
+        )
     rejected = counts["too_old"] + counts["too_new"]
     if rejected:
         ingestion_metrics.inc("ingest_rejected_events_total", rejected)
         logger.warning(
-            "Dropped %d of %d events from batch %s (%s): %d older than %dh, %d more than 5 min in the future",
+            "Dropped %d of %d events from batch %s (%s): %d older than %dh, %d more than %dh in the future",
             rejected, batch.event_count, batch.batch_id, batch.endpoint_id,
-            counts["too_old"], window_hours, counts["too_new"],
+            counts["too_old"], window_hours, counts["too_new"], future_hours,
         )
     if screened is None:
         ingestion_metrics.inc("ingest_rejected_batches_total")
         return None, rejected, (
             422,
             f"All {batch.event_count} events are outside the accepted event_time window [now - {window_hours}h, "
-            f"now + 5 min]: {counts['too_old']} too old, {counts['too_new']} in the future",
+            f"now + {future_hours}h]: {counts['too_old']} too old, {counts['too_new']} in the future",
         )
     return screened, rejected, None
 
@@ -470,6 +523,11 @@ async def ingest_batch(request: Request, storage=Depends(get_storage)):
 
         try:
             batch, envelope = _decode_batch_request_body(raw, request)
+        except UndecryptableBatchError as exc:
+            ingestion_metrics.inc("ingest_rejected_batches_total")
+            body = _undecryptable_reply(exc, agent.agent_id, extract_client_ip(request))
+            return JSONResponse(body, status_code=503,
+                                headers={"Retry-After": str(UNDECRYPTABLE_RETRY_MS // 1000)})
         except UnsupportedMediaTypeError as exc:
             ingestion_metrics.inc("ingest_rejected_batches_total")
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=415)
@@ -928,6 +986,11 @@ async def _handle_agent_ingest_ws(websocket: WebSocket) -> None:
                 try:
                     decoded_bytes = decompress_bytes_bounded(raw_bytes, encoding, MAX_DECODED_BATCH_BYTES)
                     batch, envelope = _decode_batch_request_body(decoded_bytes, websocket, force_protobuf=True)
+                except UndecryptableBatchError as exc:
+                    ingestion_metrics.inc("ingest_rejected_batches_total")
+                    await websocket.send_text(json.dumps(
+                        _undecryptable_reply(exc, agent.agent_id, extract_client_ip(websocket))))
+                    continue
                 except (UnsupportedMediaTypeError, DecompressionError, PydanticValidationError, ProtoDecodeError, ValueError) as exc:
                     ingestion_metrics.inc("ingest_rejected_batches_total")
                     err_status = int(getattr(exc, "status_code", 422))
@@ -951,6 +1014,11 @@ async def _handle_agent_ingest_ws(websocket: WebSocket) -> None:
                     continue
                 try:
                     batch, envelope = _decode_json_batch_bytes(raw_utf8, websocket.headers)
+                except UndecryptableBatchError as exc:
+                    ingestion_metrics.inc("ingest_rejected_batches_total")
+                    await websocket.send_text(json.dumps(
+                        _undecryptable_reply(exc, agent.agent_id, extract_client_ip(websocket))))
+                    continue
                 except (DecompressionError, PydanticValidationError, ValueError) as exc:
                     ingestion_metrics.inc("ingest_rejected_batches_total")
                     err_status = int(getattr(exc, "status_code", 422))

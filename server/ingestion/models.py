@@ -172,7 +172,7 @@ class AgentPolicyResponse(BaseModel):
     signature_hmac: str | None = None
 
 
-MAX_FUTURE_SKEW = timedelta(minutes=5)
+MAX_FUTURE_SKEW = timedelta(minutes=5)  # events further ahead than this are flagged as a clock problem
 
 
 def screen_event_times(
@@ -181,19 +181,24 @@ def screen_event_times(
     replay_window_hours: int,
     now: datetime | None = None,
     max_future_skew: timedelta = MAX_FUTURE_SKEW,
+    max_future_hours: int = 48,
 ) -> tuple[TelemetryBatch | None, dict[str, int]]:
-    """Drop events whose event_time is outside ``[now - replay_window_hours, now + max_future_skew]`` (F9).
+    """Drop events whose event_time is outside ``[now - replay_window_hours, now + max_future_hours]`` (F9).
 
-    Uses the same bounds as the legacy route's ``_validate_age``. Naive timestamps count as UTC. Returns the
-    batch with only the in-window events (the same object when nothing was dropped, ``None`` when nothing is
-    left) and ``{"too_old": n, "too_new": m}``. The batch keeps its sequence range, so dropping events does not
-    look like a sequence gap.
+    Events between ``max_future_skew`` (5 min) and ``max_future_hours`` ahead are kept and counted as ``ahead``:
+    they come from a PC whose clock runs fast, and refusing them would make the agent discard real logs. They are
+    stored unchanged (rewriting their time would break idempotent retries). Naive timestamps count as UTC. Returns
+    the batch with only the kept events (the same object when nothing was dropped, ``None`` when nothing is left)
+    and ``{"too_old": n, "too_new": m, "ahead": k, "max_ahead_seconds": s}``. The batch keeps its sequence range,
+    so dropping events does not look like a sequence gap.
     """
     current = now or datetime.now(timezone.utc)
     oldest = current - timedelta(hours=replay_window_hours)
-    newest = current + max_future_skew
+    flag_after = current + max_future_skew
+    newest = current + max(timedelta(hours=max_future_hours), max_future_skew)
     kept: list[TelemetryEvent] = []
-    too_old = too_new = 0
+    too_old = too_new = ahead = 0
+    max_ahead = 0.0
     for ev in batch.events:
         ev_time = ev.event_time if ev.event_time.tzinfo else ev.event_time.replace(tzinfo=timezone.utc)
         if ev_time < oldest:
@@ -201,8 +206,11 @@ def screen_event_times(
         elif ev_time > newest:
             too_new += 1
         else:
+            if ev_time > flag_after:
+                ahead += 1
+                max_ahead = max(max_ahead, (ev_time - current).total_seconds())
             kept.append(ev)
-    counts = {"too_old": too_old, "too_new": too_new}
+    counts = {"too_old": too_old, "too_new": too_new, "ahead": ahead, "max_ahead_seconds": int(max_ahead)}
     if not kept:
         return None, counts
     if len(kept) == len(batch.events):

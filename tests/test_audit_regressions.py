@@ -861,13 +861,15 @@ def test_previous_aes_keys_fixed_expiry_across_server_restart_and_deadline(monke
         app2 = create_app(storage=storage, apply_migrations=False)
         with TestClient(app2) as client2:
             r_exact = client2.post("/api/v1/ingest/batch", json=frozen_wire_batch, headers=headers)
-            assert r_exact.status_code == 422
-            assert "expired" in r_exact.json()["error"].lower()
+            # Refused, but as "retry later": a 4xx would make the agent discard logs that a key fix recovers.
+            assert r_exact.status_code == 503
+            assert r_exact.json()["error"] == "undecryptable_batch"
+            assert "expired" in r_exact.json()["detail"].lower()
 
-            # Past deadline: still rejected cleanly
+            # Past deadline: still refused the same way
             monkeypatch.setattr(aes_mod, "_utc_now", lambda: datetime(2026, 12, 1, 12, 5, 0, tzinfo=timezone.utc))
             r_after = client2.post("/api/v1/ingest/batch", json=frozen_wire_batch, headers=headers)
-            assert r_after.status_code == 422
-            assert "expired" in r_after.json()["error"].lower()
+            assert r_after.status_code == 503
+            assert "expired" in r_after.json()["detail"].lower()
     finally:
         conn.close()
