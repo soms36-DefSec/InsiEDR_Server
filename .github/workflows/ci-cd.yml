@@ -255,7 +255,7 @@ jobs:
           # every run, so they fail CI as soon as a fix is published.
           jq -r --arg c "$COMPONENT" '[.Results[]? | .Target as $t | .Vulnerabilities[]?
             | (if (.FixedVersion // "") == "" then "::warning::" else "::error::" end)
-              + "\($c) image: \(.Severity) \(.VulnerabilityID) in \(.PkgName) \(.InstalledVersion) (\($t)), fixed in \(.FixedVersion // "no fix yet")"]
+              + "\($c) image: \(.Severity) \(.VulnerabilityID) in \(.PkgName) \(.InstalledVersion) (\(.PkgPath // $t)), fixed in \(.FixedVersion // "no fix yet")"]
             | unique | .[:30][]' "$report"
           fixable=$(jq '[.Results[]?.Vulnerabilities[]? | select((.FixedVersion // "") != "")] | length' "$report")
           unfixed=$(jq '[.Results[]?.Vulnerabilities[]? | select((.FixedVersion // "") == "")] | length' "$report")

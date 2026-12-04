@@ -37,8 +37,9 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH="/app"
 
-# Only runtime libraries; healthchecks use Python's standard library.
-RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources && apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+# Only runtime libraries; healthchecks use Python's standard library. The upgrade takes Debian security fixes
+# published after the base image was built.
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources && apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 upgrade -y && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
     libpq5 \
     && rm -rf /var/lib/apt/lists/*
 

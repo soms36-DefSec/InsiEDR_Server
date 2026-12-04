@@ -25,3 +25,16 @@ tests/test_hardening_verification.py:generic-api-key:871
 # tests/test_role_login.py: a deliberately wrong password for the lockout test.
 6e6d5aa78fe481d24afced8c86f66fd8252f04b6:tests/test_role_login.py:generic-api-key:140
 tests/test_role_login.py:generic-api-key:137
+
+# tests/test_telemetry_interceptors.py: a fake "curl -u admin:..." command line used as detection input.
+7a97dec67b93120aae5886b1c91c387e3bcac6fc:tests/test_telemetry_interceptors.py:curl-auth-user:61
+tests/test_telemetry_interceptors.py:curl-auth-user:61
+
+# The current-files scan reports paths under /repo/ (the container mount), so it needs these spellings.
+/repo/shared/crypto_utils.py:generic-api-key:310
+/repo/tests/test_keystroke_ml_dataset.py:generic-api-key:62
+/repo/tests/test_audit_regressions.py:curl-auth-user:185
+/repo/tests/test_audit_regressions.py:generic-api-key:755
+/repo/tests/test_hardening_verification.py:generic-api-key:871
+/repo/tests/test_role_login.py:generic-api-key:137
+/repo/tests/test_telemetry_interceptors.py:curl-auth-user:61
