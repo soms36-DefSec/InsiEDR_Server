@@ -2,6 +2,9 @@
 
 # Backend/API (FastAPI ASGI Full-Stack)
 fastapi>=0.110.0
+# FastAPI calls opentelemetry's get_logger() with arguments that opentelemetry-api 1.46.0 (2026-12-04) no longer
+# accepts, which breaks every request. Remove this pin once a FastAPI release supports 1.46.
+opentelemetry-api>=1.45,<1.46
 uvicorn[standard]>=0.28.0
 httpx>=0.27.0
 redis>=5.0.0
