@@ -25,8 +25,8 @@ RUN npm run build
 # -----------------------------------------------------------------------------
 FROM nginx:alpine AS runtime
 
-# Remove default nginx configurations
-RUN rm -rf /usr/share/nginx/html/* /etc/nginx/conf.d/*
+# Take Alpine security fixes published after the base image was built, then remove default nginx configurations
+RUN apk upgrade --no-cache && rm -rf /usr/share/nginx/html/* /etc/nginx/conf.d/*
 
 # Copy custom hardened frontend server configuration
 COPY nginx/frontend.conf /etc/nginx/nginx.conf

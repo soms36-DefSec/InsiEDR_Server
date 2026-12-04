@@ -47,7 +47,7 @@ COPY requirements.txt requirements-postgres.txt ./
 
 # Copy pre-compiled wheels from builder and install
 COPY --from=python-builder /wheels /wheels
-RUN pip install --no-cache-dir --upgrade "pip>=26.2" \
+RUN pip install --no-cache-dir --upgrade "pip>=26.2" "setuptools>=84.1" \
     && pip install --no-cache-dir --no-index --find-links=/wheels -r requirements.txt -r requirements-postgres.txt \
     && rm -rf /wheels
 

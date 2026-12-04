@@ -1,0 +1,27 @@
+# Gitleaks findings reviewed on 2026-12-04 and confirmed not to be secrets.
+# Format: <commit>:<file>:<rule>:<line> for Git history, <file>:<rule>:<line> for the current files.
+# Never add the real AES key or passwords here: those findings stay visible until the key is replaced.
+
+# shared/crypto_utils.py: a function signature (public_key_to_str), not a key.
+7a97dec67b93120aae5886b1c91c387e3bcac6fc:shared/crypto_utils.py:generic-api-key:223
+shared/crypto_utils.py:generic-api-key:310
+
+# tests/test_keystroke_ml_dataset.py: dataset column names.
+40293def9a92fb150527027c2590aadac6a72263:tests/test_keystroke_ml_dataset.py:generic-api-key:62
+tests/test_keystroke_ml_dataset.py:generic-api-key:62
+
+# tests/test_audit_regressions.py: a fake "curl -u admin:..." command line used as detection input.
+6ccd3e04888cb8b13be528f99a3a3f9e1407596e:tests/test_audit_regressions.py:curl-auth-user:185
+tests/test_audit_regressions.py:curl-auth-user:185
+
+# tests/test_audit_regressions.py: a test-only environment value.
+b3f2ae04f295e556206d7b7192acc710f489bec3:tests/test_audit_regressions.py:generic-api-key:755
+tests/test_audit_regressions.py:generic-api-key:755
+
+# tests/test_hardening_verification.py: a test-only environment value.
+cf0ec65bba0b9d0d2d13e5547c2d10613e61ace3:tests/test_hardening_verification.py:generic-api-key:871
+tests/test_hardening_verification.py:generic-api-key:871
+
+# tests/test_role_login.py: a deliberately wrong password for the lockout test.
+6e6d5aa78fe481d24afced8c86f66fd8252f04b6:tests/test_role_login.py:generic-api-key:140
+tests/test_role_login.py:generic-api-key:137

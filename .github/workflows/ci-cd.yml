@@ -40,13 +40,15 @@ jobs:
             # The checkout belongs to the runner user, not the container's: let git read it (safe.directory).
             docker run --rm --network none -v "$PWD:/repo:ro" -v "$out:/out" -w /repo \
               -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' "$GITLEAKS_IMAGE" "$mode" \
-              --redact=100 --no-banner "${extra[@]}" --report-format json --report-path "/out/$mode.json" /repo || status=1
+              --redact=100 --no-banner "${extra[@]}" --gitleaks-ignore-path /repo/.gitleaksignore \
+              --report-format json --report-path "/out/$mode.json" /repo || status=1
           done
-          # Findings as annotations (public): rule, file, line and commit only. Secret values are redacted.
+          # Findings as annotations (public): rule, file, line, commit and the fingerprint to put in .gitleaksignore
+          # once a finding is reviewed as harmless. Secret values are redacted.
           for mode in git dir; do
             [[ -s "$out/$mode.json" ]] || continue
             jq -r --arg m "$mode" 'length as $n | "::warning::gitleaks \($m): \($n) finding(s)",
-              (.[:25][] | "::error file=\(.File),line=\(.StartLine)::\($m) \(.RuleID) in \(.File):\(.StartLine) commit \((.Commit // "-")[:8]) \((.Date // "")[:10])")' \
+              (.[:25][] | "::error file=\(.File),line=\(.StartLine)::\($m) \(.RuleID) commit \((.Commit // "-")[:8]) \((.Date // "")[:10]) fingerprint \(.Fingerprint)")' \
               "$out/$mode.json"
           done
           exit "$status"
@@ -88,7 +90,7 @@ jobs:
           ref: ${{ vars.INSIEDR_AGENT_REF }}
           path: .ci/windows-agent
           persist-credentials: false
-      - run: python -m pip install --upgrade pip
+      - run: python -m pip install --upgrade pip "setuptools>=84.1"
       - run: python -m pip install -r requirements.txt -r requirements-postgres.txt -r requirements-test.txt
       - run: ruff check --output-format=github
       - run: mypy
@@ -152,7 +154,7 @@ jobs:
         with:
           python-version: '3.11'
           cache: pip
-      - run: python -m pip install --upgrade pip
+      - run: python -m pip install --upgrade pip "setuptools>=84.1"
       - run: python -m pip install -r requirements.txt -r requirements-postgres.txt -r requirements-test.txt
       - name: Verify Kafka ingestion, storage recovery and agent ACKs
         env:
@@ -249,12 +251,16 @@ jobs:
           trivy image --input "/images/$COMPONENT.tar" --scanners vuln --severity HIGH,CRITICAL \
             --format json --output "/reports/$COMPONENT.vulns.json"
           report="$RUNNER_TEMP/reports/$COMPONENT.vulns.json"
+          # Fixable findings fail the job; ones with no fixed version yet are listed as warnings and re-checked on
+          # every run, so they fail CI as soon as a fix is published.
           jq -r --arg c "$COMPONENT" '[.Results[]? | .Target as $t | .Vulnerabilities[]?
-            | "::error::\($c) image: \(.Severity) \(.VulnerabilityID) in \(.PkgName) \(.InstalledVersion) (\($t)), fixed in \(.FixedVersion // "no fix yet")"]
+            | (if (.FixedVersion // "") == "" then "::warning::" else "::error::" end)
+              + "\($c) image: \(.Severity) \(.VulnerabilityID) in \(.PkgName) \(.InstalledVersion) (\($t)), fixed in \(.FixedVersion // "no fix yet")"]
             | unique | .[:30][]' "$report"
-          count=$(jq '[.Results[]?.Vulnerabilities[]?] | length' "$report")
-          echo "HIGH/CRITICAL vulnerabilities in the $COMPONENT image: $count"
-          [[ "$count" == 0 ]]
+          fixable=$(jq '[.Results[]?.Vulnerabilities[]? | select((.FixedVersion // "") != "")] | length' "$report")
+          unfixed=$(jq '[.Results[]?.Vulnerabilities[]? | select((.FixedVersion // "") == "")] | length' "$report")
+          echo "HIGH/CRITICAL vulnerabilities in the $COMPONENT image: $fixable fixable, $unfixed without a fix yet"
+          [[ "$fixable" == 0 ]]
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
