@@ -22,7 +22,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
-      GITLEAKS_IMAGE: ${{ vars.GITLEAKS_IMAGE }}
+      # Repository variable when set, else this pinned digest (gitleaks v8.30.1).
+      GITLEAKS_IMAGE: ${{ vars.GITLEAKS_IMAGE || 'ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -32,8 +33,23 @@ jobs:
         run: |
           [[ "$GITLEAKS_IMAGE" =~ ^ghcr\.io/gitleaks/gitleaks@sha256:[0-9a-f]{64}$ ]]
           docker pull "$GITLEAKS_IMAGE"
-          docker run --rm --network none -v "$PWD:/repo:ro" -w /repo "$GITLEAKS_IMAGE" git --redact=100 --log-opts=--all /repo
-          docker run --rm --network none -v "$PWD:/repo:ro" -w /repo "$GITLEAKS_IMAGE" dir --redact=100 /repo
+          out="$RUNNER_TEMP/gitleaks"; mkdir -p "$out"; chmod 777 "$out"
+          status=0
+          for mode in git dir; do
+            extra=(); [[ "$mode" == git ]] && extra=(--log-opts=--all)
+            # The checkout belongs to the runner user, not the container's: let git read it (safe.directory).
+            docker run --rm --network none -v "$PWD:/repo:ro" -v "$out:/out" -w /repo \
+              -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' "$GITLEAKS_IMAGE" "$mode" \
+              --redact=100 --no-banner "${extra[@]}" --report-format json --report-path "/out/$mode.json" /repo || status=1
+          done
+          # Findings as annotations (public): rule, file, line and commit only. Secret values are redacted.
+          for mode in git dir; do
+            [[ -s "$out/$mode.json" ]] || continue
+            jq -r --arg m "$mode" 'length as $n | "::warning::gitleaks \($m): \($n) finding(s)",
+              (.[:25][] | "::error file=\(.File),line=\(.StartLine)::\($m) \(.RuleID) in \(.File):\(.StartLine) commit \((.Commit // "-")[:8]) \((.Date // "")[:10])")' \
+              "$out/$mode.json"
+          done
+          exit "$status"
 
   backend:
     runs-on: ubuntu-24.04
@@ -72,6 +88,7 @@ jobs:
           ref: ${{ vars.INSIEDR_AGENT_REF }}
           path: .ci/windows-agent
           persist-credentials: false
+      - run: python -m pip install --upgrade pip
       - run: python -m pip install -r requirements.txt -r requirements-postgres.txt -r requirements-test.txt
       - run: ruff check --output-format=github
       - run: mypy
@@ -92,7 +109,12 @@ jobs:
           }
       - name: Audit installed Python dependencies
         if: success() || failure()
-        run: python -m pip_audit --local
+        run: |
+          python -m pip_audit --local --format json --output "$RUNNER_TEMP/pip-audit.json" && exit 0
+          jq -r '.dependencies[] | select((.vulns // []) | length > 0) | .name as $n | .version as $v
+            | .vulns[] | "::error::pip-audit \($n) \($v): \(.id) fixed in \(.fix_versions | join(", "))"' \
+            "$RUNNER_TEMP/pip-audit.json" | sort -u | head -n 25
+          exit 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -130,6 +152,7 @@ jobs:
         with:
           python-version: '3.11'
           cache: pip
+      - run: python -m pip install --upgrade pip
       - run: python -m pip install -r requirements.txt -r requirements-postgres.txt -r requirements-test.txt
       - name: Verify Kafka ingestion, storage recovery and agent ACKs
         env:
@@ -196,7 +219,8 @@ jobs:
       matrix:
         component: [backend, frontend]
     env:
-      TRIVY_IMAGE: ${{ vars.TRIVY_IMAGE }}
+      # Repository variable when set, else this pinned digest (trivy 0.76.2).
+      TRIVY_IMAGE: ${{ vars.TRIVY_IMAGE || 'ghcr.io/aquasecurity/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb' }}
       COMPONENT: ${{ matrix.component }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -222,7 +246,15 @@ jobs:
             docker run --rm -v "$RUNNER_TEMP/image:/images:ro" -v "$RUNNER_TEMP/reports:/reports" "$TRIVY_IMAGE" "$@"
           }
           trivy image --input "/images/$COMPONENT.tar" --format cyclonedx --output "/reports/$COMPONENT.cdx.json"
-          trivy image --input "/images/$COMPONENT.tar" --scanners vuln --severity HIGH,CRITICAL --exit-code 1
+          trivy image --input "/images/$COMPONENT.tar" --scanners vuln --severity HIGH,CRITICAL \
+            --format json --output "/reports/$COMPONENT.vulns.json"
+          report="$RUNNER_TEMP/reports/$COMPONENT.vulns.json"
+          jq -r --arg c "$COMPONENT" '[.Results[]? | .Target as $t | .Vulnerabilities[]?
+            | "::error::\($c) image: \(.Severity) \(.VulnerabilityID) in \(.PkgName) \(.InstalledVersion) (\($t)), fixed in \(.FixedVersion // "no fix yet")"]
+            | unique | .[:30][]' "$report"
+          count=$(jq '[.Results[]?.Vulnerabilities[]?] | length' "$report")
+          echo "HIGH/CRITICAL vulnerabilities in the $COMPONENT image: $count"
+          [[ "$count" == 0 ]]
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
