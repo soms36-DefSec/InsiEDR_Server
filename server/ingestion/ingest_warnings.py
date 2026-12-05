@@ -12,6 +12,7 @@ import time
 WINDOW_SECONDS = 15 * 60
 UNDECRYPTABLE = "undecryptable_batches"
 CLOCK_AHEAD = "agent_clock_ahead"
+LATE_DROPPED = "late_events_dropped"
 _MAX_ENDPOINTS = 1000
 
 
@@ -34,7 +35,7 @@ class IngestWarnings:
             return sorted(e for e, seen in self._seen.get(kind, {}).items() if seen >= cutoff)
 
     def alerts(self, *, now: float | None = None) -> list[str]:
-        return [kind for kind in (UNDECRYPTABLE, CLOCK_AHEAD) if self.endpoints(kind, now=now)]
+        return [kind for kind in (UNDECRYPTABLE, CLOCK_AHEAD, LATE_DROPPED) if self.endpoints(kind, now=now)]
 
     def reset(self) -> None:
         with self._lock:

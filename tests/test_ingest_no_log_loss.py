@@ -163,3 +163,27 @@ def test_late_logs_are_filed_by_arrival_so_retention_keeps_them(l1_env):
     # A resend of the same batch is still recognised although received_at now differs on every attempt.
     assert storage.store_raw_payload(envelope, payload) is False
     assert conn.execute("SELECT COUNT(*) FROM raw_payloads WHERE payload_id = 'late-1'").fetchone()[0] == 1
+
+
+def test_events_from_a_pc_offline_for_days_are_kept_by_default(batch_app, monkeypatch):
+    """A laptop offline over a holiday sends days-old events later; the default window must keep them."""
+    monkeypatch.delenv("INSIEDR_REPLAY_WINDOW_HOURS", raising=False)
+    client, aes_key, _ram = batch_app
+    headers = _enroll(client)
+    batch = _shift(_make_batch_dict(endpoint_id="ep-keep-01", count=2), -timedelta(days=10))
+    stored = client.post("/api/v1/ingest/batch", json=_sealed(batch, aes_key), headers=headers)
+    assert stored.status_code == 202, stored.text
+    assert stored.json()["rejected_events"] == 0
+    assert ingest_warnings.alerts() == []
+
+
+def test_events_older_than_the_window_are_counted_and_alerted(batch_app, monkeypatch):
+    monkeypatch.delenv("INSIEDR_REPLAY_WINDOW_HOURS", raising=False)
+    client, aes_key, _ram = batch_app
+    headers = _enroll(client)
+    batch = _make_batch_dict(endpoint_id="ep-keep-01", count=2)
+    batch["events"][0]["event_time"] = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
+    stored = client.post("/api/v1/ingest/batch", json=_sealed(batch, aes_key), headers=headers)
+    assert stored.status_code == 202, stored.text
+    assert stored.json()["rejected_events"] == 1
+    assert "late_events_dropped" in ingest_warnings.alerts()

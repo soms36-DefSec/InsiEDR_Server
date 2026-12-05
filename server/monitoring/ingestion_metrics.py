@@ -46,6 +46,7 @@ class IngestionMetricsRegistry:
             "agent_throttled_total": 0,
             "ingest_undecryptable_batches_total": 0,
             "ingest_clock_ahead_events_total": 0,
+            "ingest_too_old_events_total": 0,
         }
         self.gauges: dict[str, float] = {
             "ingest_spool_bytes": 0.0,

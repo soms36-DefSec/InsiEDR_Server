@@ -30,7 +30,7 @@ from server.api.errors import AuthenticationError, ForbiddenError
 from server.config import config
 from server.ingestion.admission import AdmissionController
 from server.ingestion.decompression import DecompressionError, decompress_bytes_bounded, read_bounded_payload
-from server.ingestion.ingest_warnings import CLOCK_AHEAD, UNDECRYPTABLE, ingest_warnings
+from server.ingestion.ingest_warnings import CLOCK_AHEAD, LATE_DROPPED, UNDECRYPTABLE, ingest_warnings
 from server.ingestion.kafka_buffer import submit_telemetry
 from server.ingestion.models import (
     AgentPolicyResponse,
@@ -336,6 +336,10 @@ def _screen_batch(
             batch.endpoint_id, counts["max_ahead_seconds"] // 60, counts["ahead"], batch.batch_id,
         )
     rejected = counts["too_old"] + counts["too_new"]
+    if counts["too_old"]:
+        # The agent deletes its copy after the ACK, so these events are gone: make the loss visible.
+        ingestion_metrics.inc("ingest_too_old_events_total", counts["too_old"])
+        ingest_warnings.note(LATE_DROPPED, str(batch.endpoint_id))
     if rejected:
         ingestion_metrics.inc("ingest_rejected_events_total", rejected)
         logger.warning(

@@ -715,11 +715,13 @@ class ServerConfig:
 
     @property
     def replay_window_hours(self) -> int:
-        raw = os.environ.get("INSIEDR_REPLAY_WINDOW_HOURS", "24")
+        """Oldest event age accepted. Agents keep events while offline and send them later with their original time,
+        so this matches how long collector rows are kept (30 days); older events would be deleted at once anyway."""
+        raw = os.environ.get("INSIEDR_REPLAY_WINDOW_HOURS", "720")
         try:
             value = int(raw)
         except ValueError:
-            value = 24
+            value = 720
         return max(value, 1)
 
     @property
