@@ -130,6 +130,18 @@ class HybridStorage(BaseStorage):
             except Exception:
                 pass
 
+    @staticmethod
+    def _strip_nul_bytes(obj: Any) -> Any:
+        """Recursively strip NUL (\\x00) bytes so PostgreSQL json/jsonb never rejects payloads."""
+        if isinstance(obj, str):
+            return obj.replace("\x00", "")
+        if isinstance(obj, dict):
+            return {HybridStorage._strip_nul_bytes(k): HybridStorage._strip_nul_bytes(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [HybridStorage._strip_nul_bytes(v) for v in obj]
+        return obj
+
+
     # --------------------------------------------------------------------------
     # Telemetry Ingestion (with Interceptors & Dual-Routing)
     # --------------------------------------------------------------------------
@@ -148,8 +160,8 @@ class HybridStorage(BaseStorage):
                         decrypted_payload.get("payload_id"), ctx.drop_reason)
             raise ValueError("telemetry was rejected by a storage interceptor")
 
-        clean_envelope = ctx.envelope
-        clean_payload = ctx.decrypted_payload
+        clean_envelope = self._strip_nul_bytes(ctx.envelope)
+        clean_payload = self._strip_nul_bytes(ctx.decrypted_payload)
 
         # The PostgreSQL payload transaction updates fleet identity and telemetry
         # together, then records the ClickHouse outbox entry before commit.
