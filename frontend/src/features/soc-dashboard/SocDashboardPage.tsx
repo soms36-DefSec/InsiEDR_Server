@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Activity, Monitor, RefreshCw, Wifi, WifiOff } from 'lucide-react';
 import {
+  fetchAlerts,
   fetchEndpoints,
   fetchEventsFacets,
   fetchEventsHistogram,
@@ -15,6 +16,8 @@ import { EventTimeline } from '../log-explorer/EventTimeline';
 import { FleetStatusChart } from './FleetStatusChart';
 import { CategoryBreakdownChart } from './CategoryBreakdownChart';
 import { EndpointTable } from './EndpointTable';
+import { SeverityChart } from './SeverityChart';
+import { FlaggedUsersPanel } from './FlaggedUsersPanel';
 
 const TIME_PRESETS: Array<{ id: Exclude<TimePreset, 'custom'>; label: string }> = [
   { id: '15m', label: '15m' },
@@ -54,8 +57,24 @@ export const SocDashboardPage: React.FC = () => {
     placeholderData: keepPreviousData,
   });
 
+  const alertsQuery = useQuery({
+    queryKey: ['soc-alerts'],
+    queryFn: ({ signal }) => fetchAlerts(signal),
+    refetchInterval: 30_000,
+    staleTime: 15_000,
+    placeholderData: keepPreviousData,
+  });
+
   const endpoints = endpointsQuery.data?.items ?? [];
   const summary = endpointsQuery.data?.summary ?? { total: 0, online: 0, offline: 0 };
+  const alerts = alertsQuery.data?.items ?? [];
+  const alertCounts = alertsQuery.data?.counts ?? {
+    critical: 0,
+    high: 0,
+    medium: 0,
+    low: 0,
+    open: 0,
+  };
 
   const eventCountByHost = useMemo(() => {
     const map = new Map<string, number>();
@@ -78,14 +97,23 @@ export const SocDashboardPage: React.FC = () => {
     void endpointsQuery.refetch();
     void histogramQuery.refetch();
     void facetsQuery.refetch();
+    void alertsQuery.refetch();
   };
 
   const isRefreshing =
-    endpointsQuery.isFetching || histogramQuery.isFetching || facetsQuery.isFetching;
+    endpointsQuery.isFetching ||
+    histogramQuery.isFetching ||
+    facetsQuery.isFetching ||
+    alertsQuery.isFetching;
 
   const endpointsError =
     endpointsQuery.isError && !isRateLimitError(endpointsQuery.error)
       ? endpointsQuery.error
+      : null;
+
+  const alertsError =
+    alertsQuery.isError && !isRateLimitError(alertsQuery.error)
+      ? alertsQuery.error
       : null;
 
   return (
@@ -211,6 +239,24 @@ export const SocDashboardPage: React.FC = () => {
           <CategoryBreakdownChart
             facets={facetsQuery.data}
             isLoading={facetsQuery.isFetching}
+          />
+        </div>
+      </div>
+
+      {/* Section C2 — ML & Heuristic Severity Overview + Flagged Users */}
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+        <div className="lg:col-span-1">
+          <SeverityChart
+            counts={alertCounts}
+            isLoading={alertsQuery.isFetching}
+            error={alertsError}
+          />
+        </div>
+        <div className="lg:col-span-2">
+          <FlaggedUsersPanel
+            alerts={alerts}
+            isLoading={alertsQuery.isLoading}
+            error={alertsError}
           />
         </div>
       </div>

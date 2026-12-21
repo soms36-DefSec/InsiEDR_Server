@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  AlertsResponseSchema,
   EndpointsResponseSchema,
   EventDetailSchema,
   EventSearchResponseSchema,
@@ -13,6 +14,7 @@ import {
   SavedViewsResponseSchema,
   SystemHealthResponseSchema,
   WatermarkResponseSchema,
+  type AlertsResponse,
   type EndpointsResponse,
   type EventDetail,
   type EventSearchResponse,
@@ -317,6 +319,13 @@ export async function fetchEndpoints(signal?: AbortSignal): Promise<EndpointsRes
   return requestJson('/api/v1/endpoints', {
     signal,
     schema: EndpointsResponseSchema,
+  });
+}
+
+export async function fetchAlerts(signal?: AbortSignal): Promise<AlertsResponse> {
+  return requestJson('/api/v1/alerts?limit=100', {
+    signal,
+    schema: AlertsResponseSchema,
   });
 }
 

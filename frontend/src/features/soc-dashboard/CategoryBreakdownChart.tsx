@@ -28,9 +28,11 @@ export const CategoryBreakdownChart: React.FC<CategoryBreakdownChartProps> = ({
 
   const items: FacetItem[] = (facets?.[tab] ?? []).slice(0, 8);
 
+  const hasItems = items.length > 0;
+
   useEffect(() => {
     const el = containerRef.current;
-    if (!el) return;
+    if (!el || !hasItems) return;
     const chart = echarts.init(el, undefined, { renderer: 'svg' });
     chartRef.current = chart;
 
@@ -48,11 +50,11 @@ export const CategoryBreakdownChart: React.FC<CategoryBreakdownChartProps> = ({
       chart.dispose();
       chartRef.current = null;
     };
-  }, []);
+  }, [hasItems]);
 
   useEffect(() => {
     const chart = chartRef.current;
-    if (!chart) return;
+    if (!chart || !hasItems) return;
 
     const barColor = isDark ? '#7CC0B0' : '#344941';
     const labelColor = isDark ? '#A1A1AA' : '#475569';
@@ -106,7 +108,7 @@ export const CategoryBreakdownChart: React.FC<CategoryBreakdownChartProps> = ({
       },
       { notMerge: true },
     );
-  }, [isDark, items]);
+  }, [hasItems, isDark, items]);
 
   return (
     <div className="rounded-md border border-slate-200 bg-white px-4 py-3 shadow-xs">

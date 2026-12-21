@@ -169,6 +169,35 @@ export const EndpointsResponseSchema = z.object({
 });
 export type EndpointsResponse = z.infer<typeof EndpointsResponseSchema>;
 
+export const AlertItemSchema = z.object({
+  alert_id: z.string(),
+  payload_id: z.string().default(''),
+  endpoint_id: z.string().default(''),
+  hostname: z.string().default(''),
+  user_name: z.string().default(''),
+  severity: z.string().default('LOW'),
+  risk_score: z.number().default(0),
+  summary: z.string().default(''),
+  status: z.string().default('open'),
+  assignee: z.string().nullable().optional(),
+  note: z.string().nullable().optional(),
+  updated_by: z.string().nullable().optional(),
+  created_at: z.string().default(''),
+});
+export type AlertItem = z.infer<typeof AlertItemSchema>;
+
+export const AlertsResponseSchema = z.object({
+  items: z.array(AlertItemSchema).default([]),
+  counts: z.object({
+    critical: z.number().default(0),
+    high: z.number().default(0),
+    medium: z.number().default(0),
+    low: z.number().default(0),
+    open: z.number().default(0),
+  }),
+});
+export type AlertsResponse = z.infer<typeof AlertsResponseSchema>;
+
 export const SavedViewSchema = z.object({
   view_id: z.string(),
   tenant_id: z.string(),

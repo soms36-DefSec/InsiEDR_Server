@@ -17,11 +17,16 @@ export function invalidateForRiskMessage(qc: QueryClient, msg: WSMessage): boole
     void qc.invalidateQueries({ queryKey: ['soc-endpoints'] });
     return true;
   }
+  if (msg.type === 'alert.created' || msg.type === 'alert.updated') {
+    void qc.invalidateQueries({ queryKey: ['soc-alerts'] });
+    return true;
+  }
   if (msg.type !== 'risk.updated') {
     return false;
   }
   for (const queryKey of RISK_QUERY_KEYS) {
     void qc.invalidateQueries({ queryKey });
   }
+  void qc.invalidateQueries({ queryKey: ['soc-alerts'] });
   return true;
 }
