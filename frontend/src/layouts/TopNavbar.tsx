@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { NavLink, useHref } from 'react-router-dom';
-import { ScrollText, Users, LogOut, PanelLeftClose, PanelLeftOpen, Moon, Sun } from 'lucide-react';
+import { LayoutDashboard, ScrollText, Users, LogOut, PanelLeftClose, PanelLeftOpen, Moon, Sun } from 'lucide-react';
 import type { SystemHealthResponse } from '../types/soc';
 import logo from '../assets/logo.png';
 import { requestSession, roleNames, useOperator } from '../features/session/session';
@@ -74,6 +74,10 @@ export function TopNavbar({ health, healthError }: { health?: SystemHealthRespon
 
       <strong className="rail-label">InsiEDR</strong>
       <nav aria-label="SOC Modules">
+        <NavLink to="/soc-dashboard" aria-label="SOC Dashboard" title="SOC Dashboard">
+          <LayoutDashboard />
+          <span>SOC Dashboard</span>
+        </NavLink>
         <NavLink to="/log-explorer" aria-label="Log Explorer" title="Log Explorer">
           <ScrollText />
           <span>Log Explorer</span>

@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes, Outlet, useLocation } from 'rea
 import { useQuery } from '@tanstack/react-query';
 import { SOCLayout } from '../layouts/SOCLayout';
 import { LogExplorerPage } from '../features/log-explorer/LogExplorerPage';
+import { SocDashboardPage } from '../features/soc-dashboard/SocDashboardPage';
 import { LoginPage } from '../features/session/LoginPage';
 import { UsersPage } from '../features/session/UsersPage';
 import { OperatorContext, requestSession } from '../features/session/session';
@@ -30,9 +31,9 @@ function SessionRoutes() {
   const from = location.pathname + location.search + location.hash;
   const destination = location.state?.from;
   const safeFrom =
-    typeof destination === 'string' && /^\/(log-explorer|users)([?#]|$)/.test(destination)
+    typeof destination === 'string' && /^\/(soc-dashboard|log-explorer|users)([?#]|$)/.test(destination)
       ? destination
-      : '/log-explorer';
+      : '/soc-dashboard';
 
   return (
     <Routes>
@@ -60,10 +61,11 @@ function SessionRoutes() {
         }
       >
         <Route element={<SOCLayout />}>
-          <Route index element={<Navigate to="/log-explorer" replace />} />
+          <Route index element={<Navigate to="/soc-dashboard" replace />} />
+          <Route path="/soc-dashboard" element={<SocDashboardPage />} />
           <Route path="/log-explorer" element={<LogExplorerPage />} />
           <Route path="/users" element={<UsersPage />} />
-          <Route path="*" element={<Navigate to="/log-explorer" replace />} />
+          <Route path="*" element={<Navigate to="/soc-dashboard" replace />} />
         </Route>
       </Route>
     </Routes>

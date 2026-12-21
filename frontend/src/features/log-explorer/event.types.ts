@@ -74,11 +74,11 @@ export interface SOCColumnDefinition {
 
 export const SOC_TABLE_COLUMNS: readonly SOCColumnDefinition[] = [
   { id: 'event_time', label: 'Event Timestamp', defaultVisible: true, minWidth: 160, defaultWidth: 180, mono: true },
+  { id: 'hostname', label: 'PC / Hostname', defaultVisible: true, minWidth: 130, defaultWidth: 165, mono: true },
   { id: 'user_name', label: 'Username', defaultVisible: true, minWidth: 115, defaultWidth: 145 },
   { id: 'event_type', label: 'Category', defaultVisible: true, minWidth: 105, defaultWidth: 125 },
   { id: 'event_action', label: 'Action', defaultVisible: true, minWidth: 120, defaultWidth: 150 },
   { id: 'parameters', label: 'Parameter Breakdown', defaultVisible: true, minWidth: 260, defaultWidth: 380, mono: true },
-  { id: 'severity', label: 'Severity', defaultVisible: true, minWidth: 115, defaultWidth: 135 },
   { id: 'dest_ip', label: 'Destination IP', defaultVisible: false, minWidth: 120, defaultWidth: 140, mono: true },
   { id: 'file_hash', label: 'File Hash', defaultVisible: false, minWidth: 140, defaultWidth: 190, mono: true },
   { id: 'process_guid', label: 'Process GUID', defaultVisible: false, minWidth: 140, defaultWidth: 180, mono: true },

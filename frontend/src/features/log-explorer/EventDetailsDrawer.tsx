@@ -2,7 +2,6 @@ import React, { useMemo, useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Check, ChevronDown, ChevronRight, Copy, ExternalLink, Filter, Search, X } from 'lucide-react';
 import { Drawer } from '../../components/ui/Drawer';
-import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
 import { fetchEventDetail, isRateLimitError } from '../../services/api.client';
@@ -85,10 +84,9 @@ export const EventDetailsDrawer: React.FC<EventDetailsDrawerProps> = ({
       title={
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-semibold text-slate-900">Event Parameter Inspection</span>
-          {ev && <Badge variant="risk" level={ev.severity} size="sm" />}
         </div>
       }
-      subtitle={ev ? `${ev.user_name || 'system'} · ${ev.event_id}` : selectedEventId || undefined}
+      subtitle={ev ? `${ev.hostname || ev.endpoint_id || 'unknown-host'} · ${ev.user_name || 'system'} · ${ev.event_id}` : selectedEventId || undefined}
       width="2xl"
       footer={
         <>

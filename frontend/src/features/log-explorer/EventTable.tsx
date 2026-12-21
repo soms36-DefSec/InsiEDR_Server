@@ -23,7 +23,6 @@ import {
   RotateCcw,
   X,
 } from 'lucide-react';
-import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { FOCUS_RING_CLASS } from '../../styles/monochrome';
@@ -50,7 +49,7 @@ interface InspectedCellValue {
 }
 
 const ROW_HEIGHT = 42;
-const RIGHT_ALIGNED_COLS = new Set<string>(['severity', 'ingest_time']);
+const RIGHT_ALIGNED_COLS = new Set<string>(['ingest_time']);
 
 export const EventTable: React.FC<EventTableProps> = ({
   events,
@@ -127,6 +126,24 @@ export const EventTable: React.FC<EventTableProps> = ({
         ),
       },
       {
+        id: 'hostname',
+        accessorKey: 'hostname',
+        header: 'PC / Hostname',
+        size: 165,
+        minSize: 130,
+        cell: ({ row }) => {
+          const label = row.original.hostname || row.original.endpoint_id || '—';
+          return (
+            <span
+              className="block truncate font-mono text-xs text-slate-800"
+              title={row.original.endpoint_id ? `${label} (${row.original.endpoint_id})` : label}
+            >
+              {label}
+            </span>
+          );
+        },
+      },
+      {
         id: 'user_name',
         accessorKey: 'user_name',
         header: 'Username',
@@ -200,24 +217,6 @@ export const EventTable: React.FC<EventTableProps> = ({
                   Full
                 </button>
               )}
-            </div>
-          );
-        },
-      },
-      {
-        id: 'severity',
-        accessorKey: 'severity',
-        header: 'Severity',
-        size: 135,
-        minSize: 115,
-        cell: ({ row }) => {
-          const sev = row.original.severity ?? 10;
-          return (
-            <div className="flex items-center justify-end gap-1.5">
-              <Badge variant="risk" level={sev} size="sm" />
-              <span className="w-6 text-right font-mono text-[11px] text-slate-500 tabular-nums">
-                {sev}
-              </span>
             </div>
           );
         },

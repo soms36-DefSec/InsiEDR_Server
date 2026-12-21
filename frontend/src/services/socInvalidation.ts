@@ -14,6 +14,7 @@ const RISK_QUERY_KEYS: ReadonlyArray<readonly string[]> = [
 export function invalidateForRiskMessage(qc: QueryClient, msg: WSMessage): boolean {
   if (msg.type === 'endpoint.status') {
     void qc.invalidateQueries({ queryKey: ['matrix-endpoints'] });
+    void qc.invalidateQueries({ queryKey: ['soc-endpoints'] });
     return true;
   }
   if (msg.type !== 'risk.updated') {

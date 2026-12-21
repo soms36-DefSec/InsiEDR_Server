@@ -18,15 +18,6 @@ export interface FilterBuilderProps {
 const DEFAULT_CATEGORIES = ['usb', 'process', 'file', 'network', 'registry', 'auth'];
 const SEARCH_DEBOUNCE_MS = 250;
 
-const SEVERITY_OPTIONS = [
-  { label: 'All severities', value: 0 },
-  { label: 'Info (>=10)', value: 10 },
-  { label: 'Low (>=25)', value: 25 },
-  { label: 'Medium (>=40)', value: 40 },
-  { label: 'High (>=60)', value: 60 },
-  { label: 'Critical (>=80)', value: 80 },
-];
-
 export const FilterBuilder: React.FC<FilterBuilderProps> = ({
   queryState,
   facets,
@@ -39,9 +30,11 @@ export const FilterBuilder: React.FC<FilterBuilderProps> = ({
   const { filters } = queryState;
   const [searchDraft, setSearchDraft] = useState(queryState.search);
   const [userDraft, setUserDraft] = useState(filters.user_name || '');
+  const [hostDraft, setHostDraft] = useState(filters.hostname || '');
 
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const userTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hostTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setSearchDraft(queryState.search);
@@ -52,9 +45,14 @@ export const FilterBuilder: React.FC<FilterBuilderProps> = ({
   }, [filters.user_name]);
 
   useEffect(() => {
+    setHostDraft(filters.hostname || '');
+  }, [filters.hostname]);
+
+  useEffect(() => {
     return () => {
       if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
       if (userTimerRef.current) clearTimeout(userTimerRef.current);
+      if (hostTimerRef.current) clearTimeout(hostTimerRef.current);
     };
   }, []);
 
@@ -86,6 +84,20 @@ export const FilterBuilder: React.FC<FilterBuilderProps> = ({
     onPatchFilters({ user_name: val.trim() || null });
   };
 
+  const handleHostInputChange = (nextVal: string) => {
+    setHostDraft(nextVal);
+    if (hostTimerRef.current) clearTimeout(hostTimerRef.current);
+    hostTimerRef.current = setTimeout(() => {
+      onPatchFilters({ hostname: nextVal.trim() || null });
+    }, SEARCH_DEBOUNCE_MS);
+  };
+
+  const flushHostImmediately = (val: string) => {
+    if (hostTimerRef.current) clearTimeout(hostTimerRef.current);
+    setHostDraft(val);
+    onPatchFilters({ hostname: val.trim() || null });
+  };
+
   const categories = useMemo(() => {
     const merged = new Set(DEFAULT_CATEGORIES);
     for (const item of facets?.event_types || []) {
@@ -115,7 +127,7 @@ export const FilterBuilder: React.FC<FilterBuilderProps> = ({
 
   return (
     <div className="space-y-2.5 bg-white px-4 py-2.5">
-      {/* Streamlined Search, Scope, Username Identity, and Severity */}
+      {/* Streamlined Search, Scope, Username, and PC/Hostname Filters */}
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-12">
         <div className="relative lg:col-span-6">
           <Search
@@ -131,7 +143,7 @@ export const FilterBuilder: React.FC<FilterBuilderProps> = ({
                 flushSearchImmediately(searchDraft);
               }
             }}
-            placeholder="Search username, category, action, or parameters..."
+            placeholder="Search PC, hostname, agent ID, username, category, action, or parameters..."
             aria-label="Search events"
             data-testid="log-search-input"
             className="w-full pl-8 pr-7"
@@ -183,18 +195,25 @@ export const FilterBuilder: React.FC<FilterBuilderProps> = ({
         </div>
 
         <div className="lg:col-span-2">
-          <Select
-            value={filters.severity_min}
-            onChange={(e) => onPatchFilters({ severity_min: Number(e.target.value) })}
-            aria-label="Minimum severity"
+          <Input
+            type="text"
+            list="soc-host-facets"
+            value={hostDraft}
+            onChange={(e) => handleHostInputChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                flushHostImmediately(hostDraft);
+              }
+            }}
+            placeholder="Filter PC / hostname..."
+            aria-label="Filter by hostname"
             className="w-full"
-          >
-            {SEVERITY_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
+          />
+          <datalist id="soc-host-facets">
+            {(facets?.hostnames || []).map((h) => (
+              <option key={h.value} value={h.value} />
             ))}
-          </Select>
+          </datalist>
         </div>
       </div>
 
