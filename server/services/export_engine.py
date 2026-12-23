@@ -324,7 +324,8 @@ def _payload_text(value: Any) -> str | None:
     if isinstance(value, (dict, list)):
         return json.dumps(value, separators=(",", ":"), default=str)
     text = str(value)
-    return text if text and text != "null" else None
+    # "{}" is what ClickHouse holds for a payload stored only encrypted.
+    return text if text not in ("", "null", "{}") else None
 
 
 def _pg_payloads(storage: Any, ids: list[int]) -> dict[int, str]:
@@ -346,7 +347,8 @@ def _pg_payloads(storage: Any, ids: list[int]) -> dict[int, str]:
     return out
 
 
-def _ch_payloads(storage: Any, tenant_id: str, items: list[dict[str, Any]], *, by_event_id: bool) -> dict[Any, str]:
+def _ch_payloads(storage: Any, tenant_id: str, items: list[dict[str, Any]], *,
+                 by_event_id: bool) -> dict[Any, str | None]:
     ch = getattr(storage, "ch", None)
     if not items or not router.clickhouse_available(storage):
         return {}
@@ -386,7 +388,7 @@ def _ch_payloads(storage: Any, tenant_id: str, items: list[dict[str, Any]], *, b
     except Exception as exc:
         logger.warning("Export payload lookup on ClickHouse failed: %s", exc)
         return {}
-    out: dict[Any, str] = {}
+    out: dict[Any, str | None] = {}
     for row in getattr(res, "result_rows", None) or []:
         if by_event_id:
             text = _payload_text(row[1])
@@ -395,7 +397,8 @@ def _ch_payloads(storage: Any, tenant_id: str, items: list[dict[str, Any]], *, b
         else:
             text = _payload_text(row[2])
             if text is not None:
-                out[(str(row[0]), str(row[1]))] = text
+                key = (str(row[0]), str(row[1]))
+                out[key] = text if out.get(key, text) == text else None  # several events of one type: do not guess
     return out
 
 
@@ -429,8 +432,14 @@ def _envelopes(storage: Any, payload_ids: list[str]) -> dict[str, Any]:
 
 
 def _attach_decrypted(storage: Any, items: list[dict[str, Any]]) -> int:
-    """Fill payloads that are stored only encrypted (INSIEDR_STORE_PLAINTEXT_PAYLOADS=false)."""
-    from server.crypto.stored_payload import decrypt_stored_envelope
+    """Fill payloads stored only encrypted (INSIEDR_STORE_PLAINTEXT_PAYLOADS=false) and the columns read from them."""
+    from server.crypto.stored_payload import decrypt_stored_envelope, find_collector_entry
+    from server.storage.telemetry_projection import (
+        PROJECTION_COLUMNS,
+        extract_agent_version,
+        extract_record_schema_version,
+        project_collector_row,
+    )
 
     groups: dict[str, list[dict[str, Any]]] = {}
     for it in items:
@@ -441,24 +450,24 @@ def _attach_decrypted(storage: Any, items: list[dict[str, Any]]) -> int:
     for start in range(0, len(ids), 100):  # envelopes can be large, so only 100 are in memory at once
         for pid, envelope in _envelopes(storage, ids[start:start + 100]).items():
             try:
-                collectors = (decrypt_stored_envelope(envelope) or {}).get("collectors") or []
+                decrypted = decrypt_stored_envelope(envelope)
             except Exception:
                 failed += 1
                 continue
             for it in groups.get(pid, []):
-                found = [c for c in collectors if c.get("collector") == it.get("event_type")]
-                if len(found) > 1:
-                    # Several events of one type: prefer canonical_event_id (shared PG/CH UUID),
-                    # then event_id, then exact collected_at timestamp; never guess.
-                    when = _parse_time(it["event_time"])
-                    target_ids = {str(it.get("canonical_event_id") or ""), str(it.get("event_id") or "")} - {""}
-                    found = [c for c in found if str(c.get("id") or "") in target_ids] or [
-                        c for c in found if when is not None and c.get("collected_at")
-                        and _parse_time(c["collected_at"]) == when]
-                text = _payload_text(found[0].get("payload")) if len(found) == 1 else None
-                if text is not None:
-                    it[PAYLOAD_COLUMN] = text
-                    hits += 1
+                entry = find_collector_entry(
+                    decrypted, it.get("event_type"), payload_id=pid,
+                    event_ids=(it.get("canonical_event_id"), it.get("event_id")), collected_at=it["event_time"])
+                payload = entry.get("payload") if entry else None
+                if payload is None:
+                    continue
+                it[PAYLOAD_COLUMN] = json.dumps(payload, separators=(",", ":"), default=str)
+                projected = project_collector_row(it.get("event_type"), it.get("status"), payload, payload_id=pid)
+                it.update({c: projected[c] for c in PROJECTION_COLUMNS
+                           if c not in ("event_time", "ingested_at", "username")})
+                it["record_schema_version"] = extract_record_schema_version(payload, entry)
+                it["agent_version"] = extract_agent_version(payload, entry, decrypted) or None
+                hits += 1
     if failed:
         logger.warning("Export could not decrypt %d stored payloads (is their AES key still configured?)", failed)
     return hits
@@ -512,11 +521,16 @@ def _attach_stored(storage: Any, backend: str, tenant_id: str, items: list[dict[
             missing.append(it)
     counts["postgres"] = counts.get("postgres", 0) + len(items) - len(missing)
     if missing:
-        # Older than PostgreSQL's payload retention (payload_json is NULL there since L4): ClickHouse keeps it.
-        ch_found = _ch_payloads(storage, tenant_id, missing, by_event_id=False)
+        # Older than PostgreSQL's payload retention (payload_json is NULL there since L4): ClickHouse keeps it, under
+        # canonical_event_id. Rows from before migration 027 have only the payload id and collector to go by.
+        by_id = [dict(it, event_id=it["canonical_event_id"]) for it in missing if it.get("canonical_event_id")]
+        by_name = [it for it in missing if not it.get("canonical_event_id")]
+        ch_found = {**_ch_payloads(storage, tenant_id, by_id, by_event_id=True),
+                    **_ch_payloads(storage, tenant_id, by_name, by_event_id=False)}
         hits = 0
         for it in missing:
-            text = ch_found.get((str(it.get("payload_id") or ""), str(it.get("event_type") or "")))
+            text = ch_found.get(it.get("canonical_event_id")
+                                or (str(it.get("payload_id") or ""), str(it.get("event_type") or "")))
             if text is not None:
                 it[PAYLOAD_COLUMN] = text
                 hits += 1
@@ -524,35 +538,18 @@ def _attach_stored(storage: Any, backend: str, tenant_id: str, items: list[dict[
         counts["missing"] = counts.get("missing", 0) + len(missing) - hits
 
 
-def _matches_schema_filters(
-    item: dict[str, Any],
-    *,
-    record_schema_version: int | None,
-    agent_version: str | None,
-) -> bool:
-    if record_schema_version is None and not agent_version:
-        return True
+def _fill_versions(item: dict[str, Any]) -> None:
+    """Read the version columns from the attached payload for rows whose store has none (ClickHouse searches)."""
+    if item.get("record_schema_version") is not None and item.get("agent_version"):
+        return
     from server.storage.telemetry_projection import extract_agent_version, extract_record_schema_version
 
-    payload_obj: Any = item.get(PAYLOAD_COLUMN) or item.get("payload")
-    if isinstance(payload_obj, str):
-        try:
-            payload_obj = json.loads(payload_obj)
-        except ValueError:
-            payload_obj = {}
-    if record_schema_version is not None:
-        rsv = item.get("record_schema_version")
-        if rsv is None:
-            rsv = extract_record_schema_version(payload_obj, item)
-        if rsv is None or int(rsv) != int(record_schema_version):
-            return False
-    if agent_version:
-        av = item.get("agent_version")
-        if av is None or not str(av).strip():
-            av = extract_agent_version(payload_obj, item)
-        if str(av or "").strip() != agent_version.strip():
-            return False
-    return True
+    try:
+        payload = json.loads(item.get(PAYLOAD_COLUMN) or "null")
+    except ValueError:
+        payload = None
+    item["record_schema_version"] = extract_record_schema_version(item, payload)
+    item["agent_version"] = extract_agent_version(item, payload) or None
 
 
 def iter_export_chunks(
@@ -569,6 +566,7 @@ def iter_export_chunks(
     should_cancel: Callable[[], bool] | None = None,
 ) -> Iterator[list[dict[str, Any]]]:
     """Yield lists of Log Explorer items (at most ``chunk_size`` each) for ``plan``, up to ``max_rows`` rows."""
+    from server.config import config
     from server.services.event_query_service import EventQueryService
     from server.services.live_query_cache import live_watermarks
 
@@ -628,20 +626,19 @@ def iter_export_chunks(
                 continue
             stats.note_backend(seg.backend)
             need_schema_filter = record_schema_version is not None or bool(agent_version)
-            if include_payload or need_schema_filter:
+            # Encrypted-only storage keeps the payload-derived columns blank, so every export reads the payloads.
+            if include_payload or need_schema_filter or not config.store_plaintext_payloads:
                 attach_payloads(storage, seg.backend, tenant_id, deduped, stats)
+                for it in deduped:
+                    _fill_versions(it)
+                    if not include_payload:
+                        it.pop(PAYLOAD_COLUMN, None)
             if need_schema_filter:
                 deduped = [
                     it for it in deduped
-                    if _matches_schema_filters(
-                        it,
-                        record_schema_version=record_schema_version,
-                        agent_version=agent_version,
-                    )
+                    if (record_schema_version is None or it["record_schema_version"] == record_schema_version)
+                    and (not agent_version or it["agent_version"] == agent_version.strip())
                 ]
-                if not include_payload:
-                    for it in deduped:
-                        it.pop(PAYLOAD_COLUMN, None)
                 if not deduped:
                     if not has_more:
                         break

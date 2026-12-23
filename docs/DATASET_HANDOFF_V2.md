@@ -9,7 +9,7 @@
 - `InsiEDR-agent/docs/SCHEMA_V2_DATASET_HANDOFF.md` (exhaustive Rust agent wire, stamping, `event_view`, `proto.rs`, and all 25 collector payload tables)
 - `InsiEDR_Server/docs/FEATURE_DICTIONARY.md` (Document Version 2.0 — full 25-feed feature contract)
 
-> **Critical Warning for Dataset Consumers**: Do **NOT** rely on flattened `Tabular_Feature_Matrix` `0.0` values, `_extract_parameters` top-level `parameters`, or `/api/v1/export/collector-dataset.csv` when `INSIEDR_STORE_PLAINTEXT_PAYLOADS=false`. Always parse decrypted **`raw_logs`** per collector (via `/api/v1/export/training-dataset.json` NDJSON, `.csv`, or `/api/v1/export/logs.json?include_payload=true`) and inspect `status`, `quality`, `feature_quality`, `coverage_status`, and `availability_status` explicitly.
+> **Critical Warning for Dataset Consumers**: Do **NOT** rely on `Tabular_Feature_Matrix` or the top-level `parameters` when a batch holds several collectors: on a shared key the first collector wins. Use decrypted **`raw_logs`** per collector (via `/api/v1/export/training-dataset.json` NDJSON, `.csv`, or `/api/v1/export/logs.json?include_payload=true`), or `/api/v1/export/collector-dataset` for one collector, and inspect `status`, `quality`, `feature_quality`, `coverage_status`, and `availability_status` explicitly.
 
 ---
 
@@ -36,7 +36,7 @@
 |    - Unencrypted when required -> HTTP 415                              |
 | 2. server/proto/codec.py: TelemetryBatch (schema_version=1)             |
 |    - extra_json / GenericCollectorPayload.json_bytes carry v2 keys      |
-|    - Caveat: network/dns/registry/keystroke backfill proto 0/False/[]   |
+|    - null and missing counters decode as null (older agents: 0, see 1.2)|
 | 3. server/ingestion/models.py:                                          |
 |    - screen_event_times() [now-720h .. now+48h], >5m flags CLOCK_AHEAD  |
 |    - batch_to_internal_payload() preserves id, quality, feature_quality |
@@ -52,7 +52,7 @@
 | - Exports requiring exports:read (senior_analyst, admin, auditor):      |
 |   * /api/v1/export/training-dataset.{json,csv,xlsx} -> decrypts raw     |
 |   * /api/v1/export/logs.{json,csv}?include_payload=true -> decrypts raw |
-|   * /api/v1/export/collector-dataset.csv -> EMPTY payloads when false!  |
+|   * /api/v1/export/collector-dataset?collector=... -> decrypts raw      |
 +-------------------------------------------------------------------------+
 ```
 
@@ -70,14 +70,12 @@
    - `POST /api/v1/ingest/batch` accepts `WireEnvelopeProto` / `WireEnvelope` (`serialization_format="protobuf"` default, `compression_level=3` zstd, `crypto_scheme="aes-256-gcm"`, `key_id="default"`).
    - Decryption binds AAD `b"insiedr.agent.telemetry.v2"` and decompresses bounded zstd (`max 8 MiB`).
    - Failures raise `UndecryptableBatchError` -> HTTP `503` with `Retry-After: 60` (`ingestion.py:82-118, 530-534`), keeping batches in the agent SQLite spool until key rotation completes; unencrypted batches when `require_payload_encryption=True` return HTTP `415`.
-2. **Protobuf Decoding & Default-Backfill Caveat (`server/proto/codec.py:61-260`)**:
+2. **Protobuf Decoding & Null Rule (`server/proto/codec.py`)**:
    - `_extract_event_payload()` merges `extra_json` first (`_merge_extra_json`), then applies `out.setdefault(...)` from typed `oneof payload` fields (`process`, `network`, `dns`, `file`, `registry`, `keystroke`, `alert`).
-   - Array-bearing payloads (`processes`, `flow_events`/`connections_sample`, `recent_queries`, `integrity_events`/`events`, `changes`/`persistence_entries`) skip promoted per-item scalar fallbacks so list schemas are not polluted.
-   - **CRITICAL CODEC DEFAULT-BACKFILL CAVEAT**: Protobuf3 scalar fields default to `0` / `False` / `[]` when unset, and `codec.py` unconditionally executes `.setdefault(...)` for:
-     - `network` (`codec.py:123-128`): `` `connections_opened` ``, `` `connections_closed` ``, `` `rx_bytes_delta` ``, `` `tx_bytes_delta` ``, `` `ending_active_connections` ``, `` `listening_sockets_count` `` (`null` `` `rx_bytes_delta` ``/`` `tx_bytes_delta` `` on `GetIfTable2` failure decode as `0`, whereas `` `bytes_received` ``, `` `bytes_sent` ``, `` `bytes_delta_total` `` remain `null` in `extra_json`).
-     - `dns-monitor` (`codec.py:153-154`): `` `tunneling_detected` `` (`False`), `` `total_queries_captured` `` (`0` even when ETW is inactive and the agent sent `null`!).
-     - `persistence-monitor` (`codec.py:203-206`): `` `entries_added` ``, `` `entries_removed` ``, `` `entries_modified` ``, `` `modifications_detected` ``.
-     - `keystroke-collector` (`codec.py:216-224`): `` `keystroke_timings` `` (`[]`), `` `backspace_count` ``, `` `total_keys_sampled` ``, `` `mean_dwell_time_ms` ``, `` `std_dwell_time_ms` ``, `` `mean_flight_time_ms` ``, `` `std_flight_time_ms` ``, `` `typing_speed_cpm` ``, `` `backspace_ratio` `` (even when `status == "unsupported"` and `policy_enabled == false`!).
+   - Records that list their items (`events`, `processes`, `flow_events`/`connections_sample`, `recent_queries`, `integrity_events`, `changes`/`persistence_entries`) get no per-item fields (`pid`, `query_type`, `status`, ...) at the top level.
+   - **Null rule for typed counters**: Protobuf cannot tell an unset number from `0`, so the agent repeats every `null` in `extra_json`, which wins on decode. For `network` (`` `connections_opened` ``, `` `connections_closed` ``, `` `rx_bytes_delta` ``, `` `tx_bytes_delta` ``, `` `ending_active_connections` ``, `` `listening_sockets_count` ``), `dns-monitor` (`` `tunneling_detected` ``, `` `total_queries_captured` ``) and `persistence-monitor` (`` `entries_added` ``, `` `entries_removed` ``, `` `entries_modified` ``, `` `modifications_detected` ``) it does the same for a counter the record does not have. Example: chunks after the first carry only `events`.
+   - **Records of older agents** lack that marker: there a `0` / `False` in one of these fields can also mean "not measured". Check `` `interface_bytes_covered` ``, `` `etw_realtime_active` `` and `status` for them.
+   - **`keystroke-biometrics`** (named `keystroke-collector` by older agents): a record without typing metrics (`status == "unsupported"`, `policy_enabled == false`) still decodes them as `0` / `[]`.
    - All other **16 collectors** (`logon`, `devices`, `http`, `activity-monitor`, `clipboard-monitor`, `named-pipe-monitor`, `driver-monitor`, `decoy-monitor`, `short-Term_EDR_Feature`, `email-monitor`, `lsass-monitor`, `wmi-activity`, `memory-scanner`, `sensor-health`, `window-summary`, `print-monitor`) use `GenericCollectorPayload.json_bytes` (`codec.py:251-257`), and `ioa-alerts` uses `AlertPayload.context_json` (`codec.py:227-235`), both of which preserve JSON `null`s and types **losslessly**.
 3. **Time Screening & Internal Payload Adaptation (`server/ingestion/models.py:178-294`)**:
    - `screen_event_times()` drops events older than `replay_window_hours` (`720h`) or newer than `max_future_hours` (`48h`). Events between `+5 min` (`MAX_FUTURE_SKEW`) and `+48h` are kept unchanged and counted as `ahead` (`CLOCK_AHEAD`). If all events are dropped, the server returns HTTP `422`. Otherwise `BatchAckResponse.accepted_events` counts the full batch (including `rejected_events`) so the agent releases the batch from its SQLite spool.
@@ -89,7 +87,7 @@ Source: `server/storage/postgres_storage.py:251-318, 740-920, 1332-1398`, `serve
 
 Production deployments set **`INSIEDR_STORE_PLAINTEXT_PAYLOADS=false`** (`config.store_plaintext_payloads == False`) so plaintext telemetry is never stored unencrypted in relational/analytics tables. This creates four critical persistence behaviors:
 1. **`raw_payloads`**: Always stores `encrypted_envelope_json`, `payload_collected_at`, and `received_at`. This table is the **authoritative source of truth** for dataset export.
-2. **PostgreSQL `collector_results`**: `payload_json` is written as **`NULL`** (`postgres_storage.py:760`), and migration-023 projected columns receive `{}` (`postgres_storage.py:770`). PG `collector_results` also does not store raw `agent_quality_json` or `feature_quality_json` — only the collapsed `source_quality` string (`_collector_source_quality`, `251-265`).
+2. **PostgreSQL `collector_results`**: `payload_json` is written as **`NULL`** (`postgres_storage.py:760`), and migration-023 projected columns receive `{}` (`postgres_storage.py:770`). `canonical_event_id`, `record_schema_version` and `agent_version` (migration 027) are filled in this mode too. PG `collector_results` also does not store raw `agent_quality_json` or `feature_quality_json` — only the collapsed `source_quality` string (`_collector_source_quality`, `251-265`).
 3. **`clickhouse_outbox` (`postgres_storage.py:896-907`)**: When `store_plaintext_payloads=false`, the outbox record **strips `quality` and `feature_quality`** and writes `payload: {}` with `_plaintext_stripped: true`. (When `store_plaintext_payloads=true`, ClickHouse `collector_events_v2` — `ReplacingMergeTree(version)` — and `collector_results` populate full `payload_json`, `agent_quality_json`, and `feature_quality_json`.)
 4. **`normalized_features` (`postgres_storage.py:286-318, 814-830`)**: Iterates top-level `payload` items only, skips `None` values, and serializes nested dicts/lists as `feature_value_json`.
 
@@ -111,12 +109,15 @@ Production deployments set **`INSIEDR_STORE_PLAINTEXT_PAYLOADS=false`** (`config
      - Sheet 2 (`Tabular_Feature_Matrix`, `export.py:674-692`): `["User", "Collected At", "Agent ID", "Hostname"] + sorted(all_feature_keys)`.
      - Sheet 3 (`Dataset_Metadata`): export metadata summary.
   3. **`GET /api/v1/export/logs.json?include_payload=true`** (and `.csv`):
-     - Uses `server/services/export_engine.py`, which decrypts envelopes on the fly via `_attach_decrypted()` (`export_engine.py:430-461`) when `INSIEDR_STORE_PLAINTEXT_PAYLOADS=false`.
+     - Uses `server/services/export_engine.py`, which decrypts envelopes on the fly via `_attach_decrypted()` when `INSIEDR_STORE_PLAINTEXT_PAYLOADS=false`, for rows read from PostgreSQL and from ClickHouse, and fills `process_name`, `file_path`, `dest_ip`, `severity` and the other derived columns from the payload.
+     - `record_schema_version` and `agent_version` are read from the payload for ClickHouse rows: without `include_payload=true` they stay empty there when plaintext storage is on.
 
-### 2.2 Why `/api/v1/export/collector-dataset.csv` Must NOT Be Used When `INSIEDR_STORE_PLAINTEXT_PAYLOADS=false`
-- `export_collector_dataset()` (`export.py:1796-1842`) calls `storage.list_collector_results()` (`postgres_storage.py:1332-1398`).
-- `list_collector_results()` **hardcodes `"encrypted_envelope_json": None`** (`postgres_storage.py:1395`).
-- Consequently, when `INSIEDR_STORE_PLAINTEXT_PAYLOADS=false`, `collector_results.payload_json` is `NULL`, `_resolve_decrypted_payload()` has no envelope to decrypt, and every row exports with empty feature values! In addition, `export.py:1525-1569` (`KNOWN_COLLECTOR_FEATURES`) still lists legacy v1/synthetic column names (`flight_time_mean`, `hold_time_mean`, `usb_events`, `mass_storage_connected`, `pci_devices`, `modification_count`, `creation_count`, `deletion_count`, `total_processes`, `unsigned_executables`, `run_key_count`) and infers remaining dynamic columns only from the first `2,500` rows.
+### 2.2 `/api/v1/export/collector-dataset?collector=<name>`: One Collector as a Table
+- One CSV row per record of that collector: `timestamp`, `username`, `hostname`, `agent_id`, `status`, then every payload key found in the exported rows as its own column (`payload_<key>` if it clashes with one of the first five).
+- With `INSIEDR_STORE_PLAINTEXT_PAYLOADS=false` the payload is decrypted from `raw_payloads`, so it is complete for as long as PostgreSQL keeps the envelopes (`server/storage/retention_policy.py`).
+- An empty cell means the record has no value (`null` or key missing), never a measured `0`.
+- Lists of objects become `<key>_count` and `<key>_json`; `explode_events=true` gives one column per item instead. `record_schema_version=2` and `agent_version=2.1.0` filter rows.
+- `include_legacy_schema=true` adds the v1 column names (`flight_time_mean`, `usb_events`, `total_processes`, ...). No agent sends them, so they stay empty.
 
 ### 2.3 Critical Distortions in `parameters` & `Tabular_Feature_Matrix`
 Downstream dataset builders MUST account for four behaviors in `server/api/export.py`:
@@ -125,9 +126,9 @@ Downstream dataset builders MUST account for four behaviors in `server/api/expor
    - `_extract_parameters` iterates every entry in `collectors[]` regardless of `status` (`success`, `critical`, `failed`, `unsupported`).
    - It flattens at most **3 nested dict levels** (top-level scalar/list -> 1st nested dict -> 2nd nested dict) and does **not** unroll lists/arrays.
    - It inserts keys with `features.setdefault(key, value)` **without collector prefixing**. Therefore, when multiple collectors appear in one batch, **whichever collector appears first in `collectors[]` wins on shared key names** (`record_username`, `record_session_id`, `record_seq`, `record_agent_epoch`, `agent_version`, `record_schema_version`, `event_count`, `coverage_status`, `events`, `security_log_status`, `reason`).
-2. **`Tabular_Feature_Matrix` `None`/Missing -> `0.0` Distortion (`export.py:674-692`)**:
-   - Every cell in `Tabular_Feature_Matrix` executes `val = params.get(f_name, 0.0); float(val) if val is not None else 0.0`.
-   - This **silently converts Schema v2 `null` unavailability markers into `0.0`**, making uncollected/failed sensors (`usn-monitor` `file_delete_count: null`, `dns-monitor` `etw_dns_events_seen_window: null` on first sample, `logon` `session_duration_avg: null`, `network` `rx_bytes_delta: null`) indistinguishable from measured zero activity (`0.0`).
+2. **Empty Cells in `Tabular_Feature_Matrix`**:
+   - A `null` or missing feature is an empty cell. Do not fill it with `0` before checking the collector's status: it means "not measured", for example `usn-monitor` `file_delete_count` when no volume could be read.
+   - Workbooks exported before 24 December 2026 hold `0.0` in these places, which cannot be told apart from a measured zero. Export them again.
 3. **CSV Formula Sanitization & Excel Truncation**:
    - `_safe_csv_row()` (`export.py:30-33`) prefixes string cells beginning with `=`, `+`, `-`, `@`, `\t`, `\r` with `'`.
    - `.xlsx` truncates cells at `32,767` characters, which frequently truncates large `raw_logs` JSON strings.
@@ -154,14 +155,14 @@ Stamped into every `CollectorResult.metrics` (`payload`) JSON object (via `.or_i
 | Collector | Field(s) | Exact Wire / Post-Codec Behavior |
 |---|---|---|
 | `` `dns-monitor` `` | `` `etw_dns_events_seen_window` ``, `` `etw_dns_events_unparsed_window` `` | **`null` on first sample** after agent start (`interval_delta` baseline); `int >= 0` thereafter; **omitted** when ETW inactive. |
-| `` `dns-monitor` `` | `` `total_queries_captured` ``, `` `dns_failures_count` ``, `` `suspicious_queries_count` `` | `null` on agent when ETW inactive. **Caveat:** `codec.py:154` backfills `total_queries_captured` to **`0`** after Protobuf decode — always verify `` `etw_realtime_active == true` `` & `` `availability_status == "available"` ``. |
+| `` `dns-monitor` `` | `` `total_queries_captured` ``, `` `dns_failures_count` ``, `` `suspicious_queries_count` `` | `null` when ETW inactive. Records of older agents show **`0`** for `total_queries_captured` (section 1.2): verify `` `etw_realtime_active == true` `` & `` `availability_status == "available"` `` for them. |
 | `` `usn-monitor` `` | `` `file_delete_count` `` | Sum of `daily_file_deletes_utc`; **`null` ONLY when `volumes_read == 0`** (`usn.rs:590-594`), `0`+ otherwise. Deletes during gap intervals go to `` `partial_interval_file_deletes` ``, never `file_delete_count`. |
 | `` `logon` `` | `` `interactive_duration_seconds` ``, `` `session_duration_avg` `` | `interactive_duration_seconds` (`int`) sums active WTS session elapsed durations via `WTSINFOW_LOGON_TIME_OFFSET = 200` (`src/core/session.rs:98`), emitted even when Security EventLog is unavailable. `session_duration_avg` is **`null`** until at least one tracked session ends between polls. |
 | `` `logon` `` / `` `short-Term_EDR_Feature` `` | `` `logon_count` ``, `` `successful_logons` ``, `` `failed_logons` ``, `` `edr_*` `` | `null` when `security_log_status == "unavailable"`; `` `logon_by_type` ``, `` `fail_count_3600s` ``, `` `security_log_gap_*` `` are **omitted** when unavailable. |
-| `` `network` `` | `` `rx_bytes_delta` ``, `` `tx_bytes_delta` ``, `` `bytes_received` ``, `` `bytes_sent` ``, `` `bytes_delta_total` `` | `null` when `GetIfTable2` fails. **Caveat:** `codec.py:125-126` backfills `rx_bytes_delta`/`tx_bytes_delta` to **`0`** on Protobuf decode, while `bytes_received`/`bytes_sent`/`bytes_delta_total` remain `null` in `extra_json`. Always verify `` `interface_bytes_covered == true` ``. |
+| `` `network` `` | `` `rx_bytes_delta` ``, `` `tx_bytes_delta` ``, `` `bytes_received` ``, `` `bytes_sent` ``, `` `bytes_delta_total` `` | `null` when `GetIfTable2` fails (then `` `interface_bytes_covered == false` ``). Records of older agents show **`0`** for `rx_bytes_delta`/`tx_bytes_delta` in that case. |
 | `` `email-monitor` `` | `` `confirmed_sends` ``, `` `outbound_attachment_count` ``, `` `events` `` | **Omitted** when `outbound_monitoring_status == "unavailable"` (no `mail_audit.jsonl` connector); `` `external_recipient_ratio` `` is never emitted as a metric key (tracked in `feature_quality` only). `` `mail_network` `` is always present. |
 | `` `devices` `` | `` `ending_connected` ``, `` `usbstor_registry_count` `` | `ending_connected` is `null` if PnP/IOCTL failed (`ending_state_known == false`); `usbstor_registry_count` is `null` on event-only ticks (non-inventory). Pre-attached USB at startup yields `usb_connect_count = 0` (`StartupPresent` only). |
-| `` `keystroke-collector` `` | all timing metrics | Policy-disabled by default (`status = "unsupported"`, `policy_enabled = false`, `coverage_status = "policy_disabled"`). **Caveat:** `codec.py:216-224` backfills `0.0` / `0` / `[]` on Protobuf decode — check `status != "unsupported"` and `policy_enabled == true`. |
+| `` `keystroke-biometrics` `` (`` `keystroke-collector` `` from older agents) | all timing metrics | On by default. When disabled (`status = "unsupported"`, `policy_enabled = false`, `coverage_status = "policy_disabled"`) the metrics decode as `0.0` / `0` / `[]` — check `status != "unsupported"` and `policy_enabled == true`. |
 | `` `activity-monitor` `` / `` `clipboard-monitor` `` | interactive fields | Emit `status = "unsupported"`, `session_context = "session_0_no_active_broker"` if `insiedr-broker.exe` is not running in Session 1+. |
 | `` `lsass-monitor` `` / `` `wmi-activity` `` / `` `print-monitor` `` | event counts | Emit `status = "unsupported"` (or `print_jobs_status = "unavailable"` with `null` job counts) when Windows audit/SACL/Operational logs are disabled or unreadable. |
 
@@ -188,9 +189,9 @@ CI Windows runners lack physical USB hotplug, real interactive WTS user sessions
 | **Gate 5: Server Ingestion, Decryption & Export Round-Trip** | End-to-end encrypted ingestion and lossless dataset export | 1. `POST /api/v1/ingest/batch` returns HTTP `202` (`accepted_events == sent`, `rejected_events == 0`), zero `503 UndecryptableBatchError` or `CLOCK_AHEAD` warnings; `clickhouse_outbox` drains (`pending = 0`).<br>2. Authenticated (`senior_analyst`/`admin`/`auditor`) call to `/api/v1/export/training-dataset.json` & `.csv` returns decrypted `raw_logs` (NOT ciphertext envelope fallback) with `record_schema_version = 2` & `agent_version = "2.1.0"`.<br>3. `/api/v1/export/logs.json?include_payload=true` returns decrypted `payload_json`.<br>4. Campaign `egress_profile` (`"strict"` vs `"default"`) explicitly locked and documented prior to collection start. |
 
 ### 4.2 Campaign Guidance: `egress_profile = "strict"` vs `"default"`
-- **`egress_profile = "strict"` (Production Package Default, `deploy/InsiEDR-Package/agent_config.json:13`)**:
+- **`egress_profile = "strict"`**:
   - Suppresses non-critical per-poll `event_view` streams; transmits 180s sealed `window-summary` batches (which aggregate counters, deltas, `latched_peaks`, `latched_flags`, `ending_gauges`, `source_health`, `means`, `usb`, and `evidence_refs` for all collectors) plus immediate `"critical"` events (`ioa-alerts`, triggered `decoy-monitor`, `memory-scanner` threats, suspicious `lsass-monitor`/`wmi-activity`).
   - **Use when**: Running production-equivalent fleet baselines, Daily40 rollup collection, or bandwidth/storage-constrained long benign campaigns.
-- **`egress_profile = "default"`**:
+- **`egress_profile = "default"` (Package Default, `deploy/InsiEDR-Package/agent_config.json`)**:
   - Transmits **both** the 180s `window-summary` batches **and** per-poll `event_view::event_results` chunks (`<= 200` events/chunk) for all event-producing collectors (`process-watcher`, `network`, `dns-monitor`, `http`, `devices`, `logon`, `file-integrity-monitor`, `persistence-monitor`, `data-movement`, `print-monitor`, `named-pipe-monitor`, `driver-monitor`, `email-monitor` with connector, `lsass-monitor`, `wmi-activity`).
   - **Use when**: Collecting labeled red-team / heavy-benign datasets that require fine-grained per-process, per-connection, per-DNS-query, or per-file-transfer event rows in `raw_logs` for sequence/graph/event-level models. Verify PostgreSQL/ClickHouse disk retention before enabling across a multi-host lab.

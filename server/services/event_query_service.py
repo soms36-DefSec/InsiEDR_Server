@@ -39,7 +39,7 @@ from server.storage.telemetry_cursor import (
     filter_key,
     peek_cursor_backend,
 )
-from server.storage.telemetry_projection import PROJECTION_COLUMNS
+from server.storage.telemetry_projection import IDENTITY_SCHEMA_COLUMNS, PROJECTION_COLUMNS
 from server.services.live_query_cache import (
     announced_generation,
     cache_key as live_cache_key,
@@ -208,6 +208,7 @@ def _collector_results_schema(pg: Any, cur: Any, is_sqlite: bool) -> dict[str, b
             "tenant": "tenant_id" in cols,
             "seq": "ingest_seq" in cols,
             "projection": all(c in cols for c in PROJECTION_COLUMNS),
+            "identity": all(c in cols for c in IDENTITY_SCHEMA_COLUMNS),
         }
         if cols:
             cache["collector_results"] = schema
@@ -671,9 +672,11 @@ class EventQueryService:
                 {
                     "event_id": str(d.get("event_id") or ""),
                     "payload_id": str(d.get("payload_id") or ""),
-                    "canonical_event_id": d.get("canonical_event_id"),
-                    "record_schema_version": d.get("record_schema_version"),
-                    "agent_version": d.get("agent_version"),
+                    # ClickHouse's event_id is the canonical id. The versions are not in projection p_tenant_time and
+                    # selecting them would disable it, so exports read them from the payload.
+                    "canonical_event_id": eid,
+                    "record_schema_version": None,
+                    "agent_version": None,
                     "event_time": ev_time,
                     "ingest_time": in_time,
                     "ingest_seq": int(d.get("ingest_seq") or 0),
@@ -798,14 +801,15 @@ class EventQueryService:
         return clauses
 
     @staticmethod
-    def _projected_select(ts_expr: str, has_seq: bool) -> str:
+    def _projected_select(ts_expr: str, has_seq: bool, has_identity: bool) -> str:
         seq_select = "cr.ingest_seq" if has_seq else "0 AS ingest_seq"
+        identity_select = "".join(f", cr.{c}" for c in IDENTITY_SCHEMA_COLUMNS) if has_identity else ""
         return (
             "cr.id AS event_id, cr.payload_id, cr.agent_id, cr.collector, "
             f"{ts_expr} AS event_time, COALESCE(cr.ingested_at, {ts_expr}) AS ingest_time, "
             f"{seq_select}, cr.hostname, COALESCE(cr.username, '') AS username, cr.status, "
             "cr.severity, cr.event_action, cr.process_name, cr.summary_preview, "
-            "cr.file_path, cr.dest_ip, cr.file_hash, cr.process_guid, cr.usb_device_id"
+            f"cr.file_path, cr.dest_ip, cr.file_hash, cr.process_guid, cr.usb_device_id{identity_select}"
         )
 
     @staticmethod
@@ -830,6 +834,7 @@ class EventQueryService:
         return {
             "event_id": str(row.get("event_id") or ""),
             "payload_id": pid,
+            **{c: row.get(c) for c in IDENTITY_SCHEMA_COLUMNS},
             "event_time": ev_time,
             "ingest_time": in_time,
             "ingest_seq": int(row.get("ingest_seq") or 0),
@@ -932,7 +937,7 @@ class EventQueryService:
                     common_clauses.append(f"({ts_cmp}, cr.id) {op} (%s, %s)")
                     common.extend([c_bound, int(c_id)])
 
-            select_cols = self._projected_select(ts_col, schema["seq"])
+            select_cols = self._projected_select(ts_col, schema["seq"], schema["identity"])
             tenant_values: list[str | None] = (
                 list(_tenant_values_for_query(plan["tenant_id"])) if schema["tenant"] else [None]
             )
@@ -1031,7 +1036,7 @@ class EventQueryService:
                     if projected:
                         clauses.extend(self._pg_filter_clauses(plan, params, projected=True, complete=complete))
                         ts_col = "cr.event_time" if complete else "COALESCE(cr.event_time, cr.collector_collected_at)"
-                        select_cols = self._projected_select(ts_col, True)
+                        select_cols = self._projected_select(ts_col, True, schema["identity"])
                     else:
                         # Old schema: no username/process columns to filter on; parse payload_json per row.
                         legacy_plan = dict(plan, user_name=None, process_name=None, search="")

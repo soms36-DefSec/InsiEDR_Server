@@ -378,8 +378,10 @@ def test_snapshot_stability_prevents_page_drift_under_continuous_ingestion(soc_e
     assert len(set(seen_ids)) == 5
 
 
-def test_saved_views_crud_and_alert_triage_and_export_lifecycle(soc_env):
+def test_saved_views_crud_and_alert_triage_and_export_lifecycle(soc_env, monkeypatch):
     client, _, conn = soc_env
+    # The alert queue is hidden while detection is off (the default).
+    monkeypatch.setattr("server.config.ENABLE_DETECTION_PIPELINE", True)
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     _seed_event(
         conn,

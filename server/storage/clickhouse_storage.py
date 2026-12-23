@@ -368,6 +368,9 @@ class ClickHouseStorage:
                         f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS ingest_seq UInt64 DEFAULT 0")
                     self._client.command(
                         f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS tenant_id LowCardinality(String) DEFAULT '6b92290b-4bb1-5b8d-835b-606fb4e55a40'")
+                    for col_ddl in ("canonical_event_id String DEFAULT ''", "record_schema_version Nullable(Int16)",
+                                    "agent_version String DEFAULT ''"):
+                        self._client.command(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col_ddl}")
                 for col_ddl in (
                     "ingest_time DateTime64(3, 'UTC') DEFAULT now64(3)",
                     "ingest_seq UInt64 DEFAULT 0",
@@ -653,7 +656,12 @@ class ClickHouseStorage:
         network_event_rows = []
 
         from server.storage.clickhouse_telemetry_queries import extract_summary_preview
-        from server.storage.telemetry_projection import project_collector_row
+        from server.storage.telemetry_projection import (
+            canonical_event_id,
+            extract_agent_version,
+            extract_record_schema_version,
+            project_collector_row,
+        )
 
         collector_seen_counts: Dict[str, int] = {}
         risk_seen_counts: Dict[str, int] = {}
@@ -665,7 +673,6 @@ class ClickHouseStorage:
             collector_name = str(cr.get("collector") or "")
             col_count = collector_seen_counts.get(collector_name, 0)
             collector_seen_counts[collector_name] = col_count + 1
-            col_suffix = f"{payload_id}:col:{collector_name}:{col_count}" if col_count > 0 else f"{payload_id}:col:{collector_name}"
 
             col_collected_dt = _format_dt(cr.get("collected_at")) or collected_dt
             status = str(cr.get("status") or "unknown")
@@ -675,14 +682,7 @@ class ClickHouseStorage:
             username_val = str(decrypted_payload.get("username") or "")
             payload_data = cr.get("payload") or {}
 
-            existing_id = cr.get("id")
-            if existing_id:
-                try:
-                    col_id = str(uuid.UUID(str(existing_id)))
-                except (ValueError, AttributeError):
-                    col_id = str(uuid.uuid5(uuid.NAMESPACE_OID, col_suffix))
-            else:
-                col_id = str(uuid.uuid5(uuid.NAMESPACE_OID, col_suffix))
+            col_id = canonical_event_id(str(payload_id), collector_name, col_count, cr.get("id"))
             preview = extract_summary_preview(collector_name, payload_data)
             soc_fields = extract_soc_fields(collector_name, status, payload_data, payload_id=str(payload_id))
             # Same projection as PostgreSQL collector_results (migration 023), so both stores show identical rows.
@@ -713,6 +713,9 @@ class ClickHouseStorage:
                 "feature_quality_json": json.dumps(cr["feature_quality"], separators=(",", ":")) if "feature_quality" in cr else "",
                 "ingest_seq": effective_seq,
                 "tenant_id": effective_tenant,
+                "canonical_event_id": col_id,
+                "record_schema_version": extract_record_schema_version(payload_data, cr),
+                "agent_version": extract_agent_version(payload_data, cr, decrypted_payload),
             }
             if getattr(self, "collector_schema_version", 1) == 2:
                 col_row.update(username=username_val,
@@ -1072,10 +1075,9 @@ class ClickHouseStorage:
         params: Dict[str, Any] = {}
 
         if collector:
-            clean_col = collector.strip().lower()
             if exact_collector or not any(c in collector for c in ('%', '*')):
-                where_clauses.append("collector = %(collector)s")
-                params["collector"] = clean_col
+                where_clauses.append("lower(collector) = lower(%(collector)s)")
+                params["collector"] = collector.strip()
             else:
                 where_clauses.append("collector ILIKE %(collector)s")
                 params["collector"] = f"%{collector}%"
@@ -1125,21 +1127,16 @@ class ClickHouseStorage:
             raise AnalyticsUnavailableError("ClickHouse telemetry query is unavailable") from exc
 
     def get_distinct_collectors(self) -> List[str]:
-        default_collectors = [
-            "logon", "file", "process", "network", "device", "http",
-            "lsass_monitor", "registry", "keystroke-collector",
-            "decoy-monitor", "clipboard-monitor", "persistence_monitor",
-            "dns_monitor", "driver_monitor", "wmi_activity", "usn_monitor"
-        ]
-        if not self.is_connected():
-            return sorted(default_collectors)
-        try:
-            res = self._query("SELECT DISTINCT collector FROM collector_results WHERE collector != ''")
-            found = {str(r[0]).strip().lower() for r in res.result_rows if r[0]}
-            return sorted(list(set(default_collectors) | found))
-        except Exception as exc:
-            logger.warning("ClickHouse get_distinct_collectors failed: %s", exc)
-            return sorted(default_collectors)
+        from server.storage.telemetry_projection import AGENT_COLLECTORS
+
+        found: set[str] = set()
+        if self.is_connected():
+            try:
+                res = self._query("SELECT DISTINCT collector FROM collector_results WHERE collector != ''")
+                found = {str(r[0]).strip() for r in res.result_rows if r[0]}
+            except Exception as exc:
+                logger.warning("ClickHouse get_distinct_collectors failed: %s", exc)
+        return sorted(set(AGENT_COLLECTORS) | found)
 
     def get_distinct_usernames(self) -> List[str]:
         if not self.is_connected():

@@ -18,6 +18,21 @@ def unwrap_payload(raw: Any) -> dict[str, Any]:
     return raw
 
 
+def lift_event(payload: dict[str, Any]) -> dict[str, Any]:
+    """The record completed with the fields of one of its events.
+
+    Agents put the details in ``events`` and only counters beside it. The first suspicious event speaks for the
+    record, else the first one: its values win, and its keys come first.
+    """
+    events = payload.get("events")
+    events = [e for e in events if isinstance(e, dict)] if isinstance(events, list) else []
+    if not events:
+        return payload
+    chosen = next((e for e in events if e.get("suspicious") is True), events[0])
+    event = {k: v for k, v in chosen.items() if v is not None}
+    return {**event, **payload, **event}
+
+
 def normalize_event_type(collector_name: str | None) -> str:
     col = (collector_name or "").strip().lower()
     if not col:
@@ -95,7 +110,7 @@ def extract_soc_fields(
     *,
     payload_id: str = "",
 ) -> dict[str, Any]:
-    payload = unwrap_payload(raw_payload)
+    payload = lift_event(unwrap_payload(raw_payload))
     event_type = normalize_event_type(collector_name)
     event_action = derive_event_action(collector_name, status, payload)
     severity = derive_severity(collector_name, status, payload)

@@ -13,7 +13,7 @@ from server.api.cache import api_cache
 from server.app import create_app
 from server.security.tenant_scope import normalize_tenant_id
 from server.services.filter_compiler import collector_names_for_event_type
-from server.storage.telemetry_projection import PROJECTION_COLUMNS, project_collector_row
+from server.storage.telemetry_projection import AGENT_COLLECTORS, PROJECTION_COLUMNS, project_collector_row
 from server.storage.watermark import watermark_tracker
 from tests.test_soc_v1_foundation import _make_soc_storage
 
@@ -26,6 +26,7 @@ def _add_projection_columns(conn: sqlite3.Connection) -> None:
         "event_time TEXT", "ingested_at TEXT", "username TEXT", "severity INTEGER",
         "event_action TEXT", "process_name TEXT", "summary_preview TEXT", "file_path TEXT", "dest_ip TEXT",
         "file_hash TEXT", "process_guid TEXT", "usb_device_id TEXT",
+        "canonical_event_id TEXT", "record_schema_version INTEGER", "agent_version TEXT",
     ):
         conn.execute(f"ALTER TABLE collector_results ADD COLUMN {ddl}")
     # Match the production constraints the insert path relies on (ON CONFLICT targets, outbox columns).
@@ -145,6 +146,21 @@ def test_projection_function_never_leaves_event_time_null():
     assert proj["process_name"] == "cmd.exe"
     assert proj["summary_preview"] == "Process: cmd.exe (PID: 4)"
     assert proj["username"] == "bob"
+    # Agents put the details in `events`: the suspicious event speaks for the record, else the first one.
+    lsass = project_collector_row("lsass-monitor", "success", {"event_action": "collected", "events": [
+        {"process_name": "svchost.exe", "suspicious": False, "event_action": "lsass_access"},
+        {"process_name": "mimikatz.exe", "suspicious": True, "event_action": "lsass_access"}]})
+    assert (lsass["process_name"], lsass["event_action"]) == ("mimikatz.exe", "lsass_access")
+    assert lsass["summary_preview"].endswith(" (+1 more)")
+    net = project_collector_row("network", "success", {"connections_opened": 1, "events": [
+        {"remote_ip": "203.0.113.9", "dest_port": 443, "process_name": None}]})
+    assert (net["dest_ip"], net["summary_preview"]) == ("203.0.113.9", "Conn: 203.0.113.9:443 (TCP)")
+    v6 = project_collector_row("network", "success", {"events": [{"remote_ip": "2606:4700::1", "dest_port": 443}]})
+    assert v6["summary_preview"] == "DestIP=2606:4700::1, DestPort=443"
+    dns = project_collector_row("dns-monitor", "success", {"events": [{"event_id": "x", "query_name": "example.com"}]})
+    assert dns["summary_preview"] == "Domain=example.com"
+    assert project_collector_row("network", "success", {"events": []})["process_name"] == ""
+
     proj2 = project_collector_row("x", "critical", None, received_at="2026-11-01T00:00:00Z")
     assert proj2["event_time"] == "2026-11-01T00:00:00Z"
     assert proj2["severity"] == 90
@@ -177,7 +193,7 @@ def test_detail_columns_projected_and_returned_by_search_and_tail(l1_env):
          "payload": {"dest_ip": "10.1.2.3", "port": 443, "process_guid": "{abc}"}},
         {"collector": "file-integrity-monitor", "status": "success",
          "payload": {"path": "C:/secret/plan.docx", "sha256": "f" * 64}},
-        {"collector": "usb-monitor", "status": "success", "payload": {"device_id": "USB\VID_0951"}},
+        {"collector": "usb-monitor", "status": "success", "payload": {"device_id": "USB\\VID_0951"}},
     ])
     rows = conn.execute(
         "SELECT collector, file_path, dest_ip, file_hash, process_guid, usb_device_id FROM collector_results "
@@ -186,7 +202,7 @@ def test_detail_columns_projected_and_returned_by_search_and_tail(l1_env):
     assert rows == [
         ("network", None, "10.1.2.3", None, "{abc}", None),
         ("file-integrity-monitor", "C:/secret/plan.docx", None, "f" * 64, None, None),
-        ("usb-monitor", None, None, None, None, "USB\VID_0951"),
+        ("usb-monitor", None, None, None, None, "USB\\VID_0951"),
     ]
 
     def by_type(items):
@@ -199,7 +215,7 @@ def test_detail_columns_projected_and_returned_by_search_and_tail(l1_env):
         assert items["network"]["process_guid"] == "{abc}"
         assert items["file-integrity-monitor"]["file_path"] == "C:/secret/plan.docx"
         assert items["file-integrity-monitor"]["file_hash"] == "f" * 64
-        assert items["usb-monitor"]["usb_device_id"] == "USB\VID_0951"
+        assert items["usb-monitor"]["usb_device_id"] == "USB\\VID_0951"
         assert items["usb-monitor"]["dest_ip"] is None
 
 
@@ -289,6 +305,17 @@ def test_collector_names_cover_real_agent_names():
     assert {"usn-monitor", "usn_monitor", "file-integrity-monitor", "decoy-monitor"} <= set(
         collector_names_for_event_type("file"))
     assert "dns-monitor" in collector_names_for_event_type("network")
+    assert "keystroke-biometrics" in collector_names_for_event_type("keystroke")
+
+
+def test_every_category_the_facets_offer_can_be_filtered(l1_env):
+    client, storage, _ = l1_env
+    _ingest(storage, payload_id="p-cat-1", tenant=ALPHA,
+            collectors=[{"collector": c, "status": "success", "payload": {"n": 1}} for c in AGENT_COLLECTORS])
+    for collector in AGENT_COLLECTORS:
+        res = client.post("/api/v1/events/search", json={"filters": {"event_types": [collector]}}, headers=H_ALPHA)
+        assert res.status_code == 200, res.text
+        assert collector in {i["event_type"] for i in res.json()["items"]}
 
 
 def test_process_and_severity_filters_use_projected_columns(l1_env):

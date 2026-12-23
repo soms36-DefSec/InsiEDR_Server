@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from server.api.errors import ForbiddenError, ValidationError
 from server.api.deps import DashboardPrincipal
 from server.security.tenant_scope import normalize_tenant_id, reject_supplied_tenant
+from server.storage.telemetry_projection import AGENT_COLLECTORS
 
 MAX_SEARCH_WINDOW_DAYS = 90
 ALLOWED_EVENT_TYPES = {
@@ -57,18 +58,13 @@ EVENT_TYPE_COLLECTOR_TERMS: dict[str, tuple[str, ...]] = {
 }
 
 
-# Collector names the agents actually send (Rust CollectorId::as_str in InsiEDR_agent/src/collectors/mod.rs, the
-# Python collectors' `name`, and older names still present in stored data). Event-type filters are compiled to an
+# Collector names the agents actually send (AGENT_COLLECTORS for the Rust agent, the Python collectors' `name`,
+# and older names still present in stored data). Event-type filters are compiled to an
 # exact `collector IN (...)` list: every known name containing one of the EVENT_TYPE_COLLECTOR_TERMS substrings
 # (case-insensitive, the old LIKE semantics) plus the bare term. A new collector name that is not listed here is
 # not matched by an event-type filter until it is added.
 _KNOWN_COLLECTOR_BASE_NAMES: tuple[str, ...] = (
-    # Rust agent
-    "logon", "network", "devices", "http", "keystroke-collector", "activity-monitor", "clipboard-monitor",
-    "named-pipe-monitor", "driver-monitor", "persistence-monitor", "decoy-monitor", "usn-monitor",
-    "process-watcher", "file-integrity-monitor", "short-Term_EDR_Feature", "email-monitor", "dns-monitor",
-    "lsass-monitor", "wmi-activity", "memory-scanner", "ioa-alerts", "sensor-health", "window-summary",
-    "data-movement", "print-monitor",
+    *AGENT_COLLECTORS,
     # Python agent
     "browser-history", "computed-meta-features", "file-resilience", "file-scanner", "integrity-monitor",
     "network-monitor", "port-monitor", "process-events", "session-monitor", "usb-monitor", "wmi-integrity",
@@ -90,6 +86,8 @@ def _known_collector_names() -> tuple[str, ...]:
 
 
 KNOWN_COLLECTOR_NAMES: tuple[str, ...] = _known_collector_names()
+# Facets and event details name the collector itself, and the dashboard filters by what they show.
+ALLOWED_EVENT_TYPES |= {name.lower() for name in KNOWN_COLLECTOR_NAMES}
 
 
 def collector_names_for_event_type(event_type: str) -> tuple[str, ...]:

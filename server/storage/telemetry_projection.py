@@ -6,10 +6,11 @@ the columns added by migration 023. The backfill script uses the same function f
 """
 from __future__ import annotations
 
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from server.services.event_normalization import extract_soc_fields
+from server.services.event_normalization import extract_soc_fields, unwrap_payload
 
 PROJECTION_COLUMNS: tuple[str, ...] = (
     "event_time",
@@ -26,6 +27,18 @@ PROJECTION_COLUMNS: tuple[str, ...] = (
     "usb_device_id",
 )
 
+#: Columns of migration 027.
+IDENTITY_SCHEMA_COLUMNS: tuple[str, ...] = ("canonical_event_id", "record_schema_version", "agent_version")
+
+#: Collectors the agent sends ("keystroke-collector" is what agents before 2.1.0 call "keystroke-biometrics").
+AGENT_COLLECTORS: tuple[str, ...] = (
+    "activity-monitor", "clipboard-monitor", "data-movement", "decoy-monitor", "devices", "dns-monitor",
+    "driver-monitor", "email-monitor", "file-integrity-monitor", "http", "ioa-alerts", "keystroke-biometrics",
+    "keystroke-collector", "logon", "lsass-monitor", "memory-scanner", "named-pipe-monitor", "network",
+    "persistence-monitor", "print-monitor", "process-watcher", "sensor-health", "short-Term_EDR_Feature",
+    "usn-monitor", "window-summary", "wmi-activity",
+)
+
 # Column widths in migration 023; values are truncated to fit so rows stay small.
 DETAIL_COLUMN_LIMITS: dict[str, int] = {
     "file_path": 1024,
@@ -36,6 +49,34 @@ DETAIL_COLUMN_LIMITS: dict[str, int] = {
 }
 
 SUMMARY_PREVIEW_MAX = 240
+
+
+def canonical_event_id(payload_id: str, collector: str, index: int, existing_id: Any = None) -> str:
+    """The id both stores use for one event: its own UUID, else one derived from its place in the payload.
+
+    ``index`` counts earlier events of the same collector in that payload.
+    """
+    try:
+        return str(uuid.UUID(str(existing_id)))
+    except ValueError:
+        suffix = f":{index}" if index else ""
+        return str(uuid.uuid5(uuid.NAMESPACE_OID, f"{payload_id}:col:{collector}{suffix}"))
+
+
+def _first_value(key: str, *sources: Any) -> Any:
+    return next((s[key] for s in sources if isinstance(s, dict) and s.get(key) not in (None, "")), None)
+
+
+def extract_record_schema_version(payload: Any, *fallbacks: Any) -> int | None:
+    try:
+        version = int(_first_value("record_schema_version", payload, *fallbacks))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return version if 0 <= version <= 32767 else None  # SMALLINT / Int16; a bad value must not reject the batch
+
+
+def extract_agent_version(payload: Any, *fallbacks: Any) -> str:
+    return str(_first_value("agent_version", payload, *fallbacks) or "")[:64]
 
 
 def _first_time(*candidates: Any) -> Any:
@@ -71,6 +112,9 @@ def project_collector_row(
     fields = extract_soc_fields(collector_name, status, payload, payload_id=payload_id)
     event_time = _first_time(collector_collected_at, payload_collected_at, received_at) or now
     preview = extract_summary_preview(collector_name, payload) or ""
+    # The row shows one event; say how many others the record holds.
+    events = unwrap_payload(payload).get("events")
+    more = f" (+{len(events) - 1} more)" if isinstance(events, list) and len(events) > 1 else ""
     return {
         "event_time": event_time,
         "ingested_at": now,
@@ -78,7 +122,7 @@ def project_collector_row(
         "severity": max(0, min(100, int(fields["severity"]))),
         "event_action": str(fields["event_action"] or "observe")[:64],
         "process_name": str(fields["process_name"] or ""),
-        "summary_preview": preview[:SUMMARY_PREVIEW_MAX],
+        "summary_preview": preview[: SUMMARY_PREVIEW_MAX - len(more)] + more,
         **{
             col: (str(fields.get(col) or "")[:limit] or None)
             for col, limit in DETAIL_COLUMN_LIMITS.items()

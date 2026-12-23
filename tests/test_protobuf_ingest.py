@@ -329,6 +329,21 @@ def test_protobuf_codec_roundtrip_all_event_types_and_size_reduction():
     assert decoded.task_results and decoded.task_results[0].task_id == "task-proto-1"
 
 
+def test_decoder_invents_no_item_fields_for_records_that_list_their_events():
+    batch = _make_all_events_batch_dict()
+    items = [{"pid": 7, "query_name": "example.com"}]
+    batch["events"][0]["payload"] = {"process_count": 180, "events": items}
+    batch["events"][1]["payload"] = {"events": items}
+    batch["events"][2]["payload"] = {"total_queries_captured": 1, "tunneling_detected": None, "status": 5, "events": items}
+    events = telemetry_batch_proto_to_model(telemetry_batch_model_to_proto_bytes(TelemetryBatch(**batch))).events
+    assert events[0].payload == {"process_count": 180, "events": items}
+    # Counters travel once per collection: a record without them holds no zeros.
+    assert events[1].payload.pop("events") == items
+    assert events[1].payload and not any(value is not None for value in events[1].payload.values())
+    # A value the agent did send is kept; so is an explicit null.
+    assert events[2].payload == batch["events"][2]["payload"]
+
+
 def test_ingest_batch_protobuf_encrypted_and_raw_plus_json_compat(batch_app, monkeypatch):
     from server.services.notification_service import notification_service
 

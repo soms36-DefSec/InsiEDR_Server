@@ -51,9 +51,21 @@ def _put_non_empty(target: dict[str, Any], key: str, val: str) -> None:
         target[key] = val
 
 
-def _residual_extra_json(payload: dict[str, Any], consumed: set[str]) -> bytes:
+_NETWORK_COUNTERS = frozenset({
+    "connections_opened", "connections_closed", "rx_bytes_delta", "tx_bytes_delta",
+    "ending_active_connections", "listening_sockets_count",
+})
+_DNS_COUNTERS = frozenset({"tunneling_detected", "total_queries_captured"})
+_REGISTRY_COUNTERS = frozenset({"entries_added", "entries_removed", "entries_modified", "modifications_detected"})
+
+
+def _residual_extra_json(
+    payload: dict[str, Any], consumed: set[str], counters: frozenset[str] = frozenset()
+) -> bytes:
     # Retain explicit JSON nulls so proto3 default values (0 / 0.0 / false) never overwrite them on decode.
+    # A missing counter gets a null for the same reason, as in the agent's proto.rs.
     residual = {k: v for k, v in payload.items() if k not in consumed or v is None}
+    residual.update((k, None) for k in counters if k not in payload)
     if not residual:
         return b""
     return json.dumps(residual, separators=(",", ":"), default=str).encode("utf-8")
@@ -67,8 +79,12 @@ def _extract_event_payload(ev: telemetry_pb2.TelemetryEventProto) -> dict[str, A
         p = ev.process
         _merge_extra_json(out, p.extra_json)
         if "processes" not in out:
-            out.setdefault("pid", p.pid)
-            out.setdefault("parent_pid", p.parent_pid)
+            # Beside `events` the per-item fields are not sent, so a zero there is only the proto3 default.
+            single = "events" not in out
+            if p.pid or single:
+                out.setdefault("pid", p.pid)
+            if p.parent_pid or single:
+                out.setdefault("parent_pid", p.parent_pid)
             if p.process_guid:
                 out.setdefault("process_guid", p.process_guid)
             if p.name:
@@ -133,13 +149,17 @@ def _extract_event_payload(ev: telemetry_pb2.TelemetryEventProto) -> dict[str, A
         d = ev.dns
         _merge_extra_json(out, d.extra_json)
         if "recent_queries" not in out:
+            single = "events" not in out
             if d.query_name:
                 out.setdefault("query_name", d.query_name)
-            out.setdefault("query_type", d.query_type)
+            if d.query_type or single:
+                out.setdefault("query_type", d.query_type)
             if d.query_results:
                 out.setdefault("query_results", d.query_results)
-            out.setdefault("status", d.status)
-            out.setdefault("failed", bool(d.failed))
+            if d.status or single:
+                out.setdefault("status", d.status)
+            if d.failed or single:
+                out.setdefault("failed", bool(d.failed))
             if d.pid:
                 out.setdefault("pid", d.pid)
             if d.process_name:
@@ -150,7 +170,8 @@ def _extract_event_payload(ev: telemetry_pb2.TelemetryEventProto) -> dict[str, A
                 out.setdefault("user_name", d.user_name)
             if d.session_id:
                 out.setdefault("session_id", d.session_id)
-            out.setdefault("suspicious", bool(d.suspicious))
+            if d.suspicious or single:
+                out.setdefault("suspicious", bool(d.suspicious))
         out.setdefault("tunneling_detected", bool(d.tunneling_detected))
         out.setdefault("total_queries_captured", d.total_queries_captured)
         return out
@@ -500,6 +521,7 @@ def telemetry_batch_model_to_proto_bytes(batch: TelemetryBatch) -> bytes:
                         "connections_closed", "rx_bytes_delta", "tx_bytes_delta",
                         "ending_active_connections", "listening_sockets_count",
                     },
+                    _NETWORK_COUNTERS,
                 ),
             )
         elif norm in ("dns-monitor", "dns"):
@@ -524,6 +546,7 @@ def telemetry_batch_model_to_proto_bytes(batch: TelemetryBatch) -> bytes:
                         "status", "failed", "pid", "process_name", "process_guid", "user_name",
                         "session_id", "suspicious", "tunneling_detected", "total_queries_captured",
                     },
+                    _DNS_COUNTERS,
                 ),
             )
         elif norm in ("file-integrity-monitor", "file", "usn-monitor", "data-movement"):
@@ -569,6 +592,7 @@ def telemetry_batch_model_to_proto_bytes(batch: TelemetryBatch) -> bytes:
                         "entries_added", "entries_removed", "entries_modified",
                         "modifications_detected",
                     },
+                    _REGISTRY_COUNTERS,
                 ),
             )
         elif norm in ("keystroke-biometrics", "keystroke-collector", "keystroke"):

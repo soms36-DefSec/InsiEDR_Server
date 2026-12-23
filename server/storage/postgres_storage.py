@@ -12,6 +12,7 @@ from typing import Any
 
 from server.storage.base import BaseStorage
 from server.storage.migration_runner import apply_migrations_dir
+from server.storage.telemetry_projection import AGENT_COLLECTORS
 from server.storage.telemetry_projection import PROJECTION_COLUMNS as PROJECTION_COLUMNS_FOR_INSERT
 
 import psycopg2
@@ -823,12 +824,13 @@ class PostgresStorage(BaseStorage):
                                 col_count,
                                 collector_result.get("id") if isinstance(collector_result, dict) else None,
                             )
+                            # Versions are metadata, not telemetry: kept without plaintext storage too.
                             rsv = extract_record_schema_version(
-                                payload if config.store_plaintext_payloads else None,
+                                payload,
                                 collector_result if isinstance(collector_result, dict) else None,
                             )
                             av = extract_agent_version(
-                                payload if config.store_plaintext_payloads else None,
+                                payload,
                                 collector_result if isinstance(collector_result, dict) else None,
                                 decrypted_payload,
                             ) or None
@@ -1426,7 +1428,8 @@ class PostgresStorage(BaseStorage):
                 where_clause = "WHERE " + " AND ".join(where_parts) if where_parts else ""
                 params.extend([limit, offset])
                 
-                has_id_schema = self._has_identity_schema_columns(conn, cursor) if hasattr(self, "_has_identity_schema_columns") else False
+                is_sqlite = getattr(cursor, "_is_sqlite", False) or hasattr(cursor, "_adapt_sql")
+                has_id_schema = self._has_identity_schema_columns(cursor, is_sqlite)
                 extra_select = (
                     ", cr.canonical_event_id, cr.record_schema_version, cr.agent_version"
                     if has_id_schema
@@ -1436,7 +1439,7 @@ class PostgresStorage(BaseStorage):
                     f"""
                     SELECT cr.payload_id, cr.agent_id, cr.collector, cr.collector_collected_at, cr.hostname,
                            cr.status, cr.payload_json, rp.username, rp.received_at,
-                           rp.encrypted_envelope_json, rp.crypto_scheme{extra_select}
+                           rp.encrypted_envelope_json, rp.crypto_scheme, cr.id{extra_select}
                     FROM collector_results cr
                     LEFT JOIN raw_payloads rp ON cr.payload_id = rp.payload_id
                     {where_clause}
@@ -1455,6 +1458,7 @@ class PostgresStorage(BaseStorage):
                         except Exception:
                             pass
                     item = {
+                        "id": row[11],
                         "payload_id": row[0],
                         "agent_id": row[1],
                         "collector": row[2],
@@ -1472,9 +1476,9 @@ class PostgresStorage(BaseStorage):
                         "crypto_scheme": row[10],
                     }
                     if has_id_schema:
-                        item["canonical_event_id"] = row[11]
-                        item["record_schema_version"] = row[12]
-                        item["agent_version"] = row[13]
+                        item["canonical_event_id"] = row[12]
+                        item["record_schema_version"] = row[13]
+                        item["agent_version"] = row[14]
                     results.append(item)
                 return results
 
@@ -1496,15 +1500,6 @@ class PostgresStorage(BaseStorage):
 
     def get_distinct_collectors(self) -> list[str]:
         """Return distinct collector names present in collector_results merged with known collectors."""
-        default_collectors = [
-            "activity-monitor", "clipboard-monitor", "data-movement", "decoy-monitor",
-            "devices", "dns-monitor", "driver-monitor", "email-monitor",
-            "file-integrity-monitor", "http", "ioa-alerts", "keystroke-biometrics",
-            "keystroke-collector", "logon", "lsass-monitor", "memory-scanner",
-            "named-pipe-monitor", "network", "persistence-monitor", "print-monitor",
-            "process-watcher", "sensor-health", "short-Term_EDR_Feature",
-            "usn-monitor", "window-summary", "wmi-activity",
-        ]
         found = set()
         with self.connection() as conn:
             with closing(conn.cursor()) as cursor:
@@ -1515,9 +1510,7 @@ class PostgresStorage(BaseStorage):
                             found.add(str(row[0]).strip())
                 except Exception:
                     pass
-        # Union and sort
-        combined = set(default_collectors) | found
-        return sorted(list(combined))
+        return sorted(set(AGENT_COLLECTORS) | found)
 
     def get_distinct_usernames(self) -> list[str]:
         """Return distinct usernames recorded across agents or raw_payloads."""

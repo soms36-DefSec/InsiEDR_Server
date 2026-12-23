@@ -87,7 +87,7 @@ after(async () => {
   await server?.close();
 });
 
-test('signed-out visitors get the login page; signing in opens Log Explorer with no AI/ML labels', async () => {
+test('signed-out visitors get the login page; signing in opens the SOC Dashboard with no AI/ML labels', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   let signedIn = false;
   let loginBody = null;
@@ -120,9 +120,13 @@ test('signed-out visitors get the login page; signing in opens Log Explorer with
 
     const nav = page.getByRole('navigation', { name: 'SOC Modules' });
     await nav.waitFor();
-    assert.ok(page.url().includes('/log-explorer'));
+    assert.ok(page.url().includes('/soc-dashboard'));
     assert.deepEqual(loginBody, { username: 'admin', operator_key: 'browser-test-only' });
-    assert.deepEqual(await nav.getByRole('link').allTextContents(), ['Log Explorer', 'Users and access']);
+    assert.deepEqual(await nav.getByRole('link').allTextContents(), [
+      'SOC Dashboard',
+      'Log Explorer',
+      'Users and access',
+    ]);
     await page.getByText('System healthy').waitFor();
 
     const bodyText = await page.evaluate(() => document.body.innerText);

@@ -277,11 +277,14 @@ def telemetry_event_detail(storage, event_id: str) -> dict[str, Any] | None:
     On-Demand Deep Forensic Detail lookup for PostgreSQL / SQLite.
     Fetches raw payload JSON, risk events, and normalized features for a single event ID.
     """
+    from server.crypto.stored_payload import decrypt_stored_envelope, find_collector_entry
+    from server.services.event_query_service import _collector_results_schema, _is_sqlite_cursor
     from server.storage.clickhouse_telemetry_queries import extract_summary_preview
     if not event_id:
         return None
 
     with storage.connection() as conn, closing(conn.cursor()) as cur:
+        has_identity = _collector_results_schema(storage, cur, _is_sqlite_cursor(cur))["identity"]
         event_id_str = str(event_id).strip()
         if event_id_str.isdigit():
             where_sql = "WHERE cr.id = %s LIMIT 1"
@@ -293,8 +296,9 @@ def telemetry_event_detail(storage, event_id: str) -> dict[str, Any] | None:
         cur.execute(
             "SELECT cr.id AS event_id, cr.payload_id, cr.agent_id, cr.collector AS collector_name, "
             "COALESCE(cr.collector_collected_at, rp.received_at) AS timestamp, "
-            "cr.hostname, rp.username, cr.status, cr.payload_json "
-            "FROM collector_results cr LEFT JOIN raw_payloads rp ON cr.payload_id = rp.payload_id "
+            "cr.hostname, rp.username, cr.status, cr.payload_json"
+            + (", cr.canonical_event_id" if has_identity else "")
+            + " FROM collector_results cr LEFT JOIN raw_payloads rp ON cr.payload_id = rp.payload_id "
             + where_sql,
             (param,),
         )
@@ -319,38 +323,19 @@ def telemetry_event_detail(storage, event_id: str) -> dict[str, Any] | None:
         pid = d.get('payload_id')
         cname = str(d.get('collector_name') or '')
 
-        if (not payload_obj or payload_obj == {}) and pid:
+        if not payload_obj and pid:
             try:
                 cur.execute(
                     "SELECT encrypted_envelope_json, crypto_scheme FROM raw_payloads WHERE payload_id = %s LIMIT 1",
                     (pid,)
                 )
                 rp_row = cur.fetchone()
-                if rp_row:
-                    envelope, scheme = rp_row[0], rp_row[1] or "aes-256-gcm"
-                    if envelope:
-                        if isinstance(envelope, str):
-                            try:
-                                envelope = json.loads(envelope)
-                            except Exception:
-                                envelope = None
-                        if isinstance(envelope, dict):
-                            from server.plugin_registry import registry
-                            if not registry.schemes():
-                                registry.initialize()
-                            plugin = registry.get(scheme)
-                            if plugin and hasattr(plugin, "decrypt"):
-                                plaintext_bytes = plugin.decrypt(envelope)
-                                from server.crypto.stored_payload import decode_stored_payload
-                                decrypted_full = decode_stored_payload(plaintext_bytes, envelope)
-                                if isinstance(decrypted_full, dict):
-                                    for col_item in decrypted_full.get("collectors", []):
-                                        item_name = str(col_item.get("collector") or "").lower()
-                                        target_name = cname.lower()
-                                        if item_name == target_name or item_name.replace("-", "_") == target_name.replace("-", "_"):
-                                            payload_obj = col_item.get("payload") or {}
-                                            raw_json = json.dumps(payload_obj)
-                                            break
+                entry = rp_row and find_collector_entry(
+                    decrypt_stored_envelope(rp_row[0], rp_row[1]), cname, payload_id=pid,
+                    event_ids=(d.get('canonical_event_id'),), collected_at=ts)
+                if entry:
+                    payload_obj = entry.get("payload") or {}
+                    raw_json = json.dumps(payload_obj)
             except Exception:
                 pass
 

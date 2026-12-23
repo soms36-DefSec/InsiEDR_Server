@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Iterable
 
 from server.ingestion.decompression import decompress_bytes_bounded
 from server.ingestion.models import TelemetryBatch, batch_to_internal_payload
@@ -23,6 +23,30 @@ def decrypt_stored_envelope(envelope: Any, scheme: str | None = None) -> dict[st
         registry.initialize()
     plugin = registry.get(envelope.get("scheme") or scheme or "aes-256-gcm")
     return decode_stored_payload(plugin.decrypt(envelope), envelope)
+
+
+def find_collector_entry(decrypted: Any, collector: Any, *, payload_id: str, event_ids: Iterable[Any] = (),
+                         collected_at: Any = None) -> dict[str, Any] | None:
+    """The batch entry that one collector_results row was written from.
+
+    A batch can hold several events of one collector: match by event id, then by collection time, and return None
+    instead of guessing.
+    """
+    from server.services.telemetry_router import _as_utc
+    from server.storage.telemetry_projection import canonical_event_id
+
+    def name(value: Any) -> str:
+        return str(value or "").lower().replace("-", "_")
+
+    found = [c for c in (decrypted or {}).get("collectors") or []
+             if isinstance(c, dict) and name(c.get("collector")) == name(collector)]
+    if len(found) > 1:
+        ids = {str(i) for i in event_ids if i}
+        when = _as_utc(collected_at)
+        found = [c for i, c in enumerate(found)
+                 if canonical_event_id(payload_id, str(c["collector"]), i, c.get("id")) in ids] or [
+                     c for c in found if when is not None and _as_utc(c.get("collected_at")) == when]
+    return found[0] if len(found) == 1 else None
 
 
 def decode_stored_payload(plaintext: bytes, envelope: dict[str, Any]) -> dict[str, Any]:

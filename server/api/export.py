@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import re
+import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Generator, Iterable
@@ -13,7 +14,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from server.api.deps import get_storage, dashboard_principal, DashboardPrincipal
 from server.config import config
 from server.risk.presentation import is_test_risk_event
-from server.security.tenant_scope import DEFAULT_TENANT_ID, normalize_tenant_id
+from server.security.tenant_scope import normalize_tenant_id
 
 router = APIRouter(prefix="/api", tags=["Streaming Export"])
 bp = router  # Backward compatibility alias
@@ -60,7 +61,7 @@ def _row_belongs_to_tenant(row: dict[str, Any], tenant_id: str | None, agent_ten
     if raw_tid is not None and str(raw_tid).strip():
         return normalize_tenant_id(str(raw_tid)) == tenant_id
     aid = str(row.get("agent_id") or "")
-    owner = agent_tenants.get(aid) or config.agent_tenants.get(aid, DEFAULT_TENANT_ID)
+    owner = agent_tenants.get(aid) or config.agent_tenants.get(aid, config.default_tenant_id)
     return normalize_tenant_id(owner) == tenant_id
 
 
@@ -75,14 +76,29 @@ def _iter_chunked_rows(
     limit: int,
     *,
     tenant_id: str | None = None,
+    keep: Callable[[dict[str, Any]], bool] | None = None,
 ) -> Generator[list[dict[str, Any]], None, None]:
-    """Fetch rows in bounded CHUNK_BATCH_SIZE batches under export admission control when SQL-backed."""
+    """Fetch rows in bounded CHUNK_BATCH_SIZE batches under export admission control when SQL-backed.
+
+    Only rows that pass ``tenant_id`` and ``keep`` count towards ``limit``.
+    """
     from server.services import export_engine as engine
 
     agent_tenants = _agent_tenant_lookup(storage) if tenant_id else {}
     sql_backed = _has_sql_storage(storage)
     offset = 0
     exported = 0
+    seen: set[Any] = set()
+
+    def wanted(row: dict[str, Any]) -> bool:
+        # Pages are newest-first OFFSETs: rows that arrive mid-export shift them, which would repeat rows.
+        key = row.get("id")
+        if key is not None:
+            if key in seen:
+                return False
+            seen.add(key)
+        return _row_belongs_to_tenant(row, tenant_id, agent_tenants) and (keep is None or keep(row))
+
     while exported < limit:
         batch_limit = min(CHUNK_BATCH_SIZE, limit - exported)
         if sql_backed:
@@ -92,7 +108,7 @@ def _iter_chunked_rows(
             rows = list(fetch_page(batch_limit, offset) or [])
         if not rows:
             break
-        filtered = [r for r in rows if _row_belongs_to_tenant(r, tenant_id, agent_tenants)] if tenant_id else rows
+        filtered = [r for r in rows if wanted(r)]
         if filtered:
             yield filtered[: limit - exported]
             exported += len(filtered[: limit - exported])
@@ -387,14 +403,7 @@ def _parse_utc_dt(value: Any, *, is_end: bool = False) -> datetime | None:
 
 def _extract_keystroke_metrics(r: dict[str, Any]) -> tuple[Any, Any, Any, Any, Any, Any, str]:
     """Extract biometric metrics while suppressing stale carried-over ending_gauges on empty windows."""
-    p = r.get("payload") or r.get("payload_json") or {}
-    if isinstance(p, str):
-        try:
-            p = json.loads(p)
-        except Exception:
-            p = {}
-    if not isinstance(p, dict):
-        p = {}
+    p = _resolve_collector_payload(r, str(r.get("collector") or ""))
     features = r.get("features_json") or {}
     if isinstance(features, str):
         try:
@@ -649,7 +658,7 @@ def _resolve_decrypted_payload(row: dict[str, Any]) -> dict[str, Any] | None:
         except Exception:
             raw_payload_data = None
 
-    if isinstance(raw_payload_data, dict):
+    if raw_payload_data and isinstance(raw_payload_data, dict):  # {} means: stored only encrypted
         row["_export_decrypted_payload"] = raw_payload_data
         return raw_payload_data
 
@@ -850,13 +859,15 @@ def _build_excel_training_dataset(
     offset = 0
     exported = 0
     filters = _freeze_export_window(filters)
+    agent_tenants = _agent_tenant_lookup(storage) if tenant_id else {}
     seen: set[str] = set()
     all_rows_data = []
     all_feature_keys = set()
 
     while exported < limit:
         batch_limit = min(CHUNK_BATCH_SIZE, limit - exported)
-        rows, fetched = _training_page(storage, filters, batch_limit, offset, seen)
+        rows, fetched = _training_page(storage, filters, batch_limit, offset, seen,
+                                       tenant_id=tenant_id, agent_tenants=agent_tenants)
         if not fetched:
             break
         _prepare_training_export_page(storage, rows)
@@ -903,9 +914,9 @@ def _build_excel_training_dataset(
     for user, collected_at, agent_id, hostname, params in all_rows_data:
         row_vals = [engine._xlsx_value(v) for v in (user, collected_at, agent_id, hostname)]
         for f_name in sorted_features:
-            val = params.get(f_name, 0.0)
+            val = params.get(f_name)
             try:
-                row_vals.append(float(val) if val is not None else 0.0)
+                row_vals.append(None if val is None else float(val))  # blank, not 0: it was not measured
             except (ValueError, TypeError):
                 row_vals.append(engine._xlsx_value(str(val)))
         ws2.append(row_vals)
@@ -965,11 +976,13 @@ def _stream_csv_training_dataset(
     offset = 0
     exported = 0
     filters = _freeze_export_window(filters)
+    agent_tenants = _agent_tenant_lookup(storage) if tenant_id else {}
     seen: set[str] = set()
 
     while exported < limit:
         batch_limit = min(CHUNK_BATCH_SIZE, limit - exported)
-        rows, fetched = _training_page(storage, filters, batch_limit, offset, seen)
+        rows, fetched = _training_page(storage, filters, batch_limit, offset, seen,
+                                       tenant_id=tenant_id, agent_tenants=agent_tenants)
         if not fetched:
             break
         _prepare_training_export_page(storage, rows)
@@ -1022,11 +1035,13 @@ def _stream_json_training_dataset(
     offset = 0
     exported = 0
     filters = _freeze_export_window(filters)
+    agent_tenants = _agent_tenant_lookup(storage) if tenant_id else {}
     seen: set[str] = set()
 
     while exported < limit:
         batch_limit = min(CHUNK_BATCH_SIZE, limit - exported)
-        rows, fetched = _training_page(storage, filters, batch_limit, offset, seen)
+        rows, fetched = _training_page(storage, filters, batch_limit, offset, seen,
+                                       tenant_id=tenant_id, agent_tenants=agent_tenants)
         if not fetched:
             break
         _prepare_training_export_page(storage, rows)
@@ -1315,6 +1330,49 @@ def _build_excel_features(
     return buf.getvalue()
 
 
+def _keystroke_rows(
+    storage,
+    limit: int,
+    username: str | None,
+    agent_id: str | None,
+    *,
+    start_time: str | None,
+    end_time: str | None,
+    tenant_id: str | None,
+) -> Generator[list[Any], None, None]:
+    """Rows of both keystroke exports: user, host, agent, time and the biometric metrics.
+
+    An agent's typing records are used alone; its window summaries repeat the same typing as averages.
+    """
+    start_dt = _parse_utc_dt(start_time)
+    end_dt = _parse_utc_dt(end_time, is_end=True)
+    window = {name: dt.isoformat() for name, dt in (("start_time", start_dt), ("end_time", end_dt)) if dt}
+    exported_agents: set[str] = set()
+
+    for collector in ("keystroke-biometrics", "window-summary", "keystroke-collector"):
+        done = frozenset(exported_agents)
+        for rows in _iter_chunked_rows(
+            storage,
+            lambda batch_limit, offset, name=collector: storage.list_collector_results(
+                limit=batch_limit, offset=offset, collector=name, exact_collector=True, username=username, **window
+            ),
+            limit,
+            tenant_id=tenant_id,
+            keep=lambda r, done=done: str(r.get("agent_id") or "") not in done
+            and (not agent_id or str(r.get("agent_id") or "") == agent_id),
+        ):
+            limit -= len(rows)
+            for r in rows:
+                exported_agents.add(str(r.get("agent_id") or ""))
+                yield [
+                    r.get("username", ""),
+                    r.get("hostname", ""),
+                    r.get("agent_id", ""),
+                    _format_timestamp(r.get("collector_collected_at") or r.get("collected_at") or r.get("received_at")),
+                    *_extract_keystroke_metrics(r),
+                ]
+
+
 def _build_excel_keystrokes(
     storage,
     limit: int,
@@ -1353,59 +1411,10 @@ def _build_excel_keystrokes(
     ws.freeze_panes = "E2"
     ws.append(_write_only_header(ws, headers, "0D9488"))
 
-    start_dt = _parse_utc_dt(start_time, is_end=False)
-    end_dt = _parse_utc_dt(end_time, is_end=True)
-
     if hasattr(storage, "list_collector_results"):
-        selected_collector: list[str] = []
-
-        def _fetch_keystroke_rows(b_lim: int, off: int):
-            if selected_collector:
-                return storage.list_collector_results(
-                    limit=b_lim, offset=off, collector=selected_collector[0], username=username
-                )
-            for candidate in ("keystroke-biometrics", "window-summary", "keystroke-collector"):
-                res = storage.list_collector_results(
-                    limit=b_lim, offset=off, collector=candidate, username=username
-                )
-                if res:
-                    selected_collector.append(candidate)
-                    return res
-            return []
-
-        for rows in _iter_chunked_rows(
-            storage,
-            _fetch_keystroke_rows,
-            limit,
-            tenant_id=tenant_id,
-        ):
-            for r in rows:
-                if agent_id and str(r.get("agent_id") or "") != agent_id:
-                    continue
-                row_ts = r.get("collector_collected_at") or r.get("collected_at") or r.get("received_at")
-                row_dt = _parse_utc_dt(row_ts)
-                if start_dt and (row_dt is None or row_dt < start_dt):
-                    continue
-                if end_dt and (row_dt is None or row_dt > end_dt):
-                    continue
-
-                mean_flight, std_flight, mean_dwell, std_dwell, speed_cpm, backspace, raw_timings = (
-                    _extract_keystroke_metrics(r)
-                )
-
-                ws.append(_safe_xlsx_row([
-                    r.get("username", ""),
-                    r.get("hostname", ""),
-                    r.get("agent_id", ""),
-                    _format_timestamp(row_ts),
-                    mean_flight,
-                    std_flight,
-                    mean_dwell,
-                    std_dwell,
-                    speed_cpm,
-                    backspace,
-                    raw_timings,
-                ]))
+        for row in _keystroke_rows(storage, limit, username, agent_id,
+                                   start_time=start_time, end_time=end_time, tenant_id=tenant_id):
+            ws.append(_safe_xlsx_row(row))
 
     if dest is not None:
         wb.save(dest)
@@ -1449,61 +1458,12 @@ def _stream_csv_keystrokes(
     if not hasattr(storage, "list_collector_results"):
         return
 
-    start_dt = _parse_utc_dt(start_time, is_end=False)
-    end_dt = _parse_utc_dt(end_time, is_end=True)
-
-    selected_csv_collector: list[str] = []
-
-    def _fetch_csv_keystroke_rows(b_lim: int, off: int):
-        if selected_csv_collector:
-            return storage.list_collector_results(
-                limit=b_lim, offset=off, collector=selected_csv_collector[0], username=username
-            )
-        for candidate in ("keystroke-biometrics", "window-summary", "keystroke-collector"):
-            res = storage.list_collector_results(
-                limit=b_lim, offset=off, collector=candidate, username=username
-            )
-            if res:
-                selected_csv_collector.append(candidate)
-                return res
-        return []
-
-    for collector_rows in _iter_chunked_rows(
-        storage,
-        _fetch_csv_keystroke_rows,
-        limit,
-        tenant_id=tenant_id,
-    ):
-        for r in collector_rows:
-            if agent_id and str(r.get("agent_id") or "") != agent_id:
-                continue
-            row_ts = r.get("collector_collected_at") or r.get("collected_at") or r.get("received_at")
-            row_dt = _parse_utc_dt(row_ts)
-            if start_dt and (row_dt is None or row_dt < start_dt):
-                continue
-            if end_dt and (row_dt is None or row_dt > end_dt):
-                continue
-
-            mean_flight, std_flight, mean_dwell, std_dwell, speed_cpm, backspace, raw_timings = (
-                _extract_keystroke_metrics(r)
-            )
-
-            writer.writerow(_safe_csv_row([
-                r.get("username", ""),
-                r.get("hostname", ""),
-                r.get("agent_id", ""),
-                _format_timestamp(row_ts),
-                mean_flight,
-                std_flight,
-                mean_dwell,
-                std_dwell,
-                speed_cpm,
-                backspace,
-                raw_timings,
-            ]))
-            yield buffer.getvalue()
-            buffer.seek(0)
-            buffer.truncate(0)
+    for row in _keystroke_rows(storage, limit, username, agent_id,
+                               start_time=start_time, end_time=end_time, tenant_id=tenant_id):
+        writer.writerow(_safe_csv_row(row))
+        yield buffer.getvalue()
+        buffer.seek(0)
+        buffer.truncate(0)
 
 
 @router.get("/v1/export/features")
@@ -1699,15 +1659,13 @@ def _resolve_collector_payload(record: dict[str, Any], target_collector: str) ->
         except Exception:
             raw_payload = {}
 
-    if (not raw_payload or not isinstance(raw_payload, dict)):
-        decrypted = _resolve_decrypted_payload(record)
-        if isinstance(decrypted, dict):
-            for col_entry in decrypted.get("collectors", []):
-                col_name = str(col_entry.get("collector") or "").lower()
-                target_col = target_collector.lower()
-                if col_name == target_col or col_name.replace("-", "_") == target_col.replace("-", "_"):
-                    raw_payload = col_entry.get("payload") or {}
-                    break
+    if not raw_payload or not isinstance(raw_payload, dict):
+        from server.crypto.stored_payload import find_collector_entry
+
+        entry = find_collector_entry(
+            _resolve_decrypted_payload(record), target_collector, payload_id=str(record.get("payload_id") or ""),
+            event_ids=(record.get("canonical_event_id"),), collected_at=record.get("collected_at"))
+        raw_payload = (entry or {}).get("payload") or {}
 
     return _normalize_collector_payload_for_record(raw_payload, record.get("username"))
 
@@ -1854,10 +1812,12 @@ def _stream_csv_collector_dataset(
     include_legacy_schema: bool = False,
 ) -> Generator[str, None, None]:
     """Stream CSV rows for a specific collector with dynamic column unrolling.
-    
-    Zero-disk spooling, constant memory generator capable of streaming 500,000+
-    samples at full line rate without exceeding container memory or filling /tmp.
+
+    The header needs the columns of every row, so rows wait in a spool (memory up to 16 MB, then the export
+    directory, never /tmp) and memory use does not grow with the export.
     """
+    from server.services import export_engine as engine
+
     buffer = io.StringIO()
     writer = csv.writer(buffer)
 
@@ -1890,89 +1850,29 @@ def _stream_csv_collector_dataset(
             return False
         return True
 
-    sample_limit = limit
-    prefetched_rows: list[tuple[list[str], dict[str, Any]]] = []
-    agent_tenants = _agent_tenant_lookup(storage) if tenant_id else {}
-    offset = 0
-    emitted = 0
-    exhausted = False
+    def _keep(record: dict[str, Any]) -> bool:
+        return _matches_host(record) and _row_matches_schema_version(
+            {**record, "payload": _resolve_collector_payload(record, collector)}, record_schema_version, agent_version
+        )
 
-    while len(prefetched_rows) < sample_limit:
-        batch_limit = CHUNK_BATCH_SIZE
-        rows = storage.list_collector_results(limit=batch_limit, offset=offset, **call_filters)
-        if not rows:
-            exhausted = True
-            break
-        consumed_in_page = 0
-        for record in rows:
-            consumed_in_page += 1
-            if tenant_id and not _row_belongs_to_tenant(record, tenant_id, agent_tenants):
-                continue
-            if not _matches_host(record):
-                continue
-            payload = _resolve_collector_payload(record, collector)
-            if not _row_matches_schema_version({**record, "payload": payload}, record_schema_version, agent_version):
-                continue
-            flat = _safe_flat(flatten_collector_payload(payload, explode_events=explode_events))
-            columns.update(flat.keys())
-            if len(columns) > 10000:
-                raise ValueError("Collector export exceeds 10000 distinct feature columns")
-            base = [
-                _format_timestamp(record.get("collected_at") or record.get("collector_collected_at") or record.get("received_at")),
-                record.get("username") or "",
-                record.get("hostname") or "",
-                record.get("agent_id") or "",
-                record.get("status") or "success",
-            ]
-            prefetched_rows.append((base, flat))
-            if len(prefetched_rows) >= sample_limit:
-                break
-        offset += consumed_in_page
-        if consumed_in_page == len(rows) and len(rows) < batch_limit:
-            exhausted = True
-            break
-
-    feature_columns = sorted(columns)
-    writer.writerow(base_columns + feature_columns)
-    yield buffer.getvalue()
-    buffer.seek(0)
-    buffer.truncate(0)
-
-    # Stream the prefetched sample batch
-    for index, (base, flat) in enumerate(prefetched_rows):
-        writer.writerow(_safe_csv_row(base + [flat.get(column, "") for column in feature_columns]))
-        emitted += 1
-        if (index + 1) % 100 == 0:
-            yield buffer.getvalue()
-            buffer.seek(0)
-            buffer.truncate(0)
-
-    if buffer.tell():
-        yield buffer.getvalue()
-        buffer.seek(0)
-        buffer.truncate(0)
-
-    # Free memory of prefetched rows immediately
-    has_more = (not exhausted) and (emitted < limit)
-    prefetched_rows.clear()
-    del prefetched_rows
-
-    # Stream remaining rows directly without spooling (stop on emitted count, not scanned offset)
-    if has_more:
-        while emitted < limit:
-            batch_limit = CHUNK_BATCH_SIZE
-            rows = storage.list_collector_results(limit=batch_limit, offset=offset, **call_filters)
-            if not rows:
-                break
-            for index, record in enumerate(rows):
-                if tenant_id and not _row_belongs_to_tenant(record, tenant_id, agent_tenants):
-                    continue
-                if not _matches_host(record):
-                    continue
+    spool_dir = engine.exports_dir()
+    with tempfile.SpooledTemporaryFile(
+        max_size=16 * 1024 * 1024, mode="w+", encoding="utf-8", newline="\n", dir=spool_dir
+    ) as spool:
+        for rows in _iter_chunked_rows(
+            storage,
+            lambda b_lim, off: storage.list_collector_results(limit=b_lim, offset=off, **call_filters),
+            limit,
+            tenant_id=tenant_id,
+            keep=_keep,
+        ):
+            engine.check_free_space(spool_dir)
+            for record in rows:
                 payload = _resolve_collector_payload(record, collector)
-                if not _row_matches_schema_version({**record, "payload": payload}, record_schema_version, agent_version):
-                    continue
                 flat = _safe_flat(flatten_collector_payload(payload, explode_events=explode_events))
+                columns.update(flat)
+                if len(columns) > 10000:
+                    raise ValueError("Collector export exceeds 10000 distinct feature columns")
                 base = [
                     _format_timestamp(record.get("collected_at") or record.get("collector_collected_at") or record.get("received_at")),
                     record.get("username") or "",
@@ -1980,23 +1880,19 @@ def _stream_csv_collector_dataset(
                     record.get("agent_id") or "",
                     record.get("status") or "success",
                 ]
-                writer.writerow(_safe_csv_row(base + [flat.get(column, "") for column in feature_columns]))
-                emitted += 1
-                if emitted >= limit:
-                    break
-                if (index + 1) % 100 == 0:
-                    yield buffer.getvalue()
-                    buffer.seek(0)
-                    buffer.truncate(0)
+                spool.write(json.dumps([base, flat]) + "\n")
 
-            if buffer.tell():
+        feature_columns = sorted(columns)
+        writer.writerow(base_columns + feature_columns)
+        spool.seek(0)
+        for index, line in enumerate(spool, start=1):
+            base, flat = json.loads(line)
+            writer.writerow(_safe_csv_row(base + [flat.get(column, "") for column in feature_columns]))
+            if index % 100 == 0:
                 yield buffer.getvalue()
                 buffer.seek(0)
                 buffer.truncate(0)
-
-            offset += len(rows)
-            if len(rows) < batch_limit:
-                break
+        yield buffer.getvalue()
 
 
 @router.get("/v1/export/collectors")
@@ -2016,10 +1912,7 @@ def get_export_collectors(
     if cached is not None:
         return cached
 
-    collectors = getattr(storage, "get_distinct_collectors", lambda: [
-        "logon", "file", "process", "network", "device", "http",
-        "lsass_monitor", "registry", "keystroke-collector"
-    ])()
+    collectors = getattr(storage, "get_distinct_collectors", lambda: [])()
     usernames = getattr(storage, "get_distinct_usernames", lambda: [])()
 
     res = {

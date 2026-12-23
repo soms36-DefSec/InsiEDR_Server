@@ -25,19 +25,17 @@ Source: `deploy/InsiEDR-Package/agent_config.json:9-13`, `src/bin/insiedr-servic
   - `snapshot_interval_secs = 300` (`Inventory` collectors: `devices`, `http`, `persistence-monitor`, and `Memory` tier `memory-scanner`)
   - `window_interval_secs = 180` (`WINDOW_DURATION_SECS = 180` sealed `window-summary`)
   - `heartbeat_interval_secs = 180` (piggybacked on `TelemetryBatch`)
-- **`egress_profile = "strict"` (Production Package Default)**:
+- **`egress_profile = "strict"`**:
   - Non-critical per-poll `event_view::event_results()` records are suppressed (`insiedr-service.rs:500`). The server receives **180-second `window-summary` batches** (folding all 23 registered collectors + `ioa-alerts`) plus **immediate `"critical"` event batches** (`ioa-alerts`, triggered `decoy-monitor`, `memory-scanner` threats, suspicious `lsass-monitor`/`wmi-activity`).
-- **`egress_profile = "default"`**:
-  - Emits both the 180-second `window-summary` batches **and** per-poll `event_view` chunks (`<= 200` normalized events per chunk; scalar counters on chunk `0` only; `BULK_KEYS` stripped). Non-event collectors (`usn-monitor`, `activity-monitor`, `clipboard-monitor`, `keystroke-collector`, `short-Term_EDR_Feature`, `sensor-health`, and quiet polls) return `0` items from `event_view` and travel solely inside `window-summary`.
+- **`egress_profile = "default"` (Package Default)**:
+  - Emits both the 180-second `window-summary` batches **and** per-poll `event_view` chunks (`<= 200` normalized events per chunk; scalar counters on chunk `0` only; `BULK_KEYS` stripped). Non-event collectors (`usn-monitor`, `activity-monitor`, `clipboard-monitor`, `short-Term_EDR_Feature`, `sensor-health`, and quiet polls) return `0` items from `event_view` and travel solely inside `window-summary`. `keystroke-biometrics` is sent whole whenever keys were typed.
 
-### 1.3 Export Endpoints & Legacy `collector-dataset.csv` Caveat
+### 1.3 Export Endpoints
 - **Canonical Encrypted-at-Rest Endpoints** (require `exports:read` permission held by `senior_analyst`, `admin`, `auditor`; excluded from `soc_viewer`/`soc_analyst`):
   - `GET /api/v1/export/training-dataset.json` (NDJSON) and `.csv` — Streams decrypted payloads from `raw_payloads.encrypted_envelope_json` with frozen pagination (`_freeze_export_window` + `seen` deduplication). **Use `raw_logs` as the authoritative source.**
-  - `GET /api/v1/export/training-dataset.xlsx` — Capped at `50,000` rows, truncates cells at `32,767` chars, and coerces `None`/missing keys in `Tabular_Feature_Matrix` to **`0.0`** (`export.py:687-689`).
+  - `GET /api/v1/export/training-dataset.xlsx` — Capped at `50,000` rows, truncates cells at `32,767` chars. `None`/missing keys in `Tabular_Feature_Matrix` are empty cells (exports before 24 December 2026: **`0.0`**).
   - `GET /api/v1/export/logs.json?include_payload=true` — Decrypts envelopes via `export_engine._attach_decrypted`.
-- **CRITICAL: `/api/v1/export/collector-dataset.csv` Yields Empty Payloads Under `INSIEDR_STORE_PLAINTEXT_PAYLOADS=false`**:
-  - `storage.list_collector_results()` (`server/storage/postgres_storage.py:1395`) hardcodes `"encrypted_envelope_json": None`, while `collector_results.payload_json` is `NULL` when plaintext payload storage is disabled (`postgres_storage.py:760`).
-  - **Legacy Allowlist Note (`server/api/export.py:1525-1569`)**: `KNOWN_COLLECTOR_FEATURES` inside `export.py` still declares legacy v1/synthetic column names (`flight_time_mean`, `hold_time_mean`, `usb_events`, `mass_storage_connected`, `pci_devices`, `modification_count`, `creation_count`, `deletion_count`, `total_processes`, `unsigned_executables`, `run_key_count`) for the deprecated `collector-dataset.csv` endpoint. Do not rely on `KNOWN_COLLECTOR_FEATURES` as a Schema v2 contract.
+  - `GET /api/v1/export/collector-dataset?collector=<name>` — One collector as a CSV table, decrypted the same way. Columns are the payload keys found in the exported rows; `KNOWN_COLLECTOR_FEATURES` in `export.py` holds v1 names that are only added with `include_legacy_schema=true` and stay empty.
 - **`_extract_parameters` Flattening Collision (`export.py:525-573`)**: Iterates all collectors regardless of `status`, flattens up to 3 nested dict levels without unrolling lists, and uses `features.setdefault(key, value)` — so the **first collector in `collectors[]` wins on shared keys** (`record_*`, `event_count`, `coverage_status`, `events`, etc.).
 
 ---
@@ -78,10 +76,10 @@ Stamped by `CollectorResult::stamp_record_context` (`.or_insert`) and `stamp_rec
 | `` `record_seq` `` | `int` (`u64`) | Durable SQLite spool counter | Present on **all** records including Strict control-only `sensor-health` fallback. |
 | `` `record_agent_epoch` `` | `string` (UUID v4) | SQLite `agent_meta` | Present on **all** records; rotates if spool DB is recreated. |
 
-> **Null Transmission & Protobuf Caveat**: `CollectorResult::prune_null_fields()` (`payload.rs:70-82`) is **never called** in production, so JSON `null`s travel explicitly on the wire. However, `server/proto/codec.py:123-128, 153-154, 203-206, 216-224` backfills Protobuf3 scalar defaults (`0`, `False`, `[]`) on `network`, `dns-monitor`, `persistence-monitor`, and `keystroke-collector` — always check `status`, `availability_status`, `etw_realtime_active`, `interface_bytes_covered`, and `feature_quality` rather than treating `0` as measured zero activity.
+> **Null Transmission & Protobuf Caveat**: `CollectorResult::prune_null_fields()` (`payload.rs:70-82`) is **never called** in production, so JSON `null`s travel explicitly on the wire. `null` and missing counters of `network`, `dns-monitor` and `persistence-monitor` decode as `null`. Records of older agents show `0` / `False` there, so check `status`, `availability_status`, `etw_realtime_active`, `interface_bytes_covered`, and `feature_quality` for them. A `keystroke-biometrics` record of a disabled sensor decodes its metrics as `0`: check `policy_enabled`.
 
-### 2.3 Legacy `collector-dataset.csv` Global Columns (Deprecated under Encrypted-at-Rest)
-`collector-dataset.csv` (`export.py:1588`) emits base columns `["timestamp", "username", "hostname", "agent_id", "status"]` followed by `KNOWN_COLLECTOR_FEATURES` + dynamically discovered keys from the first `2,500` rows. Because `list_collector_results()` returns `"encrypted_envelope_json": None`, feature columns are blank when `INSIEDR_STORE_PLAINTEXT_PAYLOADS=false`.
+### 2.3 `collector-dataset` Global Columns
+`collector-dataset` starts with `["timestamp", "username", "hostname", "agent_id", "status"]`, followed by the payload keys of all exported rows in alphabetical order.
 
 ---
 
@@ -204,16 +202,16 @@ Three mutually exclusive runtime branches:
 ### 4.5 `dns-monitor` (DNS Client Resolution Telemetry)
 *Source*: `src/collectors/dns.rs:27-135`, `src/collectors/mod.rs:503-512` | *Tier / Mode*: `Routine` / `Subscription` | *Proto*: `DnsEvent` | *`event_view`*: Extracts `recent_queries` into `events[]` (renaming `name`->`query_name`, `type`->`query_type`, `results`->`query_results`, setting `event_action="dns_query"`); strips `recent_queries`
 
-> **Protobuf & First-Sample Caveats**: When ETW is inactive, `` `total_queries_captured` `` is `null` in JSON **but Protobuf `DnsEvent` decodes it as `0`** (`codec.py:154`). `` `etw_dns_events_seen_window` `` and `` `etw_dns_events_unparsed_window` `` are **`null` on the first sample after agent start** (`interval_delta`). Always inspect `` `etw_realtime_active` `` and `` `availability_status` ``.
+> **Null & First-Sample Caveats**: When ETW is inactive, `` `total_queries_captured` `` and `` `tunneling_detected` `` are `null` (`0` / `false` from older agents). `` `etw_dns_events_seen_window` `` and `` `etw_dns_events_unparsed_window` `` are **`null` on the first sample after agent start** (`interval_delta`). Always inspect `` `etw_realtime_active` `` and `` `availability_status` ``.
 
 | Field Name | Type & Unit | Scope | Kind | Cadence / Lookback | Formula / Dependencies | Null / Missing / Reset | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `` `total_queries_captured` `` | `int \| null` (`Option<usize>`) | Host | Delta | 60s | Drained ETW DNS queries | `null` when ETW inactive (**`0` after Protobuf decode!**) | `LIVE_AGENT` |
+| `` `total_queries_captured` `` | `int \| null` (`Option<usize>`) | Host | Delta | 60s | Drained ETW DNS queries | `null` when ETW inactive (`0` from older agents) | `LIVE_AGENT` |
 | `` `dns_failures_count` `` | `int \| null` (`Option<u64>`) | Host | Delta | 60s | Queries with `status != 0` | `null` when ETW inactive | `LIVE_AGENT` |
 | `` `suspicious_queries_count` `` | `int \| null` (`Option<u64>`) | Host | Delta | 60s | Queries matching `.tk`, `.xyz`, `.top`, `.buzz`, `.onion`, `ngrok.io`, `localtunnel.me`, `duckdns.org`, `tunnel.me`, `chisel` | `null` when ETW inactive | `LIVE_AGENT` |
 | `` `channel` `` | `string` | Host | Config | Static | `"Microsoft-Windows-DNS-Client (Real-Time ETW)"` or `"Microsoft-Windows-DNS-Client (Unavailable - ETW Inactive)"` | Non-nullable | `LIVE_AGENT` |
 | `` `availability_status` `` | `string` | Host | Health | Instantaneous | `"available"` or `"unavailable"` | Non-nullable | `LIVE_AGENT` |
-| `` `tunneling_detected` `` | `bool` | Host | Alert | 60s | `suspicious_queries_count > 0` | `false` when inactive | `LIVE_AGENT` |
+| `` `tunneling_detected` `` | `bool \| null` | Host | Alert | 60s | `suspicious_queries_count > 0` | `null` when ETW inactive (`false` from older agents) | `LIVE_AGENT` |
 | `` `etw_realtime_active` `` | `bool` | Host | Health | Instantaneous | `hub.is_dns_client_active()` | `false` when inactive | `LIVE_AGENT` |
 | `` `etw_dns_events_seen_total` `` | `int` (`u64`) | Host | Monotonic | Cumulative | Total raw ETW DNS events seen by hub | **Omitted** when ETW inactive | `LIVE_AGENT` |
 | `` `etw_dns_events_unparsed_total` `` | `int` (`u64`) | Host | Monotonic | Cumulative | Total unparsed ETW DNS events | **Omitted** when ETW inactive | `LIVE_AGENT` |
@@ -318,10 +316,10 @@ Three mutually exclusive runtime branches:
 
 ---
 
-### 4.10 `keystroke-collector` (Keystroke Dynamics — Policy-Gated, No Text Content)
-*Source*: `src/collectors/keystroke_biometrics.rs:305-432` | *Tier / Mode*: `Routine` / `Subscription` | *Proto*: `KeystrokeDynamics` | *`event_view`*: Returns `[]` (folds into `window-summary`)
+### 4.10 `keystroke-biometrics` (Keystroke Dynamics — Policy-Gated, No Text Content; `keystroke-collector` in older agents)
+*Source*: `src/collectors/keystroke_biometrics.rs:305-432` | *Tier / Mode*: `Routine` / `Subscription` | *Proto*: `KeystrokeDynamics` | *`event_view`*: Sent whole when keys were typed; `window-summary` keeps only its averages
 
-> **Policy-Disabled Default & Protobuf Caveat**: `keystroke_biometrics_enabled` defaults to `false` (`config.rs:418`), emitting `status = "unsupported"`, `feature_quality = {"keystroke_timings": "policy_disabled"}`, and only `` `coverage_status` `` (`"policy_disabled"`), `` `policy_enabled` `` (`false`), and `` `reason` `` (`string`). **Caveat:** `server/proto/codec.py:216-224` backfills `0.0`/`0`/`[]` for the scalar fields below on Protobuf decode — always verify `status != "unsupported"` and `policy_enabled == true`.  
+> **When Disabled by Policy**: `keystroke_biometrics_enabled = false` (the default is `true`) gives `status = "unsupported"`, `feature_quality = {"keystroke_timings": "policy_disabled"}`, and only `` `coverage_status` `` (`"policy_disabled"`), `` `policy_enabled` `` (`false`), and `` `reason` `` (`string`). **Caveat:** in such a record the scalar fields below decode as `0.0`/`0`/`[]` — always verify `status != "unsupported"` and `policy_enabled == true`.  
 > **Removed v1 Keys**: `backspace_rate`, `digraph_latency`, `error_rate`, `typing_speed_wpm` are **NOT emitted**.
 
 | Field Name (Enabled Path) | Type & Unit | Scope | Kind | Cadence / Lookback | Formula / Dependencies | Null / Missing / Cap | Status |
@@ -329,12 +327,12 @@ Three mutually exclusive runtime branches:
 | `` `session_id` `` | `int` (`u32`) | User | Identifier | Instantaneous | Primary WTS session ID | **Omitted** in empty fallback; omitted in disabled path | `LIVE_AGENT` |
 | `` `active_user` `` | `string` | User | Identifier | Instantaneous | Primary session partition user (or `"SYSTEM"` fallback) | Non-nullable when enabled | `LIVE_AGENT` |
 | `` `keystroke_timings` `` | `list[[float, float]]` | User | Pairs | 60s | Up to 2000 `[dwell_ms, flight_ms]` pairs rounded 0.01ms (`1..=500`ms dwell, `0..=2000`ms flight) | `[]` when idle | `LIVE_AGENT` |
-| `` `mean_dwell_time_ms` `` | `float` [ms] | User | Metric | 60s | Mean dwell time (2 decimals) | `0.0` if empty | `LIVE_AGENT` |
-| `` `std_dwell_time_ms` `` | `float` [ms] | User | Metric | 60s | Population std dev of dwell | `0.0` if `< 2` samples | `LIVE_AGENT` |
-| `` `mean_flight_time_ms` `` | `float` [ms] | User | Metric | 60s | Mean flight time | `0.0` if empty | `LIVE_AGENT` |
-| `` `std_flight_time_ms` `` | `float` [ms] | User | Metric | 60s | Population std dev of flight | `0.0` if `< 2` samples | `LIVE_AGENT` |
-| `` `typing_speed_cpm` `` | `float` [cpm] | User | Rate | 60s | `60_000.0 / mean_flight_time_ms` (1 decimal) | `0.0` if `mean_flight <= 0.0` | `LIVE_AGENT` |
-| `` `backspace_ratio` `` | `float` | User | Ratio `[0,1]` | 60s | `backspace_count / total_keys_sampled` (3 decimals) | `0.0` if `0` keys | `LIVE_AGENT` |
+| `` `mean_dwell_time_ms` `` | `float` [ms] | User | Metric | 60s | Mean dwell time (2 decimals) | `null` without samples | `LIVE_AGENT` |
+| `` `std_dwell_time_ms` `` | `float` [ms] | User | Metric | 60s | Population std dev of dwell | `null` if `< 2` samples | `LIVE_AGENT` |
+| `` `mean_flight_time_ms` `` | `float` [ms] | User | Metric | 60s | Mean flight time | `null` without samples | `LIVE_AGENT` |
+| `` `std_flight_time_ms` `` | `float` [ms] | User | Metric | 60s | Population std dev of flight | `null` if `< 2` samples | `LIVE_AGENT` |
+| `` `typing_speed_cpm` `` | `float` [cpm] | User | Rate | 60s | `60_000.0 / (mean_dwell_time_ms + mean_flight_time_ms)` (1 decimal) | `null` without samples | `LIVE_AGENT` |
+| `` `backspace_ratio` `` | `float` | User | Ratio `[0,1]` | 60s | `backspace_count / total_keys_sampled` (3 decimals) | `null` if `0` keys | `LIVE_AGENT` |
 | `` `backspace_count` `` | `int` (`u32`) | User | Delta | 60s | `VK_BACK` count in interval | `0` | `LIVE_AGENT` |
 | `` `total_keys_sampled` `` | `int` (`u32`) | User | Delta | 60s | Total keydowns sampled in interval | `0` | `LIVE_AGENT` |
 | `` `dwell_sample_count` `` | `int` (`usize`) | User | Gauge | 60s | `completed_pairs.len()` | `0` | `LIVE_AGENT` |
@@ -388,7 +386,7 @@ Three mutually exclusive runtime branches:
 | `` `etw_lifecycle_events_stopped_count` `` | `int \| null` (`u32`) | Host | Delta | 60s | EID `4609 + 1100 + 1102` count | `null` when unavailable | `LIVE_AGENT` |
 | `` `interactive_duration_seconds` `` | `int` (`i64`) [s] | Session | Cumulative | Active session | Summed elapsed duration of active interactive WTS sessions (`WTSINFOW_LOGON_TIME_OFFSET = 200`) | Always present | `LIVE_AGENT` |
 | `` `session_duration_avg` `` | `float \| null` [s] | Session | Metric | 60s | Mean duration of sessions that ended since previous poll | **`null` until a session ends** | `LIVE_AGENT` |
-| `` `recent_events` `` | `list[object]` | Event | Events | 60s | Security log events (`event_id`, `event_time`, `action`, `win_event_id`, `record_number`, optional `logon_type`, `user_name`, `workstation`, `source_ip`, `src_ip`, `failure_status`); stripped by `event_view` | Omitted when unavailable | `LIVE_AGENT` |
+| `` `recent_events` `` | `list[object]` | Event | Events | 60s | Security log events (`event_id`, `event_time`, `action`, `win_event_id`, `record_number`, optional `logon_type`, `user_name`, `workstation`, `source_ip`, `src_ip`, `failure_status`); stripped by `event_view` | Omitted when unavailable. Windows gives no address or workstation for `4634`/`4647`, no logon type for `4647`, no user for `4608`/`1100` | `LIVE_AGENT` |
 
 ---
 
@@ -450,23 +448,23 @@ Three mutually exclusive runtime branches:
 
 > **CRITICAL CORRECTIONS & PROTOBUF CAVEAT**:
 > - `` `bytes_received` `` (`rx_bytes_delta`) and `` `bytes_sent` `` (`tx_bytes_delta`) are **64-bit physical non-loopback interval deltas** (NOT cumulative-since-reboot counters).
-> - When `GetIfTable2` fails, the agent emits `null` for all 5 byte fields (`interface_bytes_covered = false`). **However, Protobuf `NetworkEvent` (`codec.py:125-126`) backfills `rx_bytes_delta` and `tx_bytes_delta` to `0`**, while `bytes_received`, `bytes_sent`, and `bytes_delta_total` stay `null` in `extra_json`. Always verify `interface_bytes_covered == true`!
+> - When `GetIfTable2` fails, the agent emits `null` for all 5 byte fields (`interface_bytes_covered = false`). Records of older agents show `0` for `rx_bytes_delta` and `tx_bytes_delta` in that case.
 > - **Removed v1 Keys**: `connection_count`, `dns_queries`, `failed_connections`, `high_port_traffic`, `inbound_connections`, `outbound_connections`, `unique_remote_ips` are **NOT emitted**. On `GetExtendedTcpTable` failure, `status = "failed"`, `metrics = {}`.
 
 | Field Name | Type & Unit | Scope | Kind | Cadence / Lookback | Formula / Dependencies | Null / Missing / Cap | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `` `active_connections_count` `` | `int` (`usize`) | Host | Gauge | 60s | Total sampled TCP rows (IPv4 + IPv6, incl. LISTEN) | `{}` on TCP error | `LIVE_AGENT` |
-| `` `ending_active_connections` `` | `int` (`usize`) | Host | Gauge | 60s | Non-LISTEN TCP flows at end of poll | `{}` on TCP error | `LIVE_AGENT` |
+| `` `ending_active_connections` `` | `int` (`usize`) | Host | Gauge | 60s | Non-LISTEN TCP flows at end of poll, without closed ones that Windows still lists under PID 0 | `{}` on TCP error | `LIVE_AGENT` |
 | `` `listening_sockets_count` `` | `int` (`usize`) | Host | Gauge | 60s | TCP rows with `state == 2` (`MIB_TCP_STATE_LISTEN`) | `{}` on TCP error | `LIVE_AGENT` |
-| `` `connections_opened` `` | `int` (`u64`) | Host | Delta | 60s | New TCP flows since previous poll (`0` on baseline) | `0` | `LIVE_AGENT` |
+| `` `connections_opened` `` | `int` (`u64`) | Host | Delta | 60s | New TCP flows since previous poll (`0` on baseline), including those that also closed before this poll | `0` | `LIVE_AGENT` |
 | `` `connections_closed` `` | `int` (`u64`) | Host | Delta | 60s | Closed TCP flows since previous poll (`0` on baseline) | `0` | `LIVE_AGENT` |
 | `` `external_connection_count` `` | `int` (`usize`) | Host | Gauge | 60s | Sampled rows with non-loopback/non-private/non-link-local/non-multicast/non-unspecified remote IP | `0` | `LIVE_AGENT` |
 | `` `unique_remote_ip_count` `` | `int` (`usize`) | Host | Gauge | 60s | Distinct non-unspecified remote IPs | `0` | `LIVE_AGENT` |
 | `` `sampled_ipv4_tcp_count` `` | `int` (`usize`) | Host | Gauge | 60s | IPv4 rows captured (capped at `2000`) | `0` | `LIVE_AGENT` |
 | `` `sampled_ipv6_tcp_count` `` | `int` (`usize`) | Host | Gauge | 60s | IPv6 rows captured (capped at `2000`) | `0` | `LIVE_AGENT` |
 | `` `total_table_rows` `` | `int` (`usize`) | Host | Gauge | 60s | Total IPv4 + IPv6 TCP rows before cap | `0` | `LIVE_AGENT` |
-| `` `rx_bytes_delta` `` | `int \| null` (`u64`) [bytes] | Host | Delta | 60s | Physical non-loopback RX delta (`0` on baseline/reset) | `null` on `GetIfTable2` failure (**`0` after Protobuf decode!**) | `LIVE_AGENT` |
-| `` `tx_bytes_delta` `` | `int \| null` (`u64`) [bytes] | Host | Delta | 60s | Physical non-loopback TX delta (`0` on baseline/reset) | `null` on `GetIfTable2` failure (**`0` after Protobuf decode!**) | `LIVE_AGENT` |
+| `` `rx_bytes_delta` `` | `int \| null` (`u64`) [bytes] | Host | Delta | 60s | Physical non-loopback RX delta (`0` on baseline/reset) | `null` on `GetIfTable2` failure (`0` from older agents) | `LIVE_AGENT` |
+| `` `tx_bytes_delta` `` | `int \| null` (`u64`) [bytes] | Host | Delta | 60s | Physical non-loopback TX delta (`0` on baseline/reset) | `null` on `GetIfTable2` failure (`0` from older agents) | `LIVE_AGENT` |
 | `` `bytes_received` `` | `int \| null` (`u64`) [bytes] | Host | Delta | 60s | Duplicate of `rx_bytes_delta` (stays `null` in `extra_json` on failure) | `null` on `GetIfTable2` failure | `LIVE_AGENT` |
 | `` `bytes_sent` `` | `int \| null` (`u64`) [bytes] | Host | Delta | 60s | Duplicate of `tx_bytes_delta` (stays `null` in `extra_json` on failure) | `null` on `GetIfTable2` failure | `LIVE_AGENT` |
 | `` `bytes_delta_total` `` | `int \| null` (`u64`) [bytes] | Host | Delta | 60s | `rx_bytes_delta + tx_bytes_delta` | `null` on `GetIfTable2` failure | `LIVE_AGENT` |
@@ -475,7 +473,7 @@ Three mutually exclusive runtime branches:
 | `` `ipv6_covered` `` | `bool` | Host | Config | Static | Always `true` | `true` | `LIVE_AGENT` |
 | `` `flow_lifecycle_covered` `` | `string` | Host | Config | Static | `"poll_diff"` | Constant | `LIVE_AGENT` |
 | `` `interface_bytes_covered` `` | `bool` | Host | Health | 60s | `true` if `GetIfTable2` succeeded, else `false` | `false` on failure | `LIVE_AGENT` |
-| `` `flow_events` `` | `list[object]` | Event | Events | 60s | Up to 200 items (`event_id`, `action`, `family`, `local_addr`, `remote_addr`, `pid`, `process_name`, `process_guid`, `user_name`, `session_id`, `observed_at`, plus `local_ip`, `remote_ip`, `dest_port` in `event_view`); stripped by `event_view` | `[]` | `LIVE_AGENT` |
+| `` `flow_events` `` | `list[object]` | Event | Events | 60s | Up to 200 items (`event_id`, `action`, `family`, `local_addr`, `remote_addr`, `pid`, `process_name`, `process_guid`, `user_name`, `session_id`, `observed_at`, plus `local_ip`, `remote_ip`, `dest_port` in `event_view`); stripped by `event_view` | `[]`. `pid` and process are `null` for a connection that opened and closed between two polls | `LIVE_AGENT` |
 | `` `connections_sample` `` | `list[object]` | Socket | Inventory | 60s | Up to **2000** rows (`family`, `local_addr`, `remote_addr`, `pid`, `process_name`, `state`: **Win32 `u32`, NOT string**); stripped by `event_view` | `[]` | `LIVE_AGENT` |
 
 ---
@@ -512,7 +510,7 @@ Three mutually exclusive runtime branches:
 | `` `cmd_redaction_enabled` `` | `bool` | Host | Config | Static | Effective `redact_command_lines` setting (`true` default) | Non-nullable | `LIVE_AGENT` |
 | `` `process_count` `` | `int \| null` (`Option<usize>`) | Host | Gauge | 60s | Live `CreateToolhelp32Snapshot()` process count | `null` if snapshot failed (omitted in Protobuf if `0`/`null`) | `LIVE_AGENT` |
 | `` `etw_realtime_active` `` | `bool` | Host | Health | Instantaneous | `hub.is_kernel_process_active()` | `false` if ETW down | `LIVE_AGENT` |
-| `` `processes` `` | `list[object]` | Event | Events/Snap | 60s | ETW starts (`event_id`, `event_time`, `action`, `pid`, `ppid`, `process_guid`, `name`, `image_path`, `cmd`, `cmd_redacted`, `user_sid`, `user_name`, `session_id`, `session_type`, `signature_status`, `source`) or snapshot rows (`command_line` instead of `cmd`); stripped by `event_view` | `[]` | `LIVE_AGENT` |
+| `` `processes` `` | `list[object]` | Event | Events/Snap | 60s | ETW starts (`event_id`, `event_time`, `action`, `pid`, `ppid`, `process_guid`, `name`, `image_path`, `cmd`, `cmd_redacted`, `user_sid`, `user_name`, `attribution_confidence`, `session_id`, `session_type`, `signature_status`, `source`) or snapshot rows (`command_line` instead of `cmd`); stripped by `event_view` | `[]`. `cmd` is empty for a process that exited before it could be read: Windows' start event has no command line | `LIVE_AGENT` |
 | `` `etw_lifecycle_events` `` | `object` | Host | Counts | 60s | `{started_count: usize, stopped_count: usize, image_loads_count: usize}` | **Present only when `etw_realtime_active == true`** | `LIVE_AGENT` |
 | `` `lifecycle_details` `` | `object` | Event | Lists | 60s | `{starts: Vec<EtwProcessStart>, stops: Vec<EtwProcessStop>}`; stripped by `event_view` | **Present only when `etw_realtime_active == true`** | `LIVE_AGENT` |
 
@@ -663,7 +661,7 @@ Three mutually exclusive runtime branches:
 | `` `completed_transfers` `` | `int` (`u64`) | Host | Delta | 60s | Explicit `CopyFileEx` transfers completed | `0` | `LIVE_AGENT` |
 | `` `canceled_transfers` `` | `int` (`u64`) | Host | Delta | 60s | Explicit `CopyFileEx` transfers canceled | `0` | `LIVE_AGENT` |
 | `` `failed_transfers` `` | `int` (`u64`) | Host | Delta | 60s | Explicit `CopyFileEx` / policy-blocked transfers failed | `0` | `LIVE_AGENT` |
-| `` `unknown_transfers` `` | `int` (`u64`) | Host | Delta | 60s | Passive `DestinationClose`/`DestinationDelete` where completion cannot be proven | `0` | `LIVE_AGENT` |
+| `` `unknown_transfers` `` | `int` (`u64`) | Host | Delta | 60s | Passive transfers whose file has been quiet for 180 s or was deleted: completion cannot be proven | `0` | `LIVE_AGENT` |
 | `` `observed_bytes` `` | `int` (`u64`) [bytes] | Host | Delta | 60s | Sum of `bytes_delta` across destination writes/copies | `0` | `LIVE_AGENT` |
 | `` `smb_transfers` `` | `int` (`u64`) | Host | Delta | 60s | Terminal/closed events on `smb_share` channel | `0` | `LIVE_AGENT` |
 | `` `cloud_sync_staged` `` | `int` (`u64`) | Host | Delta | 60s | Terminal/closed events with `staged_for_sync == true` (OneDrive, Dropbox, Google Drive, Box, iCloudDrive) | `0` | `LIVE_AGENT` |
@@ -710,14 +708,13 @@ Three mutually exclusive runtime branches:
    - Inside `window-summary`, `counters` and `deltas` are **disjoint 180-second accumulations** across `[window_start_utc, window_end_utc)`.
    - Inside `event_view` batches (when `egress_profile = "default"`), scalar counters appear **only on chunk `0`**, while chunks `1..N` carry only `events[]` + `record_*` provenance (`event_view.rs:210-221`).
 
-### 5.2 Never Trust `0.0` in `Tabular_Feature_Matrix` or Unchecked Protobuf Scalars
-1. **`Tabular_Feature_Matrix` Coercion (`server/api/export.py:687-689`)**: Excel exports coerce both missing keys and explicit JSON `null`s to `0.0`.
-2. **Protobuf Scalar Backfill (`server/proto/codec.py:123-128, 153-154, 203-206, 216-224`)**: `network`, `dns-monitor`, `persistence-monitor`, and `keystroke-collector` backfill `0` / `False` / `[]` when omitted or `null`.
+### 5.2 Empty Is Not Zero
+1. **`Tabular_Feature_Matrix`**: missing keys and `null`s are empty cells. Do not fill them with `0`. Workbooks exported before 24 December 2026 hold `0.0` there.
+2. **Protobuf Scalars**: `null` and missing counters of `network`, `dns-monitor` and `persistence-monitor` decode as `null`. Records of older agents show `0` / `False` there.
 3. **Required Mitigation**: Always parse `raw_logs` per `(collector, field)` and gate feature values on `status in ("success", "critical")`, `feature_quality`, `coverage_status`, `availability_status`, `etw_realtime_active`, `interface_bytes_covered`, `volumes_read > 0`, and `!journal_gap_detected`.
 
-### 5.3 `_extract_parameters` Key Collision & `collector-dataset.csv`
-- Because `_extract_parameters` (`export.py:525-573`) flattens top-level keys across `collectors[]` using `setdefault`, shared keys (`record_username`, `record_session_id`, `record_seq`, `event_count`, `coverage_status`) reflect **only the first collector in `collectors[]`**. Always parse `raw_logs` directly.
-- Never use `/api/v1/export/collector-dataset.csv` when `INSIEDR_STORE_PLAINTEXT_PAYLOADS=false`; it exports empty payloads because `list_collector_results()` returns `"encrypted_envelope_json": None`.
+### 5.3 `_extract_parameters` Key Collision
+- Because `_extract_parameters` (`export.py:525-573`) flattens top-level keys across `collectors[]` using `setdefault`, shared keys (`record_username`, `record_session_id`, `record_seq`, `event_count`, `coverage_status`) reflect **only the first collector in `collectors[]`**. Always parse `raw_logs` directly, or export one collector with `/api/v1/export/collector-dataset`.
 
 ### 5.4 Daily40 (`v3_daily40_observed_v1`) Admission Boundaries
 `server/risk/daily_adapter.py:76-127` enforces strict mathematical invariants over completed UTC days (`daily40_source_inventory.py:11-53`):

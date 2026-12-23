@@ -8,6 +8,7 @@ import logging
 from typing import Any
 from datetime import datetime, timezone
 
+from server.services.event_normalization import lift_event
 from server.storage.telemetry_cursor import filter_key, encode_cursor, decode_cursor
 
 logger = logging.getLogger(__name__)
@@ -141,6 +142,12 @@ def telemetry_page(storage, limit=100, offset=0, collector=None, username=None,
             'has_more': has_more, 'next_cursor': next_cursor, 'source': 'clickhouse'}
 
 
+#: Ids, times and stamps every record has: they say nothing about the event.
+_PREVIEW_NOISE = frozenset({
+    'event_id', 'event_time', 'event_action', 'collected_at', 'observed_at', 'timestamp', 'sequence', 'agent_version',
+})
+
+
 def extract_summary_preview(collector_name: str | None, payload_obj: Any) -> str:
     """Derive a concise human-readable summary preview (<= 150 chars) from payload."""
     if not payload_obj:
@@ -156,6 +163,7 @@ def extract_summary_preview(collector_name: str | None, payload_obj: Any) -> str
     # Unwrap envelope if nested
     if 'payload' in payload_obj and isinstance(payload_obj['payload'], dict) and 'status' in payload_obj:
         payload_obj = payload_obj['payload']
+    payload_obj = lift_event(payload_obj)
 
     col = (collector_name or '').lower()
     if 'process' in col:
@@ -176,16 +184,21 @@ def extract_summary_preview(collector_name: str | None, payload_obj: Any) -> str
         if method and dest:
             return f"HTTP {method}: {dest}"
         if dest and port:
+            if ':' in str(dest):  # the dashboard splits "Conn:" at the first colon, which cuts an IPv6 address
+                return f"DestIP={dest}, DestPort={port}"
             return f"Conn: {dest}:{port} ({proto or 'TCP'})"
         if dest:
             return f"Net: {dest}"
+        domain = payload_obj.get('query_name') or payload_obj.get('destination_domain')
+        if domain:
+            return f"Domain={domain}"
     elif 'file' in col:
         path = payload_obj.get('path') or payload_obj.get('file_path') or payload_obj.get('target')
         act = payload_obj.get('action') or payload_obj.get('event_type') or 'Access'
         if path:
             return f"File {act}: {path}"
     elif 'logon' in col:
-        user = payload_obj.get('user') or payload_obj.get('username') or payload_obj.get('target_user')
+        user = payload_obj.get('user') or payload_obj.get('username') or payload_obj.get('target_user') or payload_obj.get('user_name')
         auth = payload_obj.get('auth_type') or payload_obj.get('logon_type') or 'interactive'
         if user:
             return f"Logon: {user} ({auth})"
@@ -201,7 +214,7 @@ def extract_summary_preview(collector_name: str | None, payload_obj: Any) -> str
     # Generic preview from top keys
     pairs = []
     for k, v in payload_obj.items():
-        if k in ('token', 'secret', 'password', 'key'):
+        if k in ('token', 'secret', 'password', 'key') or k in _PREVIEW_NOISE or k.startswith('record_'):
             continue
         if isinstance(v, (str, int, float, bool)):
             pairs.append(f"{k}={v}")
