@@ -49,6 +49,7 @@ EXPORT_COLUMNS = [
     "event_id", "event_time", "ingest_time", "endpoint_id", "hostname", "user_name", "event_type",
     "event_action", "severity", "process_name", "file_path", "dest_ip", "status", "summary_preview",
     "file_hash", "process_guid", "usb_device_id", "payload_id",
+    "canonical_event_id", "record_schema_version", "agent_version",
 ]
 PAYLOAD_COLUMN = "payload_json"
 #: Header of the pre-Phase-X ``/api/export/logs`` CSV, kept unchanged for researchers' scripts.
@@ -323,7 +324,7 @@ def _payload_text(value: Any) -> str | None:
     if isinstance(value, (dict, list)):
         return json.dumps(value, separators=(",", ":"), default=str)
     text = str(value)
-    return text if text and text not in ("null", "{}") else None
+    return text if text and text != "null" else None
 
 
 def _pg_payloads(storage: Any, ids: list[int]) -> dict[int, str]:
@@ -447,9 +448,11 @@ def _attach_decrypted(storage: Any, items: list[dict[str, Any]]) -> int:
             for it in groups.get(pid, []):
                 found = [c for c in collectors if c.get("collector") == it.get("event_type")]
                 if len(found) > 1:
-                    # Several events of one type: use the event id or the exact time, and never guess.
+                    # Several events of one type: prefer canonical_event_id (shared PG/CH UUID),
+                    # then event_id, then exact collected_at timestamp; never guess.
                     when = _parse_time(it["event_time"])
-                    found = [c for c in found if str(c.get("id")) == str(it["event_id"])] or [
+                    target_ids = {str(it.get("canonical_event_id") or ""), str(it.get("event_id") or "")} - {""}
+                    found = [c for c in found if str(c.get("id") or "") in target_ids] or [
                         c for c in found if when is not None and c.get("collected_at")
                         and _parse_time(c["collected_at"]) == when]
                 text = _payload_text(found[0].get("payload")) if len(found) == 1 else None
@@ -521,6 +524,37 @@ def _attach_stored(storage: Any, backend: str, tenant_id: str, items: list[dict[
         counts["missing"] = counts.get("missing", 0) + len(missing) - hits
 
 
+def _matches_schema_filters(
+    item: dict[str, Any],
+    *,
+    record_schema_version: int | None,
+    agent_version: str | None,
+) -> bool:
+    if record_schema_version is None and not agent_version:
+        return True
+    from server.storage.telemetry_projection import extract_agent_version, extract_record_schema_version
+
+    payload_obj: Any = item.get(PAYLOAD_COLUMN) or item.get("payload")
+    if isinstance(payload_obj, str):
+        try:
+            payload_obj = json.loads(payload_obj)
+        except ValueError:
+            payload_obj = {}
+    if record_schema_version is not None:
+        rsv = item.get("record_schema_version")
+        if rsv is None:
+            rsv = extract_record_schema_version(payload_obj, item)
+        if rsv is None or int(rsv) != int(record_schema_version):
+            return False
+    if agent_version:
+        av = item.get("agent_version")
+        if av is None or not str(av).strip():
+            av = extract_agent_version(payload_obj, item)
+        if str(av or "").strip() != agent_version.strip():
+            return False
+    return True
+
+
 def iter_export_chunks(
     storage: Any,
     principal: DashboardPrincipal,
@@ -528,6 +562,8 @@ def iter_export_chunks(
     *,
     max_rows: int,
     include_payload: bool = False,
+    record_schema_version: int | None = None,
+    agent_version: str | None = None,
     chunk_size: int | None = None,
     stats: ExportStats | None = None,
     should_cancel: Callable[[], bool] | None = None,
@@ -544,9 +580,14 @@ def iter_export_chunks(
     snapshot_seq = int(watermark.get("ingest_seq") or 0)
     segments = export_segments(storage, plan, watermark)
     remaining = max(0, int(max_rows))
+    seen_event_ids: set[str] = set()
+    # Cross-segment dedup key for PostgreSQL<->ClickHouse hot-window boundaries where
+    # PG uses integer event_id and CH uses UUID event_id for the exact same record.
+    prev_segment_keys: set[tuple[str, str, str]] = set()
     for idx, seg in enumerate(segments):
         seg_plan = dict(plan, start_time=seg.start, end_time=seg.end, cursor=None)
         cursor_pos = None
+        curr_segment_keys: set[tuple[str, str, str]] = set()
         while remaining > 0:
             if should_cancel is not None and should_cancel():
                 raise ExportCancelled()
@@ -564,17 +605,56 @@ def iter_export_chunks(
             cursor_pos = next_pos
             if not items:
                 break
+            deduped: list[dict[str, Any]] = []
+            for it in items:
+                eid = str(it.get("event_id") or "")
+                if eid and eid in seen_event_ids:
+                    continue
+                pid = str(it.get("payload_id") or "")
+                cid = str(it.get("canonical_event_id") or "")
+                bkey = (cid, "", "") if cid else (
+                    (pid, str(it.get("event_type") or ""), str(it.get("event_time") or "")) if pid else None
+                )
+                if idx > 0 and bkey is not None and bkey in prev_segment_keys:
+                    continue
+                if eid:
+                    seen_event_ids.add(eid)
+                if bkey is not None:
+                    curr_segment_keys.add(bkey)
+                deduped.append(it)
+            if not deduped:
+                if not has_more:
+                    break
+                continue
             stats.note_backend(seg.backend)
-            if include_payload:
-                attach_payloads(storage, seg.backend, tenant_id, items, stats)
+            need_schema_filter = record_schema_version is not None or bool(agent_version)
+            if include_payload or need_schema_filter:
+                attach_payloads(storage, seg.backend, tenant_id, deduped, stats)
+            if need_schema_filter:
+                deduped = [
+                    it for it in deduped
+                    if _matches_schema_filters(
+                        it,
+                        record_schema_version=record_schema_version,
+                        agent_version=agent_version,
+                    )
+                ]
+                if not include_payload:
+                    for it in deduped:
+                        it.pop(PAYLOAD_COLUMN, None)
+                if not deduped:
+                    if not has_more:
+                        break
+                    continue
             stats.chunks += 1
-            stats.rows += len(items)
-            remaining -= len(items)
-            yield items
+            stats.rows += len(deduped)
+            remaining -= len(deduped)
+            yield deduped
             if not has_more:
                 break
             if remaining <= 0:
                 stats.truncated = True
+        prev_segment_keys.update(curr_segment_keys)
         if remaining <= 0:
             if not stats.truncated:
                 stats.truncated = _more_rows_after(service, storage, segments[idx + 1:], plan, snapshot_seq)

@@ -26,7 +26,10 @@ CREATE TABLE IF NOT EXISTS collector_events_v2 (
     received_at DateTime64(3, 'UTC'),
     version UInt64,
     ingest_seq UInt64 DEFAULT 0,
-    tenant_id LowCardinality(String) DEFAULT '6b92290b-4bb1-5b8d-835b-606fb4e55a40'
+    tenant_id LowCardinality(String) DEFAULT '6b92290b-4bb1-5b8d-835b-606fb4e55a40',
+    canonical_event_id String DEFAULT '',
+    record_schema_version Nullable(Int16),
+    agent_version String DEFAULT ''
 ) ENGINE = ReplacingMergeTree(version)
 PARTITION BY toYYYYMM(collector_collected_at)
 ORDER BY (collector_collected_at, id)
@@ -71,7 +74,10 @@ CREATE TABLE IF NOT EXISTS collector_results (
     agent_quality_json      String DEFAULT '',
     feature_quality_json    String DEFAULT '',
     ingest_seq              UInt64 DEFAULT 0,
-    tenant_id               LowCardinality(String) DEFAULT '6b92290b-4bb1-5b8d-835b-606fb4e55a40'
+    tenant_id               LowCardinality(String) DEFAULT '6b92290b-4bb1-5b8d-835b-606fb4e55a40',
+    canonical_event_id      String DEFAULT '',
+    record_schema_version   Nullable(Int16),
+    agent_version           String DEFAULT ''
 ) ENGINE = MergeTree()
 PARTITION BY toYYYYMM(collector_collected_at)
 ORDER BY (collector, collector_collected_at, hostname, payload_id)

@@ -671,6 +671,9 @@ class EventQueryService:
                 {
                     "event_id": str(d.get("event_id") or ""),
                     "payload_id": str(d.get("payload_id") or ""),
+                    "canonical_event_id": d.get("canonical_event_id"),
+                    "record_schema_version": d.get("record_schema_version"),
+                    "agent_version": d.get("agent_version"),
                     "event_time": ev_time,
                     "ingest_time": in_time,
                     "ingest_seq": int(d.get("ingest_seq") or 0),

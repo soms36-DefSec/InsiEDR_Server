@@ -577,6 +577,31 @@ class PostgresStorage(BaseStorage):
         self._cached_has_projection_cols = has_cols
         return has_cols
 
+    def _has_identity_schema_columns(self, cursor, is_sqlite: bool) -> bool:
+        """True when collector_results has the migration 027 canonical ID & version columns."""
+        cached = getattr(self, "_cached_has_identity_schema_cols", None)
+        if cached is not None:
+            return cached
+        from server.storage.telemetry_projection import IDENTITY_SCHEMA_COLUMNS
+
+        try:
+            if is_sqlite:
+                cursor.execute("PRAGMA table_info(collector_results)")
+                cols = {row[1].lower() for row in cursor.fetchall()}
+            else:
+                cursor.execute(
+                    """
+                    SELECT column_name FROM information_schema.columns
+                    WHERE table_name = 'collector_results'
+                    """
+                )
+                cols = {str(row[0]).lower() for row in cursor.fetchall()}
+            has_cols = all(c in cols for c in IDENTITY_SCHEMA_COLUMNS)
+        except Exception:
+            has_cols = False
+        self._cached_has_identity_schema_cols = has_cols
+        return has_cols
+
     def store_raw_payload(self, envelope: dict[str, Any], decrypted_payload: dict[str, Any]) -> bool:
         """Commit telemetry atomically; return False for an already stored payload."""
         payload_id = decrypted_payload.get("payload_id")
@@ -598,6 +623,7 @@ class PostgresStorage(BaseStorage):
                 is_sqlite = getattr(cursor, "_is_sqlite", False) or hasattr(cursor, "_adapt_sql")
                 has_mt = self._has_multitenant_columns(cursor, is_sqlite)
                 has_proj = self._has_projection_columns(cursor, is_sqlite)
+                has_id_schema = self._has_identity_schema_columns(cursor, is_sqlite)
                 try:
                     self._upsert_agent(cursor, decrypted_payload, tenant_id=effective_tenant, has_mt=has_mt)
 
@@ -744,11 +770,22 @@ class PostgresStorage(BaseStorage):
                         from server.storage.telemetry_projection import project_collector_row, projection_tuple
 
                         ingested_at = datetime.now(timezone.utc)
+                    if has_id_schema:
+                        from server.storage.telemetry_projection import (
+                            IDENTITY_SCHEMA_COLUMNS,
+                            canonical_event_id,
+                            extract_agent_version,
+                            extract_record_schema_version,
+                        )
 
+                    collector_seen_counts: dict[str, int] = {}
                     for collector_result in decrypted_payload.get("collectors", []):
                         payload = collector_result.get("payload") if isinstance(collector_result, dict) else None
                         error = collector_result.get("error") if isinstance(collector_result, dict) else None
                         source_quality = self._collector_source_quality(collector_result)
+                        col_name_str = str(collector_result.get("collector") or "") if isinstance(collector_result, dict) else ""
+                        col_count = collector_seen_counts.get(col_name_str, 0)
+                        collector_seen_counts[col_name_str] = col_count + 1
 
                         base_col_row = (
                             payload_id,
@@ -779,6 +816,23 @@ class PostgresStorage(BaseStorage):
                                 payload_id=str(payload_id),
                                 ingested_at=ingested_at,
                             ), as_text=is_sqlite)
+                        if has_id_schema:
+                            cid = canonical_event_id(
+                                str(payload_id),
+                                col_name_str,
+                                col_count,
+                                collector_result.get("id") if isinstance(collector_result, dict) else None,
+                            )
+                            rsv = extract_record_schema_version(
+                                payload if config.store_plaintext_payloads else None,
+                                collector_result if isinstance(collector_result, dict) else None,
+                            )
+                            av = extract_agent_version(
+                                payload if config.store_plaintext_payloads else None,
+                                collector_result if isinstance(collector_result, dict) else None,
+                                decrypted_payload,
+                            ) or None
+                            base_col_row = base_col_row + (cid, rsv, av)
                         collector_results_args.append(base_col_row)
 
                         if collector_result.get("collector") == "tamper" or collector_result.get("status") == "critical":
@@ -838,6 +892,8 @@ class PostgresStorage(BaseStorage):
                             cr_cols += ["tenant_id", "ingest_seq"]
                         if has_proj:
                             cr_cols += list(PROJECTION_COLUMNS_FOR_INSERT)
+                        if has_id_schema:
+                            cr_cols += list(IDENTITY_SCHEMA_COLUMNS)
                         q = (
                             "INSERT INTO collector_results (" + ", ".join(cr_cols) + ") VALUES ("
                             + ", ".join("%s" for _ in cr_cols) + ")"
@@ -893,9 +949,14 @@ class PostgresStorage(BaseStorage):
                                 "_ingest_seq": ingest_seq,
                             }
                         else:
+                            from server.storage.telemetry_projection import (
+                                extract_agent_version as _extract_av,
+                                extract_record_schema_version as _extract_rsv,
+                            )
                             stripped_collectors = []
                             for c in decrypted_payload.get("collectors", []):
                                 if isinstance(c, dict):
+                                    c_payload = c.get("payload") if isinstance(c.get("payload"), dict) else {}
                                     stripped_collectors.append({
                                         "id": c.get("id"),
                                         "collector": c.get("collector"),
@@ -903,6 +964,8 @@ class PostgresStorage(BaseStorage):
                                         "hostname": c.get("hostname") or decrypted_payload.get("hostname"),
                                         "status": c.get("status"),
                                         "error": c.get("error"),
+                                        "record_schema_version": _extract_rsv(c_payload, c),
+                                        "agent_version": _extract_av(c_payload, c, decrypted_payload) or None,
                                         "payload": {},
                                     })
                             outbox_record = {
@@ -1363,10 +1426,17 @@ class PostgresStorage(BaseStorage):
                 where_clause = "WHERE " + " AND ".join(where_parts) if where_parts else ""
                 params.extend([limit, offset])
                 
+                has_id_schema = self._has_identity_schema_columns(conn, cursor) if hasattr(self, "_has_identity_schema_columns") else False
+                extra_select = (
+                    ", cr.canonical_event_id, cr.record_schema_version, cr.agent_version"
+                    if has_id_schema
+                    else ""
+                )
                 cursor.execute(
                     f"""
                     SELECT cr.payload_id, cr.agent_id, cr.collector, cr.collector_collected_at, cr.hostname,
-                           cr.status, cr.payload_json, rp.username, rp.received_at
+                           cr.status, cr.payload_json, rp.username, rp.received_at,
+                           rp.encrypted_envelope_json, rp.crypto_scheme{extra_select}
                     FROM collector_results cr
                     LEFT JOIN raw_payloads rp ON cr.payload_id = rp.payload_id
                     {where_clause}
@@ -1378,7 +1448,13 @@ class PostgresStorage(BaseStorage):
                 results = []
                 for row in cursor.fetchall():
                     payload = row[6] if isinstance(row[6], dict) else (json.loads(row[6]) if row[6] else {})
-                    results.append({
+                    envelope = row[9]
+                    if isinstance(envelope, str):
+                        try:
+                            envelope = json.loads(envelope)
+                        except Exception:
+                            pass
+                    item = {
                         "payload_id": row[0],
                         "agent_id": row[1],
                         "collector": row[2],
@@ -1392,9 +1468,14 @@ class PostgresStorage(BaseStorage):
                         "summary": None,
                         "correlated_signals_json": None,
                         "risk_score": None,
-                        "encrypted_envelope_json": None,
-                        "crypto_scheme": None,
-                    })
+                        "encrypted_envelope_json": envelope,
+                        "crypto_scheme": row[10],
+                    }
+                    if has_id_schema:
+                        item["canonical_event_id"] = row[11]
+                        item["record_schema_version"] = row[12]
+                        item["agent_version"] = row[13]
+                    results.append(item)
                 return results
 
     def get_telemetry_page(self, **filters) -> dict[str, Any]:
@@ -1416,10 +1497,13 @@ class PostgresStorage(BaseStorage):
     def get_distinct_collectors(self) -> list[str]:
         """Return distinct collector names present in collector_results merged with known collectors."""
         default_collectors = [
-            "logon", "file", "process", "network", "device", "http",
-            "lsass_monitor", "registry", "keystroke-collector",
-            "decoy-monitor", "clipboard-monitor", "persistence_monitor",
-            "dns_monitor", "driver_monitor", "wmi_activity", "usn_monitor"
+            "activity-monitor", "clipboard-monitor", "data-movement", "decoy-monitor",
+            "devices", "dns-monitor", "driver-monitor", "email-monitor",
+            "file-integrity-monitor", "http", "ioa-alerts", "keystroke-biometrics",
+            "keystroke-collector", "logon", "lsass-monitor", "memory-scanner",
+            "named-pipe-monitor", "network", "persistence-monitor", "print-monitor",
+            "process-watcher", "sensor-health", "short-Term_EDR_Feature",
+            "usn-monitor", "window-summary", "wmi-activity",
         ]
         found = set()
         with self.connection() as conn:
@@ -1428,7 +1512,7 @@ class PostgresStorage(BaseStorage):
                     cursor.execute("SELECT DISTINCT collector FROM collector_results WHERE collector IS NOT NULL AND collector != '' ORDER BY collector")
                     for row in cursor.fetchall():
                         if row[0]:
-                            found.add(str(row[0]).strip().lower())
+                            found.add(str(row[0]).strip())
                 except Exception:
                     pass
         # Union and sort
