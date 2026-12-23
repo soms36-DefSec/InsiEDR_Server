@@ -169,6 +169,9 @@ def dashboard_summary(include_stats: bool = True, storage=Depends(get_storage),
                 continue
             seen_hosts.add(hostname)
 
+            if not config.enable_detection_pipeline:
+                continue
+
             ev = (agent_latest_risk.get(a.get("agent_id")) if a.get("agent_id")
                   else host_latest_risk.get(hostname))
 
@@ -192,7 +195,9 @@ def dashboard_summary(include_stats: bool = True, storage=Depends(get_storage),
             "stats": {},
             "agents_available": not agents_failed,
             "risk_counts": {"critical": critical_count, "high": high_count, "medium": medium_count, "low": low_count},
-            "risk_events": risk_events,
+            "risk_events": risk_events if config.enable_detection_pipeline else [],
+            "detection_pipeline": "active" if config.enable_detection_pipeline else "disabled",
+            "detection_pipeline_enabled": config.enable_detection_pipeline,
             "anomalies": [],
         }
 

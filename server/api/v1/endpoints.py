@@ -106,6 +106,7 @@ async def list_endpoints(
                 online_count += 1
 
             risk = risk_by_agent.get(aid, {})
+            det_enabled = config.enable_detection_pipeline
             items.append(
                 {
                     "endpoint_id": aid,
@@ -116,9 +117,9 @@ async def list_endpoints(
                     "raw_status": str(agent.get("status") or "unknown"),
                     "os_version": str(agent.get("os_version") or agent.get("os_system") or ""),
                     "last_seen_at": str(last_seen or ""),
-                    "risk_score": float(risk.get("active_risk_score") or risk.get("risk_score") or 0.0),
-                    "risk_level": str(risk.get("active_risk_level") or risk.get("risk_level") or "LOW"),
-                    "risk_summary": str(risk.get("summary") or ""),
+                    "risk_score": float(risk.get("active_risk_score") or risk.get("risk_score") or 0.0) if det_enabled else None,
+                    "risk_level": str(risk.get("active_risk_level") or risk.get("risk_level") or "LOW") if det_enabled else None,
+                    "risk_summary": str(risk.get("summary") or "") if det_enabled else "Detection pipeline is disabled.",
                 }
             )
 

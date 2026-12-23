@@ -74,8 +74,9 @@ def test_process_telemetry_risk_bypassed_when_disabled(clean_config, monkeypatch
 
     result = process_telemetry_risk(storage_mock, payload)
 
-    assert result["risk_score"] == 0.0
-    assert result["risk_level"] == "low"
+    assert result["risk_score"] is None
+    assert result["risk_level"] is None
+    assert result["detection_mode"] == "disabled"
     assert "disabled" in result["summary"].lower()
 
     # Verify no storage mutation or risk persistence occurred
