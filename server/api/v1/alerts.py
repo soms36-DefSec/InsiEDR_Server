@@ -64,6 +64,10 @@ async def list_alerts(
         raise ServiceUnavailableError("Storage is unavailable", status_code=503)
 
     def _load() -> dict[str, Any]:
+        counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "open": 0}
+        if not config.enable_detection_pipeline:
+            return {"items": [], "counts": counts}
+
         raw_events = (
             list(storage.list_risk_events(limit=limit, offset=offset) or [])
             if hasattr(storage, "list_risk_events")
@@ -74,7 +78,6 @@ async def list_alerts(
         test_ids = config.test_agent_ids
 
         items: list[dict[str, Any]] = []
-        counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "open": 0}
         for ev in raw_events:
             aid = str(ev.get("agent_id") or "")
             if aid in test_ids:

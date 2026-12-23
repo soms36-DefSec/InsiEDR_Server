@@ -153,8 +153,8 @@ export const EndpointSummarySchema = z.object({
   raw_status: z.string().default('unknown'),
   os_version: z.string().default(''),
   last_seen_at: z.string().default(''),
-  risk_score: z.number().default(0),
-  risk_level: z.string().default('LOW'),
+  risk_score: z.number().nullable().optional(),
+  risk_level: z.string().nullable().optional(),
   risk_summary: z.string().default(''),
 });
 export type EndpointSummary = z.infer<typeof EndpointSummarySchema>;
