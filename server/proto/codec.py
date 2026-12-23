@@ -52,7 +52,8 @@ def _put_non_empty(target: dict[str, Any], key: str, val: str) -> None:
 
 
 def _residual_extra_json(payload: dict[str, Any], consumed: set[str]) -> bytes:
-    residual = {k: v for k, v in payload.items() if k not in consumed}
+    # Retain explicit JSON nulls so proto3 default values (0 / 0.0 / false) never overwrite them on decode.
+    residual = {k: v for k, v in payload.items() if k not in consumed or v is None}
     if not residual:
         return b""
     return json.dumps(residual, separators=(",", ":"), default=str).encode("utf-8")
@@ -570,7 +571,7 @@ def telemetry_batch_model_to_proto_bytes(batch: TelemetryBatch) -> bytes:
                     },
                 ),
             )
-        elif norm in ("keystroke-collector", "keystroke"):
+        elif norm in ("keystroke-biometrics", "keystroke-collector", "keystroke"):
             timings = [
                 telemetry_pb2.KeystrokePair(dwell_ms=float(pair[0]), flight_ms=float(pair[1]))
                 for pair in (p.get("keystroke_timings") or [])
